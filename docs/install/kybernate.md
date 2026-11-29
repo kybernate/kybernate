@@ -155,7 +155,11 @@ kubectl get gpunode gpu-01 -o jsonpath='{range .status.conditions[*]}{.type}={.s
 
 ## 3. Reserve GPUs
 
-A GPU is reserved for Kybernate by adding its UUID to `spec.reservedGPUs` of its `GPUNode`. The UUIDs are the keys of `status.gpus`.
+A GPU is reserved for Kybernate by adding its UUID to `spec.reservedGPUs` of its `GPUNode`. Every entry of `status.gpus` carries its UUID in the field `uuid`:
+
+```bash
+kubectl get gpunode gpu-01 -o jsonpath='{range .status.gpus[*]}{.index} {.uuid}{"\n"}{end}'
+```
 
 ```bash
 kubectl patch gpunode gpu-01 --type merge \
