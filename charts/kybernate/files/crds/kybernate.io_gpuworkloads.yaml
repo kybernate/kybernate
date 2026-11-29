@@ -29,6 +29,10 @@ spec:
     - jsonPath: .status.isolation
       name: Isolation
       type: string
+    - jsonPath: .status.image
+      name: Image
+      priority: 1
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -39,7 +43,7 @@ spec:
           GPUWorkload is a pod with the RuntimeClass kybernate whose containers hold
           GPUs from the Kybernate pool. The node agent creates it for every such pod,
           with the pod's name, and deletes it together with the pod. Set spec.state
-          to suspend or resume the workload.
+          to suspend the workload into host memory, write it to disk or resume it.
         properties:
           apiVersion:
             description: |-
@@ -64,11 +68,14 @@ spec:
               state:
                 default: Running
                 description: |-
-                  State is Running or Suspended. Suspending keeps the processes alive
-                  and moves their GPU memory into host memory, which frees the GPUs.
+                  State is Running, Suspended or Disk. Suspending keeps the processes
+                  alive and moves their GPU memory into host memory, which frees the
+                  GPUs. Disk writes the suspended processes to the node's disk and frees
+                  the host memory too.
                 enum:
                 - Running
                 - Suspended
+                - Disk
                 type: string
             type: object
           status:
@@ -123,11 +130,24 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              image:
+                description: |-
+                  Image is the name of the image on the node's disk that holds the
+                  workload, or that it was restored from.
+                type: string
               isolation:
                 description: Isolation of the workload's containers.
                 enum:
                 - strict
                 - migratable
+                type: string
+              lastParkSeconds:
+                description: LastParkSeconds is how long writing the workload to disk
+                  took.
+                type: string
+              lastRestoreSeconds:
+                description: LastRestoreSeconds is how long reading it back from disk
+                  took.
                 type: string
               lastResumeSeconds:
                 description: LastResumeSeconds is how long the last resume took.
@@ -155,6 +175,9 @@ spec:
                 - Suspended
                 - Waiting
                 - Resuming
+                - Parking
+                - Disk
+                - Restoring
                 - Failed
                 type: string
             type: object

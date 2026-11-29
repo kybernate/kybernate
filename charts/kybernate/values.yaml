@@ -83,7 +83,9 @@ nodeAgent:
     # RuntimeClass of Kybernate workloads, created by the chart.
     runtimeClassName: kybernate
     # containerd handler of the RuntimeClass. runc is the default handler of
-    # containerd and K3s.
+    # containerd and K3s. The disk tier needs Kybernate's containerd shim:
+    # register it in containerd as the handler "kybernate" on every GPU node
+    # and set this to kybernate, see the installation guide.
     runtimeHandler: runc
     # Extended resource the pods request GPUs with.
     resourceName: kybernate.io/gpu
@@ -95,6 +97,35 @@ nodeAgent:
     nriSocket: /var/run/nri/nri.sock
     # NVIDIA's cuda-checkpoint on the host, see the host prerequisites.
     cudaCheckpointPath: /usr/local/bin/cuda-checkpoint
+    # Launch containers with two or more GPUs through cuda-checkpoint
+    # --launch-job. Tensor-parallel ranks on GPUs with peer-to-peer access
+    # (NVLink or PCIe) share GPU memory through CUDA IPC, which cuda-checkpoint
+    # saves only in jobs it launched. Pods override it with the annotation
+    # kybernate.io/launch-job: "true" or "false".
+    launchJob: true
+    # The disk tier: suspended workloads are written to the node's disk and
+    # restored from there, and new pods start from images on disk. Needs
+    # Kybernate's containerd shim as the handler of the RuntimeClass.
+    disk:
+      enabled: false
+      # containerd's socket. K3s: /run/k3s/containerd/containerd.sock
+      containerdSocket: /run/containerd/containerd.sock
+      # Directory of the images on every GPU node. Keep it off the disk of
+      # etcd: writing an image can take the disk's whole bandwidth.
+      imageDir: /var/lib/kybernate/images
+      # Limit for the size of all images on a node, for example 1Ti.
+      diskBudget: ""
+    # Limit for the host memory of suspended workloads on a node, for example
+    # 200Gi. With the disk tier, the workloads suspended longest move to disk
+    # to make room; without it, a suspend that does not fit is refused.
+    ramBudget: ""
+    # Kybernate's containerd shim, with disk.enabled. The node agent copies it
+    # from its image to this directory of the host when it starts, so it
+    # matches the agent's version. Running containers keep the shim they
+    # started with.
+    shim:
+      install: true
+      hostDir: /usr/local/bin
 
   resources:
     requests:

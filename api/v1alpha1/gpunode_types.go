@@ -157,11 +157,50 @@ type GPUNodeStatus struct {
 	// LastInventoryTime is when the inventory was last refreshed.
 	// +optional
 	LastInventoryTime *metav1.Time `json:"lastInventoryTime,omitempty"`
+	// Tiers reports how much host memory suspended workloads and how much
+	// disk the images use, with the budgets of the node.
+	// +optional
+	Tiers *TierUsage `json:"tiers,omitempty"`
+	// Images lists the images of workloads on the node's disk.
+	// +optional
+	// +listType=atomic
+	Images []DiskImage `json:"images,omitempty"`
 	// Conditions describe the state of the node agent on this node.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// TierUsage is the use of the warm tier (host memory) and the disk tier.
+type TierUsage struct {
+	// RAMUsedBytes is the host memory of suspended workloads.
+	RAMUsedBytes int64 `json:"ramUsedBytes"`
+	// RAMBudgetBytes limits RAMUsedBytes; 0 means no limit.
+	// +optional
+	RAMBudgetBytes int64 `json:"ramBudgetBytes,omitempty"`
+	// DiskUsedBytes is the size of all images.
+	DiskUsedBytes int64 `json:"diskUsedBytes"`
+	// DiskBudgetBytes limits DiskUsedBytes; 0 means no limit.
+	// +optional
+	DiskBudgetBytes int64 `json:"diskBudgetBytes,omitempty"`
+}
+
+// DiskImage is the image of one container on the node's disk. A pod with the
+// annotation kybernate.io/restore-from naming the pod restores from it.
+type DiskImage struct {
+	// Namespace and Pod of the workload the image was written from.
+	Namespace string `json:"namespace"`
+	Pod       string `json:"pod"`
+	// Container of that pod.
+	Container string `json:"container"`
+	// SizeBytes is the size on disk.
+	SizeBytes int64 `json:"sizeBytes"`
+	// GPUCount is the number of GPUs the image needs.
+	GPUCount int32 `json:"gpuCount"`
+	// Kept images stay after their pod is deleted.
+	// +optional
+	Kept bool `json:"kept,omitempty"`
 }
 
 // GPUNode describes the GPUs of one Kubernetes node and which of them belong

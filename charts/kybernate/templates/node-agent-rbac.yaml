@@ -28,6 +28,10 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
+  # The condition kybernate.io/gpu-ready for readiness gates.
+  - apiGroups: [""]
+    resources: ["pods/status"]
+    verbs: ["patch"]
   - apiGroups: ["kybernate.io"]
     resources: ["gpuworkloads"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

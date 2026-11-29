@@ -296,6 +296,42 @@ spec:
                 x-kubernetes-list-map-keys:
                 - uuid
                 x-kubernetes-list-type: map
+              images:
+                description: Images lists the images of workloads on the node's disk.
+                items:
+                  description: |-
+                    DiskImage is the image of one container on the node's disk. A pod with the
+                    annotation kybernate.io/restore-from naming the pod restores from it.
+                  properties:
+                    container:
+                      description: Container of that pod.
+                      type: string
+                    gpuCount:
+                      description: GPUCount is the number of GPUs the image needs.
+                      format: int32
+                      type: integer
+                    kept:
+                      description: Kept images stay after their pod is deleted.
+                      type: boolean
+                    namespace:
+                      description: Namespace and Pod of the workload the image was
+                        written from.
+                      type: string
+                    pod:
+                      type: string
+                    sizeBytes:
+                      description: SizeBytes is the size on disk.
+                      format: int64
+                      type: integer
+                  required:
+                  - container
+                  - gpuCount
+                  - namespace
+                  - pod
+                  - sizeBytes
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
               lastInventoryTime:
                 description: LastInventoryTime is when the inventory was last refreshed.
                 format: date-time
@@ -316,6 +352,32 @@ spec:
                   pool.
                 format: int32
                 type: integer
+              tiers:
+                description: |-
+                  Tiers reports how much host memory suspended workloads and how much
+                  disk the images use, with the budgets of the node.
+                properties:
+                  diskBudgetBytes:
+                    description: DiskBudgetBytes limits DiskUsedBytes; 0 means no
+                      limit.
+                    format: int64
+                    type: integer
+                  diskUsedBytes:
+                    description: DiskUsedBytes is the size of all images.
+                    format: int64
+                    type: integer
+                  ramBudgetBytes:
+                    description: RAMBudgetBytes limits RAMUsedBytes; 0 means no limit.
+                    format: int64
+                    type: integer
+                  ramUsedBytes:
+                    description: RAMUsedBytes is the host memory of suspended workloads.
+                    format: int64
+                    type: integer
+                required:
+                - diskUsedBytes
+                - ramUsedBytes
+                type: object
             type: object
         type: object
     served: true

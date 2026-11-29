@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -121,16 +122,87 @@ func (m *Manager) reconcile(ctx context.Context, key podKey, cs []*container) er
 	if desired == "" {
 		desired = v1alpha1.WorkloadRunning
 	}
-	switch phase := m.phase(key); {
-	case desired == v1alpha1.WorkloadSuspended && phase == v1alpha1.PhaseRunning:
-		m.suspend(ctx, key, cs, w)
-	case desired == v1alpha1.WorkloadSuspended && phase == v1alpha1.PhaseWaiting:
+	// A refused change is not tried again until the spec changes.
+	m.mu.Lock()
+	refused, ok := m.refused[key]
+	if ok && refused != (refusal{w.Generation, desired}) {
+		delete(m.refused, key)
+		ok = false
+	}
+	m.mu.Unlock()
+	if ok {
+		return m.writeStatus(ctx, key, cs)
+	}
+	phase := m.phase(key)
+	if phase == v1alpha1.PhaseWaiting && desired != v1alpha1.WorkloadRunning {
 		// Still checkpointed: just stop waiting for GPUs.
 		m.setPhase(key, v1alpha1.PhaseSuspended, "")
-	case desired == v1alpha1.WorkloadRunning && (phase == v1alpha1.PhaseSuspended || phase == v1alpha1.PhaseWaiting):
-		m.resume(ctx, key, cs, w)
+		phase = v1alpha1.PhaseSuspended
+	}
+	switch desired {
+	case v1alpha1.WorkloadSuspended:
+		switch phase {
+		case v1alpha1.PhaseRunning:
+			m.suspend(ctx, key, cs, w)
+		case v1alpha1.PhaseDisk:
+			m.unpark(ctx, key, cs, w)
+		}
+	case v1alpha1.WorkloadDisk:
+		if phase == v1alpha1.PhaseRunning {
+			m.suspend(ctx, key, cs, w)
+			phase = m.phase(key)
+		}
+		if phase == v1alpha1.PhaseSuspended {
+			m.park(ctx, key, cs, w)
+		}
+	case v1alpha1.WorkloadRunning:
+		if phase == v1alpha1.PhaseDisk && m.unpark(ctx, key, cs, w) {
+			phase = m.phase(key)
+		}
+		if phase == v1alpha1.PhaseSuspended || phase == v1alpha1.PhaseWaiting {
+			m.resume(ctx, key, cs, w)
+		}
+	}
+	// A change that failed and left the workload in a stable phase other than
+	// the desired one is not retried until the spec changes.
+	switch p := m.phase(key); p {
+	case v1alpha1.PhaseRunning, v1alpha1.PhaseSuspended, v1alpha1.PhaseDisk:
+		if p != desiredPhase(desired) && m.message(key) != "" {
+			m.mu.Lock()
+			m.refused[key] = refusal{w.Generation, desired}
+			m.mu.Unlock()
+		}
 	}
 	return m.writeStatus(ctx, key, cs)
+}
+
+// refusal identifies the spec of a state change that failed.
+type refusal struct {
+	generation int64
+	state      v1alpha1.WorkloadState
+}
+
+// desiredPhase is the phase a workload settles in for a desired state.
+func desiredPhase(s v1alpha1.WorkloadState) v1alpha1.WorkloadPhase {
+	switch s {
+	case v1alpha1.WorkloadSuspended:
+		return v1alpha1.PhaseSuspended
+	case v1alpha1.WorkloadDisk:
+		return v1alpha1.PhaseDisk
+	}
+	return v1alpha1.PhaseRunning
+}
+
+func (m *Manager) message(key podKey) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.messages[key]
+}
+
+func (m *Manager) setImage(key podKey, name string) {
+	m.mu.Lock()
+	m.images[key] = name
+	m.mu.Unlock()
 }
 
 func (m *Manager) phase(key podKey) v1alpha1.WorkloadPhase {
@@ -163,14 +235,24 @@ func (m *Manager) suspend(ctx context.Context, key podKey, cs []*container, w *v
 			m.failSuspend(ctx, key, cs, fmt.Errorf("finding the processes of %s: %w", c.Name, err), nil)
 			return
 		}
+		var own []int
 		for _, pid := range all {
 			if st, err := m.Tool.State(ctx, pid); err == nil && st == checkpoint.StateRunning {
-				pids = append(pids, pid)
+				own = append(own, pid)
 			}
 		}
+		if err := m.checkJob(c, own); err != nil {
+			m.failSuspend(ctx, key, cs, err, nil)
+			return
+		}
+		pids = append(pids, own...)
 	}
 	if len(pids) == 0 {
 		m.failSuspend(ctx, key, cs, errNoProcess, nil)
+		return
+	}
+	if err := m.makeRoomInRAM(ctx, key, cs); err != nil {
+		m.failSuspend(ctx, key, cs, err, nil)
 		return
 	}
 
@@ -218,6 +300,9 @@ func (m *Manager) suspend(ctx context.Context, key podKey, cs []*container, w *v
 	d := m.now().Sub(start)
 	m.setPhase(key, v1alpha1.PhaseSuspended, "")
 	m.setDuration(w, "suspend", d)
+	m.mu.Lock()
+	m.suspended[key] = m.now()
+	m.mu.Unlock()
 	m.Log.Info("workload suspended", "pod", key.Namespace+"/"+key.Name, "processes", len(pids), "seconds", seconds(d))
 	m.changed()
 }
@@ -259,8 +344,12 @@ func (m *Manager) resume(ctx context.Context, key podKey, cs []*container, w *v1
 		allowed := slices.Clone(prefer)
 		if c.Isolation == v1alpha1.IsolationMigratable {
 			chip := chips[prefer[0]]
+			candidates := c.Visible
+			if c.Devices != nil {
+				candidates, chip = c.Devices, chips[c.Devices[0]]
+			}
 			allowed = nil
-			for _, g := range c.Visible {
+			for _, g := range candidates {
 				if ch, inPool := chips[g]; inPool && (chip == "" || ch == chip) {
 					allowed = append(allowed, g)
 				}
@@ -294,8 +383,12 @@ func (m *Manager) resume(ctx context.Context, key podKey, cs []*container, w *v1
 		m.mu.Unlock()
 		next, deviceMap := physical, map[string]string(nil)
 		if c.Isolation == v1alpha1.IsolationMigratable {
+			remap := lease.Remap
+			if c.Devices != nil {
+				remap = lease.RemapTo
+			}
 			var err error
-			if next, deviceMap, err = lease.Remap(physical, targets[c.ID]); err != nil {
+			if next, deviceMap, err = remap(physical, targets[c.ID]); err != nil {
 				releaseAll()
 				m.setPhase(key, v1alpha1.PhaseSuspended, "resume failed: "+err.Error())
 				return
@@ -341,6 +434,9 @@ func (m *Manager) resume(ctx context.Context, key podKey, cs []*container, w *v1
 	d := m.now().Sub(start)
 	m.setPhase(key, v1alpha1.PhaseRunning, "")
 	m.setDuration(w, "resume", d)
+	m.mu.Lock()
+	delete(m.suspended, key)
+	m.mu.Unlock()
 	var gpus []string
 	for _, c := range cs {
 		gpus = append(gpus, targets[c.ID]...)
@@ -353,22 +449,14 @@ func seconds(d time.Duration) string { return strconv.FormatFloat(d.Seconds(), '
 
 // durations are kept per workload until the next status write.
 func (m *Manager) setDuration(w *v1alpha1.GPUWorkload, kind string, d time.Duration) {
-	if kind == "suspend" {
-		w.Status.LastSuspendSeconds = seconds(d)
-	} else {
-		w.Status.LastResumeSeconds = seconds(d)
-	}
+	i := slices.Index([]string{"suspend", "resume", "park", "restore"}, kind)
 	m.mu.Lock()
 	if m.durations == nil {
-		m.durations = map[podKey][2]string{}
+		m.durations = map[podKey][4]string{}
 	}
 	key := podKey{Namespace: w.Namespace, Name: w.Name}
 	cur := m.durations[key]
-	if kind == "suspend" {
-		cur[0] = seconds(d)
-	} else {
-		cur[1] = seconds(d)
-	}
+	cur[i] = seconds(d)
 	m.durations[key] = cur
 	m.mu.Unlock()
 }
@@ -400,7 +488,7 @@ func (m *Manager) ensureWorkload(ctx context.Context, key podKey, uid types.UID)
 			Name:      key.Name,
 			Labels:    map[string]string{LabelNode: m.NodeName},
 		},
-		Spec: v1alpha1.GPUWorkloadSpec{State: v1alpha1.WorkloadRunning},
+		Spec: v1alpha1.GPUWorkloadSpec{State: m.initialState(key)},
 	}
 	if uid != "" {
 		w.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: key.Name, UID: uid}}
@@ -430,6 +518,7 @@ func (m *Manager) writeStatus(ctx context.Context, key podKey, cs []*container) 
 	phase := m.phases[key]
 	message := m.messages[key]
 	durations := m.durations[key]
+	image := m.images[key]
 	containers := make([]v1alpha1.ContainerLease, 0, len(cs))
 	isolation := v1alpha1.IsolationStrict
 	for _, c := range cs {
@@ -462,10 +551,71 @@ func (m *Manager) writeStatus(ctx context.Context, key podKey, cs []*container) 
 		if durations[1] != "" {
 			next.LastResumeSeconds = durations[1]
 		}
+		if durations[2] != "" {
+			next.LastParkSeconds = durations[2]
+		}
+		if durations[3] != "" {
+			next.LastRestoreSeconds = durations[3]
+		}
+		if image != "" {
+			next.Image = image
+		}
 		if equality.Semantic.DeepEqual(&w.Status, next) {
 			return nil
 		}
+		readyChanged := (w.Status.Phase == v1alpha1.PhaseRunning) != (next.Phase == v1alpha1.PhaseRunning)
 		w.Status = *next
-		return m.Client.Status().Update(ctx, w)
+		if err := m.Client.Status().Update(ctx, w); err != nil {
+			return err
+		}
+		if readyChanged {
+			m.setReady(ctx, key, cs[0].PodUID, next.Phase == v1alpha1.PhaseRunning)
+		}
+		return nil
 	})
+}
+
+// initialState is the desired state of a new GPUWorkload: a standby pod
+// restored from an image stays suspended.
+func (m *Manager) initialState(key podKey) v1alpha1.WorkloadState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s, ok := m.initial[key]; ok {
+		return s
+	}
+	return v1alpha1.WorkloadRunning
+}
+
+// ConditionGPUReady is the pod condition the node agent sets to True while
+// the workload runs on its GPUs. Pods list it in spec.readinessGates to stay
+// unready while they are suspended, on disk or still resuming after a restore.
+const ConditionGPUReady corev1.PodConditionType = "kybernate.io/gpu-ready"
+
+func (m *Manager) setReady(ctx context.Context, key podKey, uid types.UID, ready bool) {
+	pod, err := m.getPod(ctx, key.Namespace, key.Name, uid)
+	if err != nil {
+		return
+	}
+	status := corev1.ConditionFalse
+	if ready {
+		status = corev1.ConditionTrue
+	}
+	base := pod.DeepCopy()
+	found := false
+	for i, c := range pod.Status.Conditions {
+		if c.Type == ConditionGPUReady {
+			found = true
+			if c.Status == status {
+				return
+			}
+			pod.Status.Conditions[i].Status = status
+			pod.Status.Conditions[i].LastTransitionTime = metav1.NewTime(m.now())
+		}
+	}
+	if !found {
+		pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: ConditionGPUReady, Status: status, LastTransitionTime: metav1.NewTime(m.now())})
+	}
+	if err := m.Client.Status().Patch(ctx, pod, client.StrategicMergeFrom(base)); err != nil {
+		m.Log.Warn("setting the pod condition failed", "pod", key.Namespace+"/"+key.Name, "condition", ConditionGPUReady, "error", err)
+	}
 }

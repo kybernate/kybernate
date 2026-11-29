@@ -35,6 +35,19 @@ const DefaultPendingInterval = 5 * time.Second
 const watchRetryDelay = 5 * time.Second
 
 // LeaseHolders reports, per leased GPU, the container holding it.
+// InventorySink receives details of the inventory. The workload manager
+// implements it.
+type InventorySink interface {
+	SetPeerToPeer(map[string][]string)
+	SetGPUMemory(map[string]int64)
+}
+
+// TierReporter reports the warm and the disk tier. The workload manager
+// implements it.
+type TierReporter interface {
+	Tiers() (v1alpha1.TierUsage, []v1alpha1.DiskImage)
+}
+
 type LeaseHolders interface {
 	LeaseHolders() map[string]v1alpha1.PodReference
 	Kick()
@@ -78,6 +91,12 @@ type Agent struct {
 	Leases *lease.Manager
 	// Workloads reports which container holds which leased GPU.
 	Workloads LeaseHolders
+	// Inventory, if set, learns after every inventory which GPUs have
+	// peer-to-peer access to each other and how much memory they use.
+	Inventory InventorySink
+	// Tiers, if set, reports the use of host memory and disk by suspended
+	// and parked workloads.
+	Tiers TierReporter
 	// Slots, if set, receives one scheduling slot of kybernate.io/gpu per
 	// pool GPU and SlotsPerGPU.
 	Slots       DeviceSink
@@ -185,6 +204,10 @@ func (a *Agent) Sync(ctx context.Context) error {
 		}
 		a.setConditions(&gpuNode.Status, collectErr == nil, cdiMissing, cdiErr)
 		a.setLeases(&gpuNode.Status)
+		if a.Tiers != nil {
+			usage, images := a.Tiers.Tiers()
+			gpuNode.Status.Tiers, gpuNode.Status.Images = &usage, images
+		}
 		return a.Client.Status().Update(ctx, gpuNode)
 	})
 	if err != nil {
@@ -197,6 +220,10 @@ func (a *Agent) Sync(ctx context.Context) error {
 		return fmt.Errorf("reading the GPU allocations: %w", allocErr)
 	}
 
+	if a.Inventory != nil {
+		a.Inventory.SetPeerToPeer(PeerToPeer(inv))
+		a.Inventory.SetGPUMemory(GPUMemory(inv))
+	}
 	leased := a.leasedGPUs()
 	if a.Devices != nil {
 		a.Devices.Update(PluginDevices(inv, gpuNode.Spec, leased))
@@ -449,4 +476,26 @@ func (a *Agent) now() time.Time {
 		return a.Now()
 	}
 	return time.Now()
+}
+
+// PeerToPeer lists for every GPU the GPUs whose memory it can access directly.
+func PeerToPeer(inv inventory.Node) map[string][]string {
+	peers := map[string][]string{}
+	for _, g := range inv.GPUs {
+		for _, l := range g.Links {
+			if l.P2P {
+				peers[g.UUID] = append(peers[g.UUID], l.PeerUUID)
+			}
+		}
+	}
+	return peers
+}
+
+// GPUMemory lists the used memory of every GPU, by UUID.
+func GPUMemory(inv inventory.Node) map[string]int64 {
+	used := map[string]int64{}
+	for _, g := range inv.GPUs {
+		used[g.UUID] = int64(g.MemoryUsedBytes)
+	}
+	return used
 }

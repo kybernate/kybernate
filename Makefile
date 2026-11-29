@@ -36,10 +36,12 @@ fmt:
 .PHONY: vet
 vet:
 	go vet ./...
+	cd shim && go vet ./...
 
 .PHONY: test
 test:
 	go test ./...
+	cd shim && go test ./...
 
 .PHONY: lint
 lint:
@@ -48,6 +50,7 @@ lint:
 .PHONY: build
 build: ## Build all binaries into ./bin.
 	go build -trimpath -ldflags "$(LDFLAGS)" -o bin/node-agent ./cmd/node-agent
+	cd shim && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ../bin/containerd-shim-kybernate-v2 .
 
 .PHONY: image
 image: ## Build the node-agent image for the local platform.

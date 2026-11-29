@@ -102,3 +102,53 @@ func TestActionsTimeOut(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestProcfsEnviron(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "42"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "42", "environ"), []byte("A=1\x00CUDA_CHECKPOINT_JOB_FILE=/proc/1/fd/3\x00EMPTY=\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env, err := Procfs{Root: root}.Environ(42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env["A"] != "1" || env["CUDA_CHECKPOINT_JOB_FILE"] != "/proc/1/fd/3" || len(env) != 3 {
+		t.Fatalf("env = %v", env)
+	}
+	if _, err := (Procfs{Root: root}).Environ(43); err == nil {
+		t.Fatal("missing process: no error")
+	}
+}
+
+func TestProcfsJobAndMemory(t *testing.T) {
+	root := t.TempDir()
+	fd := filepath.Join(root, "7", "fd")
+	if err := os.MkdirAll(fd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/memfd:cudacheckpointjobfile (deleted)", filepath.Join(fd, "10")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/dev/null", filepath.Join(fd, "0")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "7", "status"), []byte("Name:\tpython\nVmRSS:\t   2048 kB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p := Procfs{Root: root}
+	if in, err := p.InCheckpointJob(7); err != nil || !in {
+		t.Fatalf("job member: %v %v", in, err)
+	}
+	if err := os.Remove(filepath.Join(fd, "10")); err != nil {
+		t.Fatal(err)
+	}
+	if in, _ := p.InCheckpointJob(7); in {
+		t.Fatal("not a job member any more")
+	}
+	if n, err := p.ResidentBytes(7); err != nil || n != 2048<<10 {
+		t.Fatalf("rss = %d %v", n, err)
+	}
+}
