@@ -134,6 +134,15 @@ func (m *Manager) reconcile(ctx context.Context, key podKey, cs []*container) er
 		return m.writeStatus(ctx, key, cs)
 	}
 	phase := m.phase(key)
+	if phase == v1alpha1.PhaseRestoring && m.restoredFromImage(cs) {
+		// A new container restored from an image: suspended once CRIU has
+		// brought its processes back.
+		if !m.processesBack(ctx, cs) {
+			return m.writeStatus(ctx, key, cs)
+		}
+		m.setPhase(key, v1alpha1.PhaseSuspended, "")
+		phase = v1alpha1.PhaseSuspended
+	}
 	if phase == v1alpha1.PhaseWaiting && desired != v1alpha1.WorkloadRunning {
 		// Still checkpointed: just stop waiting for GPUs.
 		m.setPhase(key, v1alpha1.PhaseSuspended, "")
@@ -421,6 +430,16 @@ func (m *Manager) resume(ctx context.Context, key podKey, cs []*container, w *v1
 		c.Leased = targets[c.ID]
 		m.mu.Unlock()
 	}
+	if len(restored) == 0 {
+		releaseAll()
+		for _, c := range cs {
+			m.mu.Lock()
+			c.Leased = nil
+			m.mu.Unlock()
+		}
+		m.setPhase(key, v1alpha1.PhaseSuspended, "resume failed: no suspended CUDA process found")
+		return
+	}
 	var unlockErr error
 	for _, pid := range restored {
 		if err := m.Tool.Unlock(ctx, pid); err != nil {
@@ -618,4 +637,39 @@ func (m *Manager) setReady(ctx context.Context, key podKey, uid types.UID, ready
 	if err := m.Client.Status().Patch(ctx, pod, client.StrategicMergeFrom(base)); err != nil {
 		m.Log.Warn("setting the pod condition failed", "pod", key.Namespace+"/"+key.Name, "condition", ConditionGPUReady, "error", err)
 	}
+}
+
+// restoredFromImage reports whether the workload's containers were created
+// from an image of another pod.
+func (m *Manager) restoredFromImage(cs []*container) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, c := range cs {
+		if c.Devices != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// processesBack reports whether every container has a suspended CUDA
+// process again after CRIU restored it.
+func (m *Manager) processesBack(ctx context.Context, cs []*container) bool {
+	for _, c := range cs {
+		pids, err := m.Procs.ContainerPIDs(c.ID)
+		if err != nil {
+			return false
+		}
+		back := false
+		for _, pid := range pids {
+			if st, err := m.Tool.State(ctx, pid); err == nil && st == checkpoint.StateCheckpointed {
+				back = true
+				break
+			}
+		}
+		if !back {
+			return false
+		}
+	}
+	return true
 }

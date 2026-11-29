@@ -89,6 +89,7 @@ func (m *Manager) Synchronize(ctx context.Context, sandboxes []*api.PodSandbox, 
 		if len(visible) > c.Count {
 			c.Isolation = v1alpha1.IsolationMigratable
 		}
+		c.Job = ann[AnnotationLaunchedAsJob] == "true"
 		if devices := splitList(ann[AnnotationDeviceGPUs]); len(devices) > 0 {
 			c.Devices, c.Isolation = devices, v1alpha1.IsolationMigratable
 		}
@@ -113,7 +114,9 @@ func (m *Manager) Synchronize(ctx context.Context, sandboxes []*api.PodSandbox, 
 		case v1alpha1.PhaseSuspended, v1alpha1.PhaseWaiting, v1alpha1.PhaseDisk, v1alpha1.PhaseParking, v1alpha1.PhaseRestoring:
 			// No GPU held. A workload caught in the middle of moving to or
 			// from disk reports what the shim has done when asked next.
-			if phase == v1alpha1.PhaseParking || phase == v1alpha1.PhaseRestoring {
+			// A container restored from an image becomes Suspended once its
+			// processes are back.
+			if phase == v1alpha1.PhaseParking || (phase == v1alpha1.PhaseRestoring && c.Devices == nil) {
 				phase = v1alpha1.PhaseFailed
 			}
 		default:
@@ -202,7 +205,7 @@ func (m *Manager) CreateContainer(ctx context.Context, sandbox *api.PodSandbox, 
 		}
 		m.mu.Lock()
 		m.containers[c.ID] = c
-		m.phases[key] = v1alpha1.PhaseSuspended
+		m.phases[key] = v1alpha1.PhaseRestoring
 		m.images[key] = pod.Annotations[AnnotationRestoreFrom]
 		m.suspended[key] = m.now()
 		if pod.Annotations[AnnotationStandby] == "true" {
@@ -231,6 +234,7 @@ func (m *Manager) CreateContainer(ctx context.Context, sandbox *api.PodSandbox, 
 	adj.AddAnnotation(AnnotationVisibleGPUs, strings.Join(c.Visible, ","))
 	adj.AddAnnotation(AnnotationGPUCount, strconv.Itoa(c.Count))
 	job := m.launchJob(pod, c, ctr, adj)
+	c.Job = job
 
 	m.mu.Lock()
 	m.containers[c.ID] = c

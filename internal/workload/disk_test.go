@@ -270,3 +270,34 @@ func TestRAMBudgetWithoutDiskRefusesTheSuspend(t *testing.T) {
 		t.Fatalf("status %+v", w.Status)
 	}
 }
+
+func TestRestoredContainerWaitsForItsProcesses(t *testing.T) {
+	e, _ := diskEnv(t, "GPU-a", "GPU-b")
+	writeImage(t, e, true)
+	e.restoreFrom("replica", "source", false) // CRIU has not brought any process back yet
+	e.m.ReconcileAll(context.Background())
+	if w := e.workload("replica"); w.Status.Phase != v1alpha1.PhaseRestoring || len(e.m.Leases.Free()) != 2 {
+		t.Fatalf("status %+v, free %v", w.Status, e.m.Leases.Free())
+	}
+	e.procs["ctr-replica-main"] = []int{50}
+	e.tool.state[50] = checkpoint.StateCheckpointed
+	e.m.ReconcileAll(context.Background())
+	if w := e.workload("replica"); w.Status.Phase != v1alpha1.PhaseRunning {
+		t.Fatalf("once the process is back it resumes: %+v", w.Status)
+	}
+}
+
+func TestImageOfAJobMountsCudaCheckpoint(t *testing.T) {
+	e, _ := diskEnv(t, "GPU-a", "GPU-b")
+	e.m.LaunchJob = "/usr/local/bin/cuda-checkpoint"
+	dir := writeImage(t, e, true)
+	meta, _ := readImageMeta(dir)
+	meta.LaunchJob = true
+	if err := writeImageMeta(dir, meta); err != nil {
+		t.Fatal(err)
+	}
+	adj := e.restoreFrom("replica", "source", true, 60)
+	if m := adj.GetMounts(); len(m) != 1 || m[0].GetDestination() != LaunchJobPath {
+		t.Fatalf("CRIU needs the mount of the original container: %v", m)
+	}
+}

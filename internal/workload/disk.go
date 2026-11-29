@@ -69,6 +69,9 @@ type imageMeta struct {
 	Physical []string  `json:"physical"`
 	Keep     bool      `json:"keep,omitempty"`
 	Created  time.Time `json:"created"`
+	// LaunchJob reports that the container was launched through
+	// cuda-checkpoint, which a restored container must mount as well.
+	LaunchJob bool `json:"launchJob,omitempty"`
 }
 
 var namePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
@@ -149,7 +152,7 @@ func (m *Manager) park(ctx context.Context, key podKey, cs []*container, w *v1al
 		meta := &imageMeta{
 			Namespace: key.Namespace, Pod: key.Name, PodUID: c.PodUID, Container: c.Name, GPUCount: c.Count,
 			Visible: slices.Clone(c.Visible), Physical: slices.Clone(c.Physical),
-			Keep: pod.Annotations[AnnotationKeepImage] == "true", Created: m.now().UTC(),
+			Keep: pod.Annotations[AnnotationKeepImage] == "true", Created: m.now().UTC(), LaunchJob: c.Job,
 		}
 		m.mu.Unlock()
 		if err := m.Parker.Park(ctx, c.ID, dir); err != nil {
@@ -246,6 +249,15 @@ func (m *Manager) restoreFrom(pod *corev1.Pod, c *container, adj *api.ContainerA
 	}
 	c.Visible, c.Physical, c.Devices = meta.Visible, meta.Physical, devices
 	c.Isolation = v1alpha1.IsolationMigratable
+	if meta.LaunchJob {
+		// CRIU restores the mounts of the original container.
+		if m.LaunchJob == "" {
+			return true, fmt.Errorf("the image %s was launched through cuda-checkpoint, which the node agent does not mount (--launch-job)", dir)
+		}
+		adj.AddMount(&api.Mount{Source: m.LaunchJob, Destination: LaunchJobPath, Type: "bind", Options: []string{"rbind", "ro"}})
+		adj.AddAnnotation(AnnotationLaunchedAsJob, "true")
+		c.Job = true
+	}
 	for _, g := range devices {
 		adj.AddCDIDevice(&api.CDIDevice{Name: m.cdiKind() + "=" + g})
 	}

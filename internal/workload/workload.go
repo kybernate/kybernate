@@ -128,6 +128,8 @@ type container struct {
 	// Devices are the GPUs whose devices the container has, if they differ
 	// from Visible: a container restored from an image has every pool GPU.
 	Devices []string
+	// Job reports that the container was launched through cuda-checkpoint.
+	Job bool
 }
 
 func (m *Manager) init() {
