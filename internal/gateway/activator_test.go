@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -229,11 +230,11 @@ func TestNewPodRoles(t *testing.T) {
 	m := testModel("a", 2)
 	m.Spec.Template.Spec.NodeSelector = map[string]string{"x": "y"}
 	b := newPod(m, v1alpha1.RoleBuild, "0123456789", "")
-	if b.Name != "a-01234567" || b.Annotations[annotationKeepImage] != "true" || b.Annotations[annotationRestoreFrom] != "" || b.Spec.NodeName != "n1" || b.Spec.NodeSelector != nil {
+	if b.Name != "a-01234567-auid" || b.Annotations[annotationKeepImage] != "true" || b.Annotations[annotationRestoreFrom] != "" || b.Spec.NodeName != "n1" || b.Spec.NodeSelector != nil {
 		t.Fatalf("build pod %+v", b.ObjectMeta)
 	}
-	s := newPod(m, v1alpha1.RoleStandby, "0123456789", "a-01234567")
-	if s.Annotations[annotationStandby] != "true" || s.Annotations[annotationRestoreFrom] != "a-01234567" || len(s.Spec.ReadinessGates) != 1 {
+	s := newPod(m, v1alpha1.RoleStandby, "0123456789", "a-01234567-auid")
+	if s.Annotations[annotationStandby] != "true" || s.Annotations[annotationRestoreFrom] != "a-01234567-auid" || len(s.Spec.ReadinessGates) != 1 {
 		t.Fatalf("standby pod %+v %+v", s.ObjectMeta, s.Spec.ReadinessGates)
 	}
 	if len(s.OwnerReferences) != 1 || s.OwnerReferences[0].Name != "a" {
@@ -288,5 +289,19 @@ func TestControllerAdoptsAWrittenImage(t *testing.T) {
 	m2.Status = v1alpha1.ModelStatus{}
 	if c.adoptImage(context.Background(), m2, templateHash(m2)) {
 		t.Fatal("an image of another template was taken over")
+	}
+}
+
+// Models of the same name and template get images of their own.
+func TestBuildPodNamesDifferPerModel(t *testing.T) {
+	a, b := testModel("llm", 1), testModel("llm", 1)
+	b.UID = "other-uid"
+	h := templateHash(a)
+	if buildPodName(a, h) == buildPodName(b, h) {
+		t.Fatalf("both models build %s", buildPodName(a, h))
+	}
+	long := testModel(strings.Repeat("x", 63), 1)
+	if n := buildPodName(long, h); len(n) > 63 {
+		t.Fatalf("name %q longer than 63", n)
 	}
 }

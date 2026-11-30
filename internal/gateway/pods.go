@@ -74,9 +74,15 @@ func servedNames(m *v1alpha1.Model) []string {
 	return out
 }
 
-// buildPodName is the name of the build pod and thus of the image.
+// buildPodName is the name of the build pod and thus of the image. It
+// contains the model's UID, so that a later model of the same name and
+// template never takes the image of an earlier one.
 func buildPodName(m *v1alpha1.Model, hash string) string {
-	return truncate(m.Name, 52) + "-" + hash[:8]
+	uid := strings.ReplaceAll(string(m.UID), "-", "")
+	if len(uid) > 5 {
+		uid = uid[:5]
+	}
+	return truncate(m.Name, 46) + "-" + hash[:8] + "-" + uid
 }
 
 func truncate(s string, n int) string {
