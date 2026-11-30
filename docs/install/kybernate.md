@@ -419,6 +419,47 @@ env:
   - { name: NCCL_SOCKET_IFNAME, value: lo }
 ```
 
+### Build an image
+
+`kybernate-build` turns a running inference server into an image for later pods. It waits until the pod is ready, warms the server up with synthetic requests, so that kernels are compiled and CUDA graphs captured for the configured prompt lengths, waits until no request runs and writes the workload to disk. It works with servers that speak the OpenAI chat API, such as vLLM.
+
+Start the server as a Kybernate pod with `kybernate.io/keep-image: "true"`, so that the image stays when the pod is deleted, then run the build as a Job in the same namespace:
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: kybernate-build }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: kybernate-build }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: kybernate-editor }
+subjects: [{ kind: ServiceAccount, name: kybernate-build }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: kybernate-build-view }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: view }
+subjects: [{ kind: ServiceAccount, name: kybernate-build }]
+---
+apiVersion: batch/v1
+kind: Job
+metadata: { name: build-model }
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      serviceAccountName: kybernate-build
+      restartPolicy: Never
+      containers:
+        - name: build
+          image: ghcr.io/kybernate/node-agent:<version>
+          command: ["/usr/local/bin/kybernate-build"]
+          args: ["--pod=model", "--port=8000", "--input-tokens=128,1024,4096", "--requests=16", "--concurrency=8"]
+```
+
+The role `kybernate-editor` lets the Job set the `GPUWorkload` to `Disk`, the built-in role `view` lets it read the pod. Afterwards, delete the build pod; pods with `kybernate.io/restore-from: model` start from the image on that node.
+
 ### Readiness
 
 A restored server may answer its health check before its CUDA state is back. The node agent sets the pod condition `kybernate.io/gpu-ready` to `True` while the workload runs on its GPUs and to `False` otherwise. List it as a readiness gate, so that the pod receives traffic only then:

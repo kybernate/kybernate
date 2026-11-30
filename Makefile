@@ -50,6 +50,7 @@ lint:
 .PHONY: build
 build: ## Build all binaries into ./bin.
 	go build -trimpath -ldflags "$(LDFLAGS)" -o bin/node-agent ./cmd/node-agent
+	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/kybernate-build ./cmd/kybernate-build
 	cd shim && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ../bin/containerd-shim-kybernate-v2 . \
 		&& CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ../bin/kybernate-launch ./cmd/kybernate-launch
 
