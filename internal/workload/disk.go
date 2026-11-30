@@ -338,10 +338,9 @@ func (m *Manager) Images() []v1alpha1.DiskImage {
 		if err != nil {
 			continue
 		}
-		size, cached := dirResidency(dir)
 		out = append(out, v1alpha1.DiskImage{
 			Namespace: meta.Namespace, Pod: meta.Pod, Container: meta.Container,
-			SizeBytes: size, GPUCount: int32(meta.GPUCount), Kept: meta.Keep, CachedBytes: cached,
+			SizeBytes: dirSize(dir), GPUCount: int32(meta.GPUCount), Kept: meta.Keep, CachedBytes: m.cachedBytes(dir),
 		})
 	}
 	return out

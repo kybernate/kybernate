@@ -20,6 +20,36 @@ type imageCache struct {
 	wanted  []v1alpha1.ImageReference
 	wake    chan struct{}
 	started bool
+	// resident holds the last measurement per image directory, so that
+	// reporting the images does not map every file on every sync.
+	resident map[string]residency
+}
+
+type residency struct {
+	at     time.Time
+	cached int64
+}
+
+// residencyMaxAge is how old a measurement of the page cache may be.
+const residencyMaxAge = 30 * time.Second
+
+// cachedBytes is the part of an image directory in the page cache, measured
+// at most every residencyMaxAge.
+func (m *Manager) cachedBytes(dir string) int64 {
+	m.mu.Lock()
+	r, ok := m.cache.resident[dir]
+	m.mu.Unlock()
+	if ok && m.now().Sub(r.at) < residencyMaxAge {
+		return r.cached
+	}
+	_, cached := dirResidency(dir)
+	m.mu.Lock()
+	if m.cache.resident == nil {
+		m.cache.resident = map[string]residency{}
+	}
+	m.cache.resident[dir] = residency{at: m.now(), cached: cached}
+	m.mu.Unlock()
+	return cached
 }
 
 // SetCachedImages sets the images whose files are kept in the page cache,

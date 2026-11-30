@@ -46,6 +46,7 @@ leased()  { jp -n "$NS" gpuworkload "$1" -o jsonpath='{.status.containers[0].lea
 pod_ready() { [[ "$(jp -n "$NS" pod "$1" -o jsonpath='{.status.containerStatuses[0].ready}')" == true ]]; }
 state()   { k -n "$NS" patch gpuworkload "$1" --type merge -p "{\"spec\":{\"state\":\"$2\"}}" >/dev/null; }
 holder()  { jp gpunode "$NODE" -o jsonpath="{.status.gpus[?(@.uuid==\"$1\")].leasedTo.name}"; }
+held()    { [[ -n $(holder "$1") ]]; }
 mem_mib() { echo $(( $(jp gpunode "$NODE" -o jsonpath="{.status.gpus[?(@.uuid==\"$1\")].memoryUsedBytes}") / 1048576 )); }
 last_step() { k -n "$NS" logs "$1" -c main --tail=1 2>/dev/null | grep -o 'step [0-9]*' | awk '{print $2}'; }
 last_ok()  { k -n "$NS" logs "$1" -c main --tail=1 2>/dev/null | grep -q 'ok=True'; }
@@ -198,7 +199,7 @@ if [[ "$(leased x)" != "$gm" ]]; then
 	expect "pod y runs" 300 pod_ready y
 	k -n "$NS" delete pod x --wait=true >/dev/null
 fi
-check "the GPU of m is taken" test -n "$(holder "$gm")"
+expect "the GPU of m is taken" 30 held "$gm"
 state m Running
 expect "m resumes" 60 is_phase m Running
 gm2=$(leased m)
