@@ -602,36 +602,9 @@ func (a *Activator) addStandby(ctx context.Context, node string, key types.Names
 		return fmt.Errorf("creating a standby: %w", err)
 	}
 	a.Log.Info("restoring a standby", "model", key.String(), "pod", pod.Name)
-	// Wait until it is suspended, so that standbys are restored one after
-	// the other.
-	ctx2, cancel := context.WithTimeout(ctx, 15*time.Minute)
-	defer cancel()
-	seen := false
-	for {
-		w := &v1alpha1.GPUWorkload{}
-		if err := a.Client.Get(ctx2, client.ObjectKeyFromObject(pod), w); err == nil {
-			switch w.Status.Phase {
-			case v1alpha1.PhaseSuspended:
-				return nil
-			case v1alpha1.PhaseFailed:
-				return fmt.Errorf("standby %s failed: %s", pod.Name, w.Status.Message)
-			}
-		}
-		p := &corev1.Pod{}
-		err := a.Client.Get(ctx2, client.ObjectKeyFromObject(pod), p)
-		if err == nil {
-			seen = true
-		}
-		if (apierrors.IsNotFound(err) && seen) || (err == nil && p.DeletionTimestamp != nil) {
-			return fmt.Errorf("standby %s: %w", pod.Name, errPodDeleted)
-		}
-		if err == nil && podGone(p) {
-			return fmt.Errorf("standby %s ended while restoring: %s", pod.Name, p.Status.Phase)
-		}
-		if err := sleepCtx(ctx2, a.poll()); err != nil {
-			return fmt.Errorf("standby %s not restored in time: %w", pod.Name, err)
-		}
-	}
+	// The worker does not wait for the restore: restoring() keeps the next
+	// standby of the node back until this one is suspended.
+	return nil
 }
 
 // wantStandby is the number of standbys the model should have.
@@ -650,8 +623,26 @@ func (a *Activator) restoring(ctx context.Context, node string) (bool, error) {
 	if err := a.Client.List(ctx, ws); err != nil {
 		return false, err
 	}
+	phases := map[types.NamespacedName]v1alpha1.WorkloadPhase{}
 	for _, w := range ws.Items {
 		if w.Status.NodeName == node && w.Status.Phase == v1alpha1.PhaseRestoring {
+			return true, nil
+		}
+		phases[client.ObjectKeyFromObject(&w)] = w.Status.Phase
+	}
+	// A standby just created may not have its GPUWorkload yet.
+	pods := &corev1.PodList{}
+	if err := a.Client.List(ctx, pods, client.MatchingFields{"spec.nodeName": node}, client.MatchingLabels{LabelRole: string(v1alpha1.RoleStandby)}); err != nil {
+		return false, err
+	}
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if podGone(p) {
+			continue
+		}
+		switch phases[client.ObjectKeyFromObject(p)] {
+		case v1alpha1.PhaseSuspended, v1alpha1.PhaseFailed:
+		default:
 			return true, nil
 		}
 	}

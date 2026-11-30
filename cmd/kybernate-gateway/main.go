@@ -112,6 +112,12 @@ func run(log *slog.Logger, o options) error {
 		LeaderElectionNamespace: o.leaderNamespace,
 		// The routing state lives in memory; a new leader takes over at once.
 		LeaderElectionReleaseOnCancel: true,
+		// Losing the lease ends the gateway and its queues. Writing images can
+		// slow etcd down for seconds when it shares a disk with them; ride
+		// that out rather than restart.
+		LeaseDuration: ptr(60 * time.Second),
+		RenewDeadline: ptr(45 * time.Second),
+		RetryPeriod:   ptr(5 * time.Second),
 	})
 	if err != nil {
 		return err
@@ -180,3 +186,5 @@ func (h *httpServer) Start(ctx context.Context) error {
 }
 
 func (h *httpServer) NeedLeaderElection() bool { return true }
+
+func ptr[T any](v T) *T { return &v }
