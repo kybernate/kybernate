@@ -88,6 +88,12 @@ k -n e2e patch gpuworkload e2e-workload --subresource=status --type merge -p '{"
 check "GPUWorkload status.containers[0].physicalGPUs is stored" bash -c "$KUBECTL -n e2e get gpuworkload e2e-workload -o jsonpath='{.status.containers[0].physicalGPUs[0]}' | grep -qx GPU-b"
 check "GPUWorkload status.lastSuspendSeconds is stored" bash -c "$KUBECTL -n e2e get gpuworkload e2e-workload -o jsonpath='{.status.lastSuspendSeconds}' | grep -qx 1.5"
 if k -n e2e patch gpuworkload e2e-workload --type merge -p '{"spec":{"state":"Paused"}}' >/dev/null 2>&1; then bad "an unknown workload state is accepted"; else ok "an unknown workload state is rejected"; fi
+check "the workload state Disk is accepted" k -n e2e patch gpuworkload e2e-workload --type merge -p '{"spec":{"state":"Disk"}}'
+k -n e2e patch gpuworkload e2e-workload --subresource=status --type merge -p '{"status":{"phase":"Disk","image":"e2e-workload","lastParkSeconds":"2.5","lastRestoreSeconds":"1.5"}}' >/dev/null
+check "GPUWorkload status.image and lastParkSeconds are stored" bash -c "[[ \$($KUBECTL -n e2e get gpuworkload e2e-workload -o jsonpath='{.status.phase}/{.status.image}/{.status.lastParkSeconds}') == Disk/e2e-workload/2.5 ]]"
+k patch gpunode e2e-node --subresource=status --type merge -p '{"status":{"tiers":{"ramUsedBytes":1,"diskUsedBytes":2,"diskBudgetBytes":3},
+  "images":[{"namespace":"e2e","pod":"model","container":"main","sizeBytes":2,"gpuCount":1,"kept":true}]}}' >/dev/null
+check "GPUNode status.tiers and images are stored" bash -c "[[ \$($KUBECTL get gpunode e2e-node -o jsonpath='{.status.tiers.diskBudgetBytes}/{.status.images[0].pod}/{.status.images[0].kept}') == 3/model/true ]]"
 k -n e2e delete gpuworkload e2e-workload >/dev/null
 
 echo "--- admission policy"

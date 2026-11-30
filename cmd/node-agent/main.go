@@ -8,10 +8,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -27,6 +30,7 @@ import (
 	"github.com/kybernate/kybernate/internal/agent"
 	"github.com/kybernate/kybernate/internal/allocation"
 	"github.com/kybernate/kybernate/internal/checkpoint"
+	"github.com/kybernate/kybernate/internal/containerd"
 	"github.com/kybernate/kybernate/internal/deviceplugin"
 	"github.com/kybernate/kybernate/internal/inventory"
 	"github.com/kybernate/kybernate/internal/lease"
@@ -52,6 +56,14 @@ type options struct {
 	slotsPerGPU        int
 	nriSocket          string
 	cudaCheckpoint     string
+	hostCudaCheckpoint string
+	hostLauncher       string
+	launchJob          bool
+	containerdSocket   string
+	shimHandler        string
+	imageDir           string
+	ramBudget          string
+	diskBudget         string
 	checkpointTimeout  time.Duration
 	procRoot           string
 }
@@ -74,11 +86,31 @@ func main() {
 	flag.StringVar(&o.leaseResource, "lease-resource", workload.DefaultResourceName, "extended resource that pods request pool GPUs with")
 	flag.IntVar(&o.slotsPerGPU, "slots-per-gpu", 4, "scheduling slots of --lease-resource per pool GPU; more than 1 lets suspended workloads share GPUs")
 	flag.StringVar(&o.nriSocket, "nri-socket", workload.DefaultNRISocket, "containerd's NRI socket")
-	flag.StringVar(&o.cudaCheckpoint, "cuda-checkpoint", "/usr/local/bin/cuda-checkpoint", "path of NVIDIA's cuda-checkpoint")
-	flag.DurationVar(&o.checkpointTimeout, "checkpoint-timeout", checkpoint.DefaultTimeout, "how long one call of cuda-checkpoint may take before it is killed")
+	flag.StringVar(&o.cudaCheckpoint, "cuda-checkpoint", "/usr/local/bin/cuda-checkpoint", "path of NVIDIA's cuda-checkpoint, used when the CUDA driver API is not available")
+	flag.BoolVar(&o.launchJob, "launch-job", true, "launch containers with two or more GPUs through cuda-checkpoint --launch-job, so that their tensor-parallel ranks can be checkpointed with peer-to-peer access; see the pod annotation kybernate.io/launch-job")
+	flag.StringVar(&o.hostLauncher, "host-launcher", "", "path of kybernate-launch on the host; jobs start through it, so that their processes may open the job file")
+	flag.StringVar(&o.hostCudaCheckpoint, "host-cuda-checkpoint", "/usr/local/bin/cuda-checkpoint", "path of cuda-checkpoint on the host, mounted into containers launched as a job")
+	flag.StringVar(&o.containerdSocket, "containerd-socket", "", "containerd's socket; enables the disk tier together with --image-dir. The RuntimeClass must use Kybernate's containerd shim")
+	flag.StringVar(&o.shimHandler, "shim-handler", workload.DefaultShimHandler, "containerd runtime handler of Kybernate's shim; only containers of pods with it can go to disk")
+	flag.StringVar(&o.imageDir, "image-dir", "/var/lib/kybernate/images", "directory of the images on the node's disk, the same path on the host and in the agent's container")
+	flag.StringVar(&o.ramBudget, "ram-budget", "", "limit for the host memory of suspended workloads, for example 200Gi; empty means no limit")
+	flag.StringVar(&o.diskBudget, "disk-budget", "", "limit for the size of all images on disk, for example 1Ti; empty means no limit")
+	flag.DurationVar(&o.checkpointTimeout, "checkpoint-timeout", checkpoint.DefaultTimeout, "how long one checkpoint step of a process may take before it fails")
 	flag.StringVar(&o.procRoot, "proc", "/proc", "proc file system of the host; the agent needs the host's PID namespace")
 	showVersion := flag.Bool("version", false, "print the version and exit")
+	installShim := flag.String("install-shim", "", "copy Kybernate's containerd shim and kybernate-launch from the image into this directory and exit")
 	flag.Parse()
+
+	if *installShim != "" {
+		for _, src := range []string{shimPath, launcherPath} {
+			if err := copyShim(src, *installShim); err != nil {
+				fmt.Fprintln(os.Stderr, "installing", filepath.Base(src)+":", err)
+				os.Exit(1)
+			}
+			fmt.Println("installed", filepath.Join(*installShim, filepath.Base(src)))
+		}
+		return
+	}
 
 	if *showVersion {
 		fmt.Println(version.String())
@@ -155,6 +187,14 @@ func run(log *slog.Logger, o options) error {
 		if plugin == nil {
 			return errors.New("--leases needs --device-plugin")
 		}
+		ramBudget, err := parseBytes(o.ramBudget)
+		if err != nil {
+			return fmt.Errorf("--ram-budget: %w", err)
+		}
+		diskBudget, err := parseBytes(o.diskBudget)
+		if err != nil {
+			return fmt.Errorf("--disk-budget: %w", err)
+		}
 		leases := lease.NewManager()
 		leases.OnChange = a.Trigger
 		workloads = &workload.Manager{
@@ -164,7 +204,11 @@ func run(log *slog.Logger, o options) error {
 			ResourceName: o.leaseResource,
 			CDIKind:      o.cdiKind,
 			Leases:       leases,
-			Tool:         checkpoint.Tool{Path: o.cudaCheckpoint, Timeout: o.checkpointTimeout},
+			Tool:         checkpointer(log, o),
+			LaunchJob:    launchJobPath(o),
+			Launcher:     o.hostLauncher,
+			RAMBudget:    ramBudget,
+			DiskBudget:   diskBudget,
 			Procs:        checkpoint.Procfs{Root: o.procRoot},
 			Log:          log,
 			OnChange:     a.Trigger,
@@ -177,6 +221,17 @@ func run(log *slog.Logger, o options) error {
 		slots.Conflicts = nil
 		a.Leases = leases
 		a.Workloads = workloads
+		if o.containerdSocket != "" && o.imageDir != "" {
+			tasks, err := containerd.Dial(o.containerdSocket, containerd.DefaultNamespace)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tasks.Close() }()
+			workloads.Parker, workloads.ImageDir, workloads.ShimHandler = tasks, o.imageDir, o.shimHandler
+			log.Info("disk tier enabled", "images", o.imageDir, "containerd", o.containerdSocket)
+		}
+		a.Inventory = workloads
+		a.Tiers = workloads
 		a.Slots = slots
 		a.SlotsPerGPU = o.slotsPerGPU
 	}
@@ -223,4 +278,71 @@ func run(log *slog.Logger, o options) error {
 	defer cancel()
 	log.Info("node agent stopping")
 	return server.Shutdown(shutdown)
+}
+
+// checkpointer prefers the checkpoint API of the CUDA driver and falls back
+// to the cuda-checkpoint binary, which starts and initialises CUDA again for
+// every step.
+func checkpointer(log *slog.Logger, o options) workload.Checkpointer {
+	d, err := checkpoint.LoadDriver()
+	if err != nil {
+		log.Warn("using cuda-checkpoint instead of the CUDA driver API", "error", err)
+		return checkpoint.Tool{Path: o.cudaCheckpoint, Timeout: o.checkpointTimeout}
+	}
+	d.Timeout = o.checkpointTimeout
+	log.Info("checkpointing through the CUDA driver API")
+	return d
+}
+
+func launchJobPath(o options) string {
+	if !o.launchJob {
+		return ""
+	}
+	return o.hostCudaCheckpoint
+}
+
+// parseBytes parses a Kubernetes quantity such as 200Gi; empty means 0.
+func parseBytes(s string) (int64, error) {
+	if s == "" {
+		return 0, nil
+	}
+	q, err := resource.ParseQuantity(s)
+	if err != nil {
+		return 0, err
+	}
+	return q.Value(), nil
+}
+
+// shimPath and launcherPath are where the image carries Kybernate's
+// containerd shim and kybernate-launch.
+const (
+	shimPath     = "/usr/local/bin/containerd-shim-kybernate-v2"
+	launcherPath = "/usr/local/bin/kybernate-launch"
+)
+
+// copyShim installs the shim into dir atomically: running shims keep the old
+// file, new containers start the new one.
+func copyShim(src, dir string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	tmp, err := os.CreateTemp(dir, ".containerd-shim-kybernate-v2-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o755); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), filepath.Join(dir, filepath.Base(src)))
 }

@@ -31,7 +31,7 @@ The cluster is set up with one of the [installation guides](README.md). In parti
 | ClusterRoles `kybernate-viewer` and `kybernate-editor` | Read `GPUNode` and `GPUWorkload` resources, or also change reservations and suspend or resume workloads. They are added to the built-in roles `view` and `edit`. |
 | ValidatingAdmissionPolicy `<release>-gpu-access` | Rejects pods that bypass the device plugin, see [How reservations are enforced](#4-how-reservations-are-enforced), and checks the requests of Kybernate workloads |
 | CRD `gpuworkloads.kybernate.io` | One `GPUWorkload` per Kybernate pod, to suspend and resume it, see [Run workloads on the Kybernate pool](#5-run-workloads-on-the-kybernate-pool) |
-| RuntimeClass `kybernate` | Pods with it get GPUs of the Kybernate pool. Its handler is containerd's `runc`. |
+| RuntimeClass `kybernate` | Pods with it get GPUs of the Kybernate pool. Its handler is containerd's `runc`, or Kybernate's shim with the disk tier. |
 
 The node agent does not request `nvidia.com/gpu`. It sees all GPUs of its node through the RuntimeClass `nvidia` and only has the driver capability `utility`, so it uses no GPU memory and does not block a GPU for other pods.
 
@@ -155,7 +155,11 @@ kubectl get gpunode gpu-01 -o jsonpath='{range .status.conditions[*]}{.type}={.s
 
 ## 3. Reserve GPUs
 
-A GPU is reserved for Kybernate by adding its UUID to `spec.reservedGPUs` of its `GPUNode`. The UUIDs are the keys of `status.gpus`.
+A GPU is reserved for Kybernate by adding its UUID to `spec.reservedGPUs` of its `GPUNode`. Every entry of `status.gpus` carries its UUID in the field `uuid`:
+
+```bash
+kubectl get gpunode gpu-01 -o jsonpath='{range .status.gpus[*]}{.index} {.uuid}{"\n"}{end}'
+```
 
 ```bash
 kubectl patch gpunode gpu-01 --type merge \
@@ -301,8 +305,182 @@ A process ignoring `CUDA_VISIBLE_DEVICES` could use every pool GPU in a `migrata
     - { name: NCCL_CUMEM_ENABLE, value: "0" }
   ```
 
-  Between GPUs with PCIe peer-to-peer access or NVLink, NCCL and the custom all-reduce of vLLM share GPU memory through CUDA IPC. `cuda-checkpoint` checkpoints that only in processes it launched itself (`cuda-checkpoint --launch-job`), which Kybernate does not do yet. Until it does, set `NCCL_P2P_DISABLE=1` as well and start vLLM with `--disable-custom-all-reduce`. The ranks then exchange data through host shared memory, which costs throughput between the GPUs. This is not verified on NVLink hardware yet.
-- A call of `cuda-checkpoint` that takes longer than five minutes is killed (`--checkpoint-timeout` of the node agent). If the processes cannot be resumed afterwards, the workload shows `Failed`; delete the pod.
+  Between GPUs with PCIe peer-to-peer access or NVLink, NCCL and the custom all-reduce of vLLM share GPU memory through CUDA IPC. The CUDA driver checkpoints that only in processes that `cuda-checkpoint --launch-job` started. The node agent therefore starts every container with two or more GPUs that way: it mounts `cuda-checkpoint` and `kybernate-launch` from the host and puts them in front of the container's command. `kybernate-launch` copies the job file to `/dev/shm`, because the default AppArmor profile of containerd forbids the processes of a container to open it where `cuda-checkpoint` created it, and then starts the command. The pod annotation `kybernate.io/launch-job: "false"` turns this off, `"true"` turns it on for containers with one GPU. The image needs a glibc-based userland for `cuda-checkpoint`. A suspend of ranks with peer-to-peer access that were not started that way is refused, because it would break the workload. With `NCCL_P2P_DISABLE=1` in the container it goes ahead: the ranks then exchange data through host shared memory, which costs throughput.
+- The node agent checkpoints through the checkpoint API of the CUDA driver. If the driver does not offer it, the agent runs `cuda-checkpoint` for every step instead, which takes noticeably longer. Every step that takes longer than five minutes fails (`--checkpoint-timeout` of the node agent). If the processes cannot be resumed afterwards, the workload shows `Failed`; delete the pod.
+
+## 6. The disk tier
+
+With the disk tier, the node agent writes a suspended workload to the node's disk. Its processes end, GPUs and host memory are free, and the pod keeps running for Kubernetes. Read back, the workload is suspended again and resumes as usual. Images on disk also start new pods without a cold start.
+
+The work is done by Kybernate's containerd shim, a runc shim that writes a container with CRIU to disk and back without containerd or the kubelet noticing. The node agent drives it through containerd's task API.
+
+### Enable
+
+**1. Register the shim in containerd** on every GPU node, as the runtime handler `kybernate`. The node agent copies the shim to `/usr/local/bin/containerd-shim-kybernate-v2` when it starts. With K3s, extend the generated containerd configuration through a template:
+
+```bash
+sudo tee /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.tmpl >/dev/null <<'EOF'
+{{ template "base" . }}
+
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.kybernate]
+  runtime_type = "io.containerd.runc.v2"
+  runtime_path = "/usr/local/bin/containerd-shim-kybernate-v2"
+
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.kybernate.options]
+  SystemdCgroup = true
+EOF
+sudo systemctl restart k3s   # k3s-agent on agent nodes
+```
+
+Restarting K3s does not stop running containers. On a cluster, restart one node at a time. Without K3s, add the same two sections to `/etc/containerd/config.toml` and restart containerd.
+
+**2. Set the CRIU options** for runc on every GPU node:
+
+```bash
+sudo tee /etc/criu/runc.conf >/dev/null <<'EOF'
+# NCCL deletes its shared-memory files after opening them: dump them up to 128 MiB each.
+ghost-limit 134217728
+# Semaphores and other unlinked files mapped from /dev/shm.
+link-remap
+# Connections between the processes of a container, for example between tensor-parallel ranks.
+tcp-established
+EOF
+```
+
+**3. Enable the disk tier in the chart** and switch the RuntimeClass to the shim:
+
+```yaml
+nodeAgent:
+  leases:
+    runtimeHandler: kybernate
+    disk:
+      enabled: true
+      containerdSocket: /run/k3s/containerd/containerd.sock   # /run/containerd/containerd.sock without K3s
+      imageDir: /var/lib/kybernate/images
+      diskBudget: 1Ti        # optional
+    ramBudget: 200Gi         # optional
+```
+
+The handler of a RuntimeClass cannot change. When you switch an installation, delete the RuntimeClass before the upgrade, the chart creates it again; running pods are not affected:
+
+```bash
+kubectl delete runtimeclass kybernate
+```
+
+Pods created before the switch keep runc and cannot be written to disk, the node agent refuses with a message in their `GPUWorkload`; recreate them. Keep `imageDir` off the disk of etcd: writing an image can take the disk's whole bandwidth for a while, and etcd then misses its deadlines.
+
+### Write to disk and back
+
+```bash
+kubectl -n <namespace> patch gpuworkload model --type merge -p '{"spec":{"state":"Disk"}}'
+kubectl -n <namespace> patch gpuworkload model --type merge -p '{"spec":{"state":"Running"}}'
+```
+
+A running workload is suspended first, then written to disk. `Running` reads it back and resumes it, `Suspended` only reads it back.
+
+| Phase | Meaning |
+| --- | --- |
+| `Parking` | The suspended processes are being written to disk. |
+| `Disk` | The processes are on disk. Neither GPUs nor host memory are used. |
+| `Restoring` | The processes are being read back. Afterwards the workload is `Suspended`. |
+
+`status.image` names the image, `status.lastParkSeconds` and `status.lastRestoreSeconds` show how long the last transitions took. An image is about as large as the host memory of the suspended workload. While a workload is on disk, `kubectl exec` into it fails.
+
+### Start pods from an image
+
+A pod with the annotation `kybernate.io/restore-from` starts from the image of another pod of the same namespace on the same node, instead of starting its program:
+
+```yaml
+metadata:
+  annotations:
+    kybernate.io/restore-from: model     # the pod whose image to restore
+spec:
+  runtimeClassName: kybernate
+  containers:
+    - name: server                       # same container name as in the image
+      image: <the same image>
+      resources:
+        limits:
+          kybernate.io/gpu: 2            # same number of GPUs as in the image
+```
+
+- The pod holds no GPU until it resumes and may resume on any free GPU set of the pool with the same GPU model. Its container gets the devices of every pool GPU for that; treat it like `migratable`.
+- One image can start several pods at once, each on its own GPUs.
+- With `kybernate.io/standby: "true"`, the pod stays suspended after the restore: a standby that holds host memory but no GPU and resumes in seconds when its `GPUWorkload` is set to `Running`.
+- The image of a pod is deleted together with the pod. With `kybernate.io/keep-image: "true"` on the source pod it stays, so that later pods can restore from it after the source pod is gone. Delete such an image with `rm -r <imageDir>/<namespace>/<pod>`.
+- `kubectl get gpunode <node> -o yaml` lists the images in `status.images` and the use of host memory and disk in `status.tiers`.
+
+A restored process keeps the network addresses it had. Programs whose processes talk to each other through the pod's IP address cannot be restored into another pod. For vLLM, bind the internal sockets to the loopback interface:
+
+```yaml
+env:
+  - { name: VLLM_HOST_IP, value: 127.0.0.1 }
+  - { name: GLOO_SOCKET_IFNAME, value: lo }
+  - { name: NCCL_SOCKET_IFNAME, value: lo }
+```
+
+### Build an image
+
+`kybernate-build` turns a running inference server into an image for later pods. It waits until the pod is ready, warms the server up with synthetic requests, so that kernels are compiled and CUDA graphs captured for the configured prompt lengths, waits until no request runs and writes the workload to disk. It works with servers that speak the OpenAI chat API, such as vLLM.
+
+Start the server as a Kybernate pod with `kybernate.io/keep-image: "true"`, so that the image stays when the pod is deleted, then run the build as a Job in the same namespace:
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: kybernate-build }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: kybernate-build }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: kybernate-editor }
+subjects: [{ kind: ServiceAccount, name: kybernate-build }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: kybernate-build-view }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: view }
+subjects: [{ kind: ServiceAccount, name: kybernate-build }]
+---
+apiVersion: batch/v1
+kind: Job
+metadata: { name: build-model }
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      serviceAccountName: kybernate-build
+      restartPolicy: Never
+      containers:
+        - name: build
+          image: ghcr.io/kybernate/node-agent:<version>
+          command: ["/usr/local/bin/kybernate-build"]
+          args: ["--pod=model", "--port=8000", "--input-tokens=128,1024,4096", "--requests=16", "--concurrency=8"]
+```
+
+The role `kybernate-editor` lets the Job set the `GPUWorkload` to `Disk`, the built-in role `view` lets it read the pod. Afterwards, delete the build pod; pods with `kybernate.io/restore-from: model` start from the image on that node.
+
+### Readiness
+
+A restored server may answer its health check before its CUDA state is back. The node agent sets the pod condition `kybernate.io/gpu-ready` to `True` while the workload runs on its GPUs and to `False` otherwise. List it as a readiness gate, so that the pod receives traffic only then:
+
+```yaml
+spec:
+  readinessGates:
+    - conditionType: kybernate.io/gpu-ready
+```
+
+### Budgets
+
+- `nodeAgent.leases.ramBudget` limits the host memory of suspended workloads on a node. A suspend that would exceed it first writes the workloads that have been suspended longest to disk and sets their `spec.state` to `Disk`. Without the disk tier, it is refused.
+- `nodeAgent.leases.disk.diskBudget` limits the size of all images on a node. Writing a workload that would exceed it is refused; the workload stays suspended.
+
+### Limitations
+
+- Images belong to their node. A pod restores only from an image on its own node, on GPUs of the same model, with the same driver.
+- Restarting the shim of a container on disk loses it: upgrade Kybernate while no workload is on disk. Running containers keep the shim they were started with.
+- CRIU must support everything the processes use. Containers with io_uring, for example, cannot be written to disk; disable it in the workload or block it with a seccomp profile.
+- Deleting a pod on disk takes about ten seconds longer than usual.
 
 ## Update
 

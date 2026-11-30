@@ -1,0 +1,508 @@
+package workload
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/containerd/nri/pkg/api"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/kybernate/kybernate/api/v1alpha1"
+)
+
+// The disk tier. A suspended workload, whose GPU state is in host memory, is
+// written with CRIU into an image on the node's disk by Kybernate's containerd
+// shim. Its processes end, the pod keeps running for Kubernetes. Reading the
+// image back gives a suspended workload again, which resumes as usual.
+//
+// An image can also start new pods: a pod with the annotation
+// kybernate.io/restore-from names the pod whose image it restores. Such a pod
+// leases no GPU until it resumes and may resume on any free GPU set of the
+// pool, so one image can feed several replicas.
+
+const (
+	// AnnotationRestoreFrom on a pod names a pod of the same namespace whose
+	// image on this node the new pod restores instead of starting fresh.
+	// On a container, set by the node agent, it is the image directory for
+	// the shim.
+	AnnotationRestoreFrom = "kybernate.io/restore-from"
+	// AnnotationStandby on a pod restored from an image keeps it suspended
+	// after the restore: a standby that holds no GPU and resumes in seconds.
+	AnnotationStandby = "kybernate.io/standby"
+	// AnnotationKeepImage on a pod keeps its image on disk after the pod is
+	// deleted, so that later pods can restore from it.
+	AnnotationKeepImage = "kybernate.io/keep-image"
+	// AnnotationDeviceGPUs on a container lists the GPUs whose devices it
+	// has, when they differ from the GPUs its processes see.
+	AnnotationDeviceGPUs = "kybernate.io/device-gpus"
+
+	// imageMetaFile is written by the node agent next to the shim's files.
+	imageMetaFile = "kybernate-workload.json"
+)
+
+// Parker moves containers to disk and back. containerd.Tasks implements it.
+type Parker interface {
+	Park(ctx context.Context, containerID, dir string) error
+	Restore(ctx context.Context, containerID string) error
+}
+
+// imageMeta describes an image for the node agent.
+type imageMeta struct {
+	Namespace string    `json:"namespace"`
+	Pod       string    `json:"pod"`
+	PodUID    types.UID `json:"podUID"`
+	Container string    `json:"container"`
+	GPUCount  int       `json:"gpuCount"`
+	// Visible are the GPUs the processes see, Physical the GPUs their state
+	// was on, in the same order.
+	Visible  []string  `json:"visible"`
+	Physical []string  `json:"physical"`
+	Keep     bool      `json:"keep,omitempty"`
+	Created  time.Time `json:"created"`
+	// LaunchJob reports that the container was launched through
+	// cuda-checkpoint, which a restored container must mount as well.
+	LaunchJob bool `json:"launchJob,omitempty"`
+}
+
+var namePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
+
+// imageDir is where the image of a container of a pod lives.
+func (m *Manager) imageDir(namespace, pod, container string) string {
+	return filepath.Join(m.ImageDir, namespace, pod, container)
+}
+
+func readImageMeta(dir string) (*imageMeta, error) {
+	b, err := os.ReadFile(filepath.Join(dir, imageMetaFile))
+	if err != nil {
+		return nil, err
+	}
+	var meta imageMeta
+	if err := json.Unmarshal(b, &meta); err != nil {
+		return nil, fmt.Errorf("reading %s: %w", filepath.Join(dir, imageMetaFile), err)
+	}
+	return &meta, nil
+}
+
+func writeImageMeta(dir string, meta *imageMeta) error {
+	b, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, imageMetaFile), b, 0o600)
+}
+
+func removeImage(dir string) error {
+	var errs error
+	for _, d := range []string{dir, dir + ".work", dir + ".restore"} {
+		errs = errors.Join(errs, os.RemoveAll(d))
+	}
+	return errs
+}
+
+// DefaultShimHandler is the runtime handler of Kybernate's containerd shim.
+const DefaultShimHandler = "kybernate"
+
+func (m *Manager) shimHandler() string {
+	if m.ShimHandler != "" {
+		return m.ShimHandler
+	}
+	return DefaultShimHandler
+}
+
+// errNoShim explains why a container cannot go to disk.
+func (m *Manager) errNoShim(c *container) error {
+	return fmt.Errorf("container %s does not run with Kybernate's containerd shim (runtime handler %s), so it cannot be written to disk; "+
+		"recreate the pod once the RuntimeClass uses that handler", c.Name, m.shimHandler())
+}
+
+// diskReady reports why the disk tier is not available, or "".
+func (m *Manager) diskReady() string {
+	if m.Parker == nil || m.ImageDir == "" {
+		return "the disk tier is not enabled on this node; it needs Kybernate's containerd shim, see the installation guide"
+	}
+	return ""
+}
+
+// park writes a suspended workload to disk.
+func (m *Manager) park(ctx context.Context, key podKey, cs []*container, w *v1alpha1.GPUWorkload) {
+	if why := m.diskReady(); why != "" {
+		m.setPhase(key, v1alpha1.PhaseSuspended, why)
+		return
+	}
+	pod, err := m.getPod(ctx, key.Namespace, key.Name, cs[0].PodUID)
+	if err != nil {
+		m.setPhase(key, v1alpha1.PhaseSuspended, "writing to disk failed: "+err.Error())
+		return
+	}
+	for _, c := range cs {
+		if !c.Shim {
+			m.setPhase(key, v1alpha1.PhaseSuspended, m.errNoShim(c).Error())
+			return
+		}
+	}
+	if err := m.checkDiskBudget(cs); err != nil {
+		m.setPhase(key, v1alpha1.PhaseSuspended, err.Error())
+		m.Log.Warn("not writing a workload to disk", "pod", key.Namespace+"/"+key.Name, "error", err)
+		return
+	}
+	start := m.now()
+	m.setPhase(key, v1alpha1.PhaseParking, "")
+	_ = m.writeStatus(ctx, key, cs)
+
+	var parked []*container
+	for _, c := range cs {
+		dir := m.imageDir(key.Namespace, key.Name, c.Name)
+		if old, err := readImageMeta(dir); err == nil && old.PodUID != c.PodUID && old.Keep {
+			m.failPark(ctx, key, cs, parked, fmt.Errorf("the image %s of an earlier pod of the same name is kept; delete it first", dir))
+			return
+		}
+		if err := removeImage(dir); err != nil {
+			m.failPark(ctx, key, cs, parked, err)
+			return
+		}
+		m.mu.Lock()
+		meta := &imageMeta{
+			Namespace: key.Namespace, Pod: key.Name, PodUID: c.PodUID, Container: c.Name, GPUCount: c.Count,
+			Visible: slices.Clone(c.Visible), Physical: slices.Clone(c.Physical),
+			Keep: pod.Annotations[AnnotationKeepImage] == "true", Created: m.now().UTC(), LaunchJob: c.Job,
+		}
+		m.mu.Unlock()
+		if err := m.Parker.Park(ctx, c.ID, dir); err != nil {
+			m.failPark(ctx, key, cs, parked, err)
+			return
+		}
+		if err := writeImageMeta(dir, meta); err != nil {
+			m.Log.Warn("writing the image description failed", "dir", dir, "error", err)
+		}
+		parked = append(parked, c)
+	}
+	d := m.now().Sub(start)
+	m.setPhase(key, v1alpha1.PhaseDisk, "")
+	m.setImage(key, key.Name)
+	m.setDuration(w, "park", d)
+	m.Log.Info("workload written to disk", "pod", key.Namespace+"/"+key.Name, "seconds", seconds(d))
+	m.changed()
+}
+
+// failPark reports a failed park. Containers already on disk come back, so
+// the workload is suspended again as a whole.
+func (m *Manager) failPark(ctx context.Context, key podKey, cs, parked []*container, err error) {
+	for _, c := range parked {
+		if rerr := m.Parker.Restore(ctx, c.ID); rerr != nil {
+			m.setPhase(key, v1alpha1.PhaseFailed, fmt.Sprintf("writing to disk failed: %v; reading %s back failed: %v; delete the pod", err, c.Name, rerr))
+			m.Log.Error("a workload is partly on disk", "pod", key.Namespace+"/"+key.Name, "error", err, "restore", rerr)
+			return
+		}
+	}
+	m.setPhase(key, v1alpha1.PhaseSuspended, "writing to disk failed: "+err.Error())
+	m.Log.Warn("writing a workload to disk failed, it stays suspended", "pod", key.Namespace+"/"+key.Name, "error", err)
+	_ = m.writeStatus(ctx, key, cs)
+}
+
+// unpark reads a workload back from disk. It is suspended afterwards.
+func (m *Manager) unpark(ctx context.Context, key podKey, cs []*container, w *v1alpha1.GPUWorkload) bool {
+	if why := m.diskReady(); why != "" {
+		m.setPhase(key, v1alpha1.PhaseDisk, why)
+		return false
+	}
+	start := m.now()
+	m.setPhase(key, v1alpha1.PhaseRestoring, "")
+	_ = m.writeStatus(ctx, key, cs)
+	for _, c := range cs {
+		if err := m.Parker.Restore(ctx, c.ID); err != nil {
+			m.setPhase(key, v1alpha1.PhaseFailed, "reading back from disk failed: "+err.Error()+"; delete the pod")
+			m.Log.Error("reading a workload back from disk failed", "pod", key.Namespace+"/"+key.Name, "error", err)
+			return false
+		}
+	}
+	d := m.now().Sub(start)
+	m.setPhase(key, v1alpha1.PhaseSuspended, "")
+	m.setDuration(w, "restore", d)
+	m.Log.Info("workload read back from disk", "pod", key.Namespace+"/"+key.Name, "seconds", seconds(d))
+	return true
+}
+
+// restoreFrom prepares a new container that restores the image named by its
+// pod. It leases no GPU: the container gets the devices of every pool GPU
+// of the image's chip and resumes onto free ones later. It returns false if
+// the pod does not restore from an image.
+func (m *Manager) restoreFrom(pod *corev1.Pod, c *container, adj *api.ContainerAdjustment) (bool, error) {
+	name := pod.Annotations[AnnotationRestoreFrom]
+	if name == "" {
+		return false, nil
+	}
+	if why := m.diskReady(); why != "" {
+		return true, errors.New(why)
+	}
+	if !c.Shim {
+		return true, m.errNoShim(c)
+	}
+	if !namePattern.MatchString(name) {
+		return true, fmt.Errorf("invalid image name %q in the annotation %s", name, AnnotationRestoreFrom)
+	}
+	dir := m.imageDir(pod.Namespace, name, c.Name)
+	meta, err := readImageMeta(dir)
+	if err != nil {
+		return true, fmt.Errorf("no image of pod %s/%s for container %s on node %s: %w", pod.Namespace, name, c.Name, m.NodeName, err)
+	}
+	if meta.GPUCount != c.Count {
+		return true, fmt.Errorf("the image %s holds %d GPUs, the container requests %d", dir, meta.GPUCount, c.Count)
+	}
+	chips := map[string]string{}
+	for _, g := range m.Leases.Pool() {
+		chips[g.UUID] = g.Chip
+	}
+	chip := chips[meta.Physical[0]]
+	var devices []string
+	for _, g := range m.Leases.Pool() {
+		if chip == "" || g.Chip == chip {
+			devices = append(devices, g.UUID)
+		}
+	}
+	if len(devices) < c.Count {
+		return true, fmt.Errorf("the pool of node %s has %d GPUs for an image that needs %d", m.NodeName, len(devices), c.Count)
+	}
+	c.Visible, c.Physical, c.Devices = meta.Visible, meta.Physical, devices
+	c.Isolation = v1alpha1.IsolationMigratable
+	if meta.LaunchJob {
+		// CRIU restores the mounts of the original container.
+		if m.LaunchJob == "" {
+			return true, fmt.Errorf("the image %s was launched through cuda-checkpoint, which the node agent does not mount (--launch-job)", dir)
+		}
+		m.mountLaunchJob(adj)
+		adj.AddAnnotation(AnnotationLaunchedAsJob, "true")
+		c.Job = true
+	}
+	for _, g := range devices {
+		adj.AddCDIDevice(&api.CDIDevice{Name: m.cdiKind() + "=" + g})
+	}
+	adj.AddEnv("NVIDIA_VISIBLE_DEVICES", "void")
+	adj.AddAnnotation(AnnotationRestoreFrom, dir)
+	adj.AddAnnotation(AnnotationVisibleGPUs, strings.Join(c.Visible, ","))
+	adj.AddAnnotation(AnnotationDeviceGPUs, strings.Join(devices, ","))
+	adj.AddAnnotation(AnnotationGPUCount, fmt.Sprint(c.Count))
+	return true, nil
+}
+
+// deleteImage removes the image of a container that ended, unless its pod
+// asked to keep it.
+func (m *Manager) deleteImage(c *container) {
+	if m.ImageDir == "" {
+		return
+	}
+	dir := m.imageDir(c.Pod.Namespace, c.Pod.Name, c.Name)
+	meta, err := readImageMeta(dir)
+	if err != nil || meta.PodUID != c.PodUID || meta.Keep {
+		return
+	}
+	if err := removeImage(dir); err != nil {
+		m.Log.Warn("deleting an image failed", "dir", dir, "error", err)
+		return
+	}
+	// The directories of the pod and the namespace go when they are empty.
+	_ = os.Remove(filepath.Dir(dir))
+	_ = os.Remove(filepath.Dir(filepath.Dir(dir)))
+	m.Log.Info("image deleted", "pod", c.Pod.Namespace+"/"+c.Pod.Name, "container", c.Name)
+	m.changed()
+}
+
+// Images lists the images on the node's disk with their size.
+func (m *Manager) Images() []v1alpha1.DiskImage {
+	if m.ImageDir == "" {
+		return nil
+	}
+	var out []v1alpha1.DiskImage
+	metas, _ := filepath.Glob(filepath.Join(m.ImageDir, "*", "*", "*", imageMetaFile))
+	for _, p := range metas {
+		dir := filepath.Dir(p)
+		meta, err := readImageMeta(dir)
+		if err != nil {
+			continue
+		}
+		out = append(out, v1alpha1.DiskImage{
+			Namespace: meta.Namespace, Pod: meta.Pod, Container: meta.Container,
+			SizeBytes: dirSize(dir), GPUCount: int32(meta.GPUCount), Kept: meta.Keep,
+		})
+	}
+	return out
+}
+
+func dirSize(dir string) int64 {
+	var n int64
+	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			if fi, err := d.Info(); err == nil {
+				n += fi.Size()
+			}
+		}
+		return nil
+	})
+	return n
+}
+
+// checkDiskBudget refuses to write a workload whose memory would not fit
+// into the disk budget next to the images already there.
+func (m *Manager) checkDiskBudget(cs []*container) error {
+	if m.DiskBudget <= 0 {
+		return nil
+	}
+	used := dirSize(m.ImageDir)
+	need := m.memoryOf(cs)
+	if used+need > m.DiskBudget {
+		return fmt.Errorf("the disk budget of %s is exhausted: images use %s, the workload needs about %s", bytes(m.DiskBudget), bytes(used), bytes(need))
+	}
+	return nil
+}
+
+// memoryOf sums the resident memory of the containers' processes. For a
+// suspended workload it includes the GPU memory moved into host memory.
+func (m *Manager) memoryOf(cs []*container) int64 {
+	mem, ok := m.Procs.(MemoryReader)
+	if !ok {
+		return 0
+	}
+	var n int64
+	for _, c := range cs {
+		pids, err := m.Procs.ContainerPIDs(c.ID)
+		if err != nil {
+			continue
+		}
+		for _, pid := range pids {
+			if rss, err := mem.ResidentBytes(pid); err == nil {
+				n += rss
+			}
+		}
+	}
+	return n
+}
+
+// MemoryReader reads the resident memory of a process. checkpoint.Procfs
+// implements it.
+type MemoryReader interface {
+	ResidentBytes(pid int) (int64, error)
+}
+
+func bytes(n int64) string {
+	const gi = 1 << 30
+	return fmt.Sprintf("%.1f GiB", float64(n)/gi)
+}
+
+// makeRoomInRAM keeps suspended workloads within the RAM budget. If the
+// workload about to be suspended would not fit, it writes the workloads that
+// have been suspended longest to disk first. Their desired state becomes
+// Disk, so they stay there until someone resumes them.
+func (m *Manager) makeRoomInRAM(ctx context.Context, key podKey, cs []*container) error {
+	if m.RAMBudget <= 0 {
+		return nil
+	}
+	need := m.gpuMemoryOf(cs)
+	for {
+		used := m.SuspendedMemory()
+		if used+need <= m.RAMBudget {
+			return nil
+		}
+		victim, vcs := m.longestSuspended(key)
+		if victim == nil || m.diskReady() != "" {
+			return fmt.Errorf("the RAM budget of %s is exhausted: suspended workloads use %s, this one needs about %s",
+				bytes(m.RAMBudget), bytes(used), bytes(need))
+		}
+		w, err := m.getWorkload(ctx, *victim)
+		if err != nil {
+			return err
+		}
+		w.Spec.State = v1alpha1.WorkloadDisk
+		if err := m.Client.Update(ctx, w); err != nil {
+			return fmt.Errorf("moving %s/%s to disk to make room in RAM: %w", victim.Namespace, victim.Name, err)
+		}
+		m.Log.Info("moving the longest suspended workload to disk to make room in RAM", "pod", victim.Namespace+"/"+victim.Name, "for", key.Namespace+"/"+key.Name)
+		m.park(ctx, *victim, vcs, w)
+		if m.phase(*victim) != v1alpha1.PhaseDisk {
+			return fmt.Errorf("the RAM budget of %s is exhausted and writing %s/%s to disk failed", bytes(m.RAMBudget), victim.Namespace, victim.Name)
+		}
+		_ = m.writeStatus(ctx, *victim, vcs)
+	}
+}
+
+// longestSuspended returns the suspended workload, other than skip, that has
+// been suspended longest, with its containers.
+func (m *Manager) longestSuspended(skip podKey) (*podKey, []*container) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var best *podKey
+	var at time.Time
+	for k, t := range m.suspended {
+		if k == skip || m.phases[k] != v1alpha1.PhaseSuspended {
+			continue
+		}
+		if best == nil || t.Before(at) {
+			k := k
+			best, at = &k, t
+		}
+	}
+	if best == nil {
+		return nil, nil
+	}
+	var cs []*container
+	for _, c := range m.containers {
+		if c.Pod == *best {
+			cs = append(cs, c)
+		}
+	}
+	return best, cs
+}
+
+// SuspendedMemory is the host memory held by suspended workloads.
+func (m *Manager) SuspendedMemory() int64 {
+	m.mu.Lock()
+	var cs []*container
+	for _, c := range m.containers {
+		if m.phases[c.Pod] == v1alpha1.PhaseSuspended {
+			cs = append(cs, c)
+		}
+	}
+	m.mu.Unlock()
+	return m.memoryOf(cs)
+}
+
+// SetGPUMemory records the used memory of every GPU, by UUID. The agent
+// calls it after every inventory.
+func (m *Manager) SetGPUMemory(used map[string]int64) {
+	m.init()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.gpuMemory = used
+}
+
+// gpuMemoryOf estimates the GPU memory the containers would move into host
+// memory: the used memory of their leased GPUs.
+func (m *Manager) gpuMemoryOf(cs []*container) int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var n int64
+	for _, c := range cs {
+		for _, g := range c.Leased {
+			n += m.gpuMemory[g]
+		}
+	}
+	return n
+}
+
+// Tiers reports the use of the warm and the disk tier.
+func (m *Manager) Tiers() (v1alpha1.TierUsage, []v1alpha1.DiskImage) {
+	usage := v1alpha1.TierUsage{RAMUsedBytes: m.SuspendedMemory(), RAMBudgetBytes: m.RAMBudget, DiskBudgetBytes: m.DiskBudget}
+	images := m.Images()
+	for _, img := range images {
+		usage.DiskUsedBytes += img.SizeBytes
+	}
+	return usage, images
+}

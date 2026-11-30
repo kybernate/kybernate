@@ -133,3 +133,36 @@ func TestRemap(t *testing.T) {
 		t.Fatal("an invisible target GPU was accepted")
 	}
 }
+
+func TestRemapToAnyGPUSet(t *testing.T) {
+	// An image from GPUs 0 and 1 continues on 4 and 5.
+	next, m, err := RemapTo([]string{"g0", "g1"}, []string{"g4", "g5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(next, []string{"g4", "g5"}) || m["g0"] != "g4" || m["g1"] != "g5" {
+		t.Fatalf("next %v map %v", next, m)
+	}
+	// A migratable image saw more GPUs than it used; the extra ones stay
+	// unless the target takes them, then they take the GPUs it left.
+	next, m, err = RemapTo([]string{"g0", "g1", "g2", "g3"}, []string{"g2", "g5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(next, []string{"g2", "g5", "g0", "g3"}) {
+		t.Fatalf("next %v", next)
+	}
+	targets := map[string]bool{}
+	for _, v := range m {
+		if targets[v] {
+			t.Fatalf("map %v is not one-to-one", m)
+		}
+		targets[v] = true
+	}
+	if _, _, err := RemapTo([]string{"g0"}, []string{"g1", "g2"}); err == nil {
+		t.Fatal("too many targets: no error")
+	}
+	if _, _, err := RemapTo([]string{"g0", "g1"}, []string{"g2", "g2"}); err == nil {
+		t.Fatal("repeated target: no error")
+	}
+}

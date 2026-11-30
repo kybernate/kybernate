@@ -5,7 +5,7 @@ import (
 )
 
 // WorkloadState is the desired state of a GPU workload.
-// +kubebuilder:validation:Enum=Running;Suspended
+// +kubebuilder:validation:Enum=Running;Suspended;Disk
 type WorkloadState string
 
 const (
@@ -14,10 +14,14 @@ const (
 	// WorkloadSuspended means the GPU state of the workload's processes is
 	// kept in host memory and its GPUs are free for other workloads.
 	WorkloadSuspended WorkloadState = "Suspended"
+	// WorkloadDisk means the workload's processes, together with their GPU
+	// state, are written to the node's disk and have ended. GPUs and host
+	// memory are free. The pod keeps running for Kubernetes.
+	WorkloadDisk WorkloadState = "Disk"
 )
 
 // WorkloadPhase is the observed state of a GPU workload.
-// +kubebuilder:validation:Enum=Pending;Running;Suspending;Suspended;Waiting;Resuming;Failed
+// +kubebuilder:validation:Enum=Pending;Running;Suspending;Suspended;Waiting;Resuming;Parking;Disk;Restoring;Failed
 type WorkloadPhase string
 
 const (
@@ -35,6 +39,14 @@ const (
 	PhaseWaiting WorkloadPhase = "Waiting"
 	// PhaseResuming means the processes are being restored onto GPUs.
 	PhaseResuming WorkloadPhase = "Resuming"
+	// PhaseParking means the suspended processes are being written to disk.
+	PhaseParking WorkloadPhase = "Parking"
+	// PhaseDisk means the processes are on the node's disk. Neither GPUs nor
+	// host memory are used.
+	PhaseDisk WorkloadPhase = "Disk"
+	// PhaseRestoring means the processes are being read back from disk.
+	// Afterwards they are suspended, with their GPU state in host memory.
+	PhaseRestoring WorkloadPhase = "Restoring"
 	// PhaseFailed means a checkpoint or restore failed. The message tells why.
 	PhaseFailed WorkloadPhase = "Failed"
 )
@@ -55,8 +67,10 @@ const (
 
 // GPUWorkloadSpec is the desired state of a GPU workload.
 type GPUWorkloadSpec struct {
-	// State is Running or Suspended. Suspending keeps the processes alive
-	// and moves their GPU memory into host memory, which frees the GPUs.
+	// State is Running, Suspended or Disk. Suspending keeps the processes
+	// alive and moves their GPU memory into host memory, which frees the
+	// GPUs. Disk writes the suspended processes to the node's disk and frees
+	// the host memory too.
 	// +kubebuilder:default=Running
 	// +optional
 	State WorkloadState `json:"state,omitempty"`
@@ -117,12 +131,22 @@ type GPUWorkloadStatus struct {
 	// LastResumeSeconds is how long the last resume took.
 	// +optional
 	LastResumeSeconds string `json:"lastResumeSeconds,omitempty"`
+	// Image is the name of the image on the node's disk that holds the
+	// workload, or that it was restored from.
+	// +optional
+	Image string `json:"image,omitempty"`
+	// LastParkSeconds is how long writing the workload to disk took.
+	// +optional
+	LastParkSeconds string `json:"lastParkSeconds,omitempty"`
+	// LastRestoreSeconds is how long reading it back from disk took.
+	// +optional
+	LastRestoreSeconds string `json:"lastRestoreSeconds,omitempty"`
 }
 
 // GPUWorkload is a pod with the RuntimeClass kybernate whose containers hold
 // GPUs from the Kybernate pool. The node agent creates it for every such pod,
 // with the pod's name, and deletes it together with the pod. Set spec.state
-// to suspend or resume the workload.
+// to suspend the workload into host memory, write it to disk or resume it.
 //
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
@@ -131,6 +155,7 @@ type GPUWorkloadStatus struct {
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Node",type=string,JSONPath=`.status.nodeName`
 // +kubebuilder:printcolumn:name="Isolation",type=string,JSONPath=`.status.isolation`
+// +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.status.image`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 type GPUWorkload struct {
 	metav1.TypeMeta   `json:",inline"`

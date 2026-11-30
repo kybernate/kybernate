@@ -47,7 +47,8 @@ const (
 	DefaultResourceName = "kybernate.io/gpu"
 )
 
-// Checkpointer suspends and restores processes. checkpoint.Tool implements it.
+// Checkpointer suspends and restores processes. checkpoint.Driver and
+// checkpoint.Tool implement it.
 type Checkpointer interface {
 	State(ctx context.Context, pid int) (string, error)
 	Lock(ctx context.Context, pid int) error
@@ -75,7 +76,28 @@ type Manager struct {
 	Leases  *lease.Manager
 	Tool    Checkpointer
 	Procs   ProcessFinder
-	Log     *slog.Logger
+	// LaunchJob is the host path of cuda-checkpoint. If set, containers with
+	// two or more GPUs are launched through it as a job, see AnnotationLaunchJob.
+	LaunchJob string
+	// Launcher is the host path of kybernate-launch, which jobs start
+	// through; empty starts the command directly under cuda-checkpoint.
+	Launcher string
+	// Parker moves containers to disk and back. Without it, and without
+	// ImageDir, the disk tier is off.
+	Parker Parker
+	// ImageDir is the directory of the images on the node's disk, the same
+	// path on the host and in the node agent's container.
+	ImageDir string
+	// ShimHandler is the containerd runtime handler of Kybernate's shim,
+	// "kybernate" by default.
+	ShimHandler string
+	// DiskBudget limits the size of all images in bytes; 0 means no limit.
+	DiskBudget int64
+	// RAMBudget limits the host memory of suspended workloads in bytes; 0
+	// means no limit. A suspend that would exceed it first writes the
+	// longest-suspended workloads to disk, if the disk tier is on.
+	RAMBudget int64
+	Log       *slog.Logger
 	// Now returns the current time. It defaults to time.Now.
 	Now func() time.Time
 	// OnChange, if set, is called after a workload was suspended or resumed,
@@ -86,7 +108,13 @@ type Manager struct {
 	containers map[string]*container // by container ID
 	phases     map[podKey]v1alpha1.WorkloadPhase
 	messages   map[podKey]string
-	durations  map[podKey][2]string // last suspend and resume seconds
+	durations  map[podKey][4]string // last suspend, resume, park and restore seconds
+	peers      map[string][]string  // GPUs with peer-to-peer access, by UUID
+	images     map[podKey]string    // image name of workloads on or from disk
+	initial    map[podKey]v1alpha1.WorkloadState
+	refused    map[podKey]refusal // a state change that failed and is not retried
+	suspended  map[podKey]time.Time
+	gpuMemory  map[string]int64 // used memory of every GPU, by UUID
 	kick       chan struct{}
 }
 
@@ -103,6 +131,14 @@ type container struct {
 	// Visible are the GPUs the processes see, Physical the physical GPUs
 	// behind them right now, Leased the GPUs held at the moment.
 	Visible, Physical, Leased []string
+	// Devices are the GPUs whose devices the container has, if they differ
+	// from Visible: a container restored from an image has every pool GPU.
+	Devices []string
+	// Job reports that the container was launched through cuda-checkpoint.
+	Job bool
+	// Shim reports that the container runs with Kybernate's containerd shim,
+	// which the disk tier needs.
+	Shim bool
 }
 
 func (m *Manager) init() {
@@ -112,6 +148,10 @@ func (m *Manager) init() {
 		m.containers = map[string]*container{}
 		m.phases = map[podKey]v1alpha1.WorkloadPhase{}
 		m.messages = map[podKey]string{}
+		m.images = map[podKey]string{}
+		m.initial = map[podKey]v1alpha1.WorkloadState{}
+		m.refused = map[podKey]refusal{}
+		m.suspended = map[podKey]time.Time{}
 		m.kick = make(chan struct{}, 1)
 	}
 }
@@ -232,5 +272,8 @@ func (m *Manager) changed() {
 // ensure the checkpoint package satisfies the interfaces.
 var (
 	_ Checkpointer  = checkpoint.Tool{}
+	_ Checkpointer  = (*checkpoint.Driver)(nil)
 	_ ProcessFinder = checkpoint.Procfs{}
+	_ JobReader     = checkpoint.Procfs{}
+	_ MemoryReader  = checkpoint.Procfs{}
 )

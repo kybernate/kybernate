@@ -211,3 +211,40 @@ func Remap(current, target []string) (next []string, deviceMap map[string]string
 	}
 	return next, deviceMap, nil
 }
+
+// RemapTo maps the GPUs a restored process saw (current, physical, in the
+// order of its CUDA_VISIBLE_DEVICES) onto target, which need not be among
+// them: a process restored from an image may continue on any GPU set. The
+// first len(target) GPUs, which hold its state, move to target in order; the
+// others keep their GPU unless target takes it, then they take the GPU it
+// left. It fails if target is longer than current or repeats a GPU.
+func RemapTo(current, target []string) (next []string, deviceMap map[string]string, err error) {
+	if len(target) > len(current) {
+		return nil, nil, fmt.Errorf("%d target GPUs for %d GPUs of the process", len(target), len(current))
+	}
+	seen := map[string]bool{}
+	for _, t := range target {
+		if seen[t] {
+			return nil, nil, fmt.Errorf("GPU %s appears twice in the target", t)
+		}
+		seen[t] = true
+	}
+	next = slices.Clone(target)
+	var freed []string
+	for _, g := range current[:len(target)] {
+		if !seen[g] {
+			freed = append(freed, g)
+		}
+	}
+	for _, g := range current[len(target):] {
+		if seen[g] {
+			g, freed = freed[0], freed[1:]
+		}
+		next = append(next, g)
+	}
+	deviceMap = make(map[string]string, len(current))
+	for i, g := range current {
+		deviceMap[g] = next[i]
+	}
+	return next, deviceMap, nil
+}

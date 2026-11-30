@@ -36,18 +36,24 @@ fmt:
 .PHONY: vet
 vet:
 	go vet ./...
+	cd shim && go vet ./...
 
 .PHONY: test
 test:
 	go test ./...
+	cd shim && go test ./...
 
 .PHONY: lint
 lint:
 	golangci-lint run
+	cd shim && golangci-lint run --config ../.golangci.yml
 
 .PHONY: build
 build: ## Build all binaries into ./bin.
 	go build -trimpath -ldflags "$(LDFLAGS)" -o bin/node-agent ./cmd/node-agent
+	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/kybernate-build ./cmd/kybernate-build
+	cd shim && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ../bin/containerd-shim-kybernate-v2 . \
+		&& CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ../bin/kybernate-launch ./cmd/kybernate-launch
 
 .PHONY: image
 image: ## Build the node-agent image for the local platform.

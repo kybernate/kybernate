@@ -196,3 +196,67 @@ func shortID(id string) string {
 	}
 	return id
 }
+
+// Environ returns the environment of a process.
+func (p Procfs) Environ(pid int) (map[string]string, error) {
+	root := p.Root
+	if root == "" {
+		root = "/proc"
+	}
+	raw, err := os.ReadFile(filepath.Join(root, strconv.Itoa(pid), "environ"))
+	if err != nil {
+		return nil, err
+	}
+	env := map[string]string{}
+	for _, kv := range strings.Split(string(raw), "\x00") {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = v
+		}
+	}
+	return env, nil
+}
+
+// InCheckpointJob reports whether the process belongs to a job launched with
+// cuda-checkpoint --launch-job: the CUDA driver of every process of the job
+// keeps the job file open, the memfd of cuda-checkpoint or the copy that
+// kybernate-launch makes of it.
+func (p Procfs) InCheckpointJob(pid int) (bool, error) {
+	root := p.Root
+	if root == "" {
+		root = "/proc"
+	}
+	dir := filepath.Join(root, strconv.Itoa(pid), "fd")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range entries {
+		target, err := os.Readlink(filepath.Join(dir, e.Name()))
+		if err == nil && (strings.Contains(target, "cudacheckpointjobfile") || strings.HasSuffix(target, "/.kybernate-cuda-job")) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// ResidentBytes returns the resident memory of a process.
+func (p Procfs) ResidentBytes(pid int) (int64, error) {
+	root := p.Root
+	if root == "" {
+		root = "/proc"
+	}
+	raw, err := os.ReadFile(filepath.Join(root, strconv.Itoa(pid), "status"))
+	if err != nil {
+		return 0, err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(line, "VmRSS:"); ok {
+			kb, err := strconv.ParseInt(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v), "kB")), 10, 64)
+			if err != nil {
+				return 0, fmt.Errorf("reading the memory of process %d: %w", pid, err)
+			}
+			return kb << 10, nil
+		}
+	}
+	return 0, nil
+}

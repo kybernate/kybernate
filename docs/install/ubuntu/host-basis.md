@@ -64,8 +64,25 @@ Reboot, then enable persistence mode. Kybernate restores CUDA state onto initial
 sudo reboot
 ```
 
+Ubuntu's `nvidia-persistenced` unit cannot be enabled and starts the daemon with `--no-persistence-mode`. A small unit switches persistence mode on at every boot:
+
 ```bash
-sudo systemctl enable --now nvidia-persistenced
+sudo tee /etc/systemd/system/kybernate-nvidia-persistence.service >/dev/null <<'EOF'
+[Unit]
+Description=Enable NVIDIA GPU persistence mode for Kybernate
+Requires=nvidia-persistenced.service
+After=nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/nvidia-smi -pm 1
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now kybernate-nvidia-persistence.service
 nvidia-smi
 nvidia-smi --query-gpu=index,name,persistence_mode,driver_version --format=csv
 ```

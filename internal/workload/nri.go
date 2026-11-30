@@ -84,12 +84,19 @@ func (m *Manager) Synchronize(ctx context.Context, sandboxes []*api.PodSandbox, 
 		c := &container{
 			Pod: key, PodUID: uid, Name: ctr.GetName(), ID: ctr.GetId(),
 			Count: parseCount(ann[AnnotationGPUCount]), Visible: visible, Physical: slices.Clone(visible),
-			Isolation: v1alpha1.IsolationStrict,
+			Isolation: v1alpha1.IsolationStrict, Shim: sb.GetRuntimeHandler() == m.shimHandler(),
 		}
 		if len(visible) > c.Count {
 			c.Isolation = v1alpha1.IsolationMigratable
 		}
+		c.Job = ann[AnnotationLaunchedAsJob] == "true"
+		if devices := splitList(ann[AnnotationDeviceGPUs]); len(devices) > 0 {
+			c.Devices, c.Isolation = devices, v1alpha1.IsolationMigratable
+		}
 		phase := v1alpha1.PhaseRunning
+		if ann[AnnotationRestoreFrom] != "" {
+			phase = v1alpha1.PhaseSuspended
+		}
 		if w, err := m.getWorkload(ctx, key); err == nil {
 			for _, cl := range w.Status.Containers {
 				if cl.Name == c.Name && cl.ContainerID == c.ID {
@@ -103,7 +110,16 @@ func (m *Manager) Synchronize(ctx context.Context, sandboxes []*api.PodSandbox, 
 				phase = w.Status.Phase
 			}
 		}
-		if phase != v1alpha1.PhaseSuspended && phase != v1alpha1.PhaseWaiting {
+		switch phase {
+		case v1alpha1.PhaseSuspended, v1alpha1.PhaseWaiting, v1alpha1.PhaseDisk, v1alpha1.PhaseParking, v1alpha1.PhaseRestoring:
+			// No GPU held. A workload caught in the middle of moving to or
+			// from disk reports what the shim has done when asked next.
+			// A container restored from an image becomes Suspended once its
+			// processes are back.
+			if phase == v1alpha1.PhaseParking || (phase == v1alpha1.PhaseRestoring && c.Devices == nil) {
+				phase = v1alpha1.PhaseFailed
+			}
+		default:
 			c.Leased = slices.Clone(c.Physical[:min(c.Count, len(c.Physical))])
 			h := lease.Holder{Namespace: key.Namespace, Pod: key.Name, Container: c.Name, ContainerID: c.ID}
 			if err := m.Leases.Claim(h, c.Leased); err != nil {
@@ -114,6 +130,12 @@ func (m *Manager) Synchronize(ctx context.Context, sandboxes []*api.PodSandbox, 
 		m.containers[c.ID] = c
 		if _, ok := m.phases[key]; !ok {
 			m.phases[key] = phase
+			if phase == v1alpha1.PhaseFailed {
+				m.messages[key] = "the node agent restarted while the workload moved to or from disk; delete the pod"
+			}
+			if phase == v1alpha1.PhaseSuspended {
+				m.suspended[key] = m.now()
+			}
 		}
 		m.mu.Unlock()
 		m.Log.Info("workload recovered", "pod", key.Namespace+"/"+key.Name, "container", c.Name, "phase", phase, "leased", c.Leased)
@@ -174,7 +196,29 @@ func (m *Manager) CreateContainer(ctx context.Context, sandbox *api.PodSandbox, 
 		return nil, nil, nil
 	}
 	key := podKey{Namespace: pod.Namespace, Name: pod.Name}
-	c := &container{Pod: key, PodUID: pod.UID, Name: ctr.GetName(), ID: ctr.GetId(), Isolation: isolation, Count: count}
+	c := &container{Pod: key, PodUID: pod.UID, Name: ctr.GetName(), ID: ctr.GetId(), Isolation: isolation, Count: count,
+		Shim: sandbox.GetRuntimeHandler() == m.shimHandler()}
+	restoreAdj := &api.ContainerAdjustment{}
+	if restored, err := m.restoreFrom(pod, c, restoreAdj); restored {
+		if err != nil {
+			m.Log.Warn("cannot restore a container from its image", "pod", key.Namespace+"/"+key.Name, "container", c.Name, "error", err)
+			return nil, nil, fmt.Errorf("kybernate: %w", err)
+		}
+		m.mu.Lock()
+		m.containers[c.ID] = c
+		m.phases[key] = v1alpha1.PhaseRestoring
+		m.images[key] = pod.Annotations[AnnotationRestoreFrom]
+		m.suspended[key] = m.now()
+		if pod.Annotations[AnnotationStandby] == "true" {
+			m.initial[key] = v1alpha1.WorkloadSuspended
+		}
+		delete(m.messages, key)
+		m.mu.Unlock()
+		m.Log.Info("container restores from an image", "pod", key.Namespace+"/"+key.Name, "container", c.Name,
+			"image", pod.Annotations[AnnotationRestoreFrom], "standby", pod.Annotations[AnnotationStandby] == "true", "devices", len(c.Devices))
+		m.Kick()
+		return restoreAdj, nil, nil
+	}
 	if err := m.lease(c); err != nil {
 		m.Log.Warn("no GPUs for a new container, the kubelet retries", "pod", key.Namespace+"/"+key.Name, "container", c.Name, "error", err)
 		return nil, nil, fmt.Errorf("kybernate: %w", err)
@@ -190,13 +234,15 @@ func (m *Manager) CreateContainer(ctx context.Context, sandbox *api.PodSandbox, 
 	adj.AddEnv("NVIDIA_VISIBLE_DEVICES", "void")
 	adj.AddAnnotation(AnnotationVisibleGPUs, strings.Join(c.Visible, ","))
 	adj.AddAnnotation(AnnotationGPUCount, strconv.Itoa(c.Count))
+	job := m.launchJob(pod, c, ctr, adj)
+	c.Job = job
 
 	m.mu.Lock()
 	m.containers[c.ID] = c
 	m.phases[key] = v1alpha1.PhaseRunning
 	delete(m.messages, key)
 	m.mu.Unlock()
-	m.Log.Info("GPUs leased", "pod", key.Namespace+"/"+key.Name, "container", c.Name, "gpus", c.Leased, "isolation", c.Isolation, "visible", len(c.Visible))
+	m.Log.Info("GPUs leased", "pod", key.Namespace+"/"+key.Name, "container", c.Name, "gpus", c.Leased, "isolation", c.Isolation, "visible", len(c.Visible), "launchJob", job)
 	m.Kick()
 	return adj, nil, nil
 }
@@ -219,8 +265,12 @@ func (m *Manager) RemoveContainer(_ context.Context, _ *api.PodSandbox, ctr *api
 func (m *Manager) forget(id, why string) {
 	m.release(id, why)
 	m.mu.Lock()
+	c := m.containers[id]
 	delete(m.containers, id)
 	m.mu.Unlock()
+	if c != nil {
+		m.deleteImage(c)
+	}
 	m.Kick()
 }
 

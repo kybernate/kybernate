@@ -8,12 +8,15 @@ Kybernate is a Go monorepo. All components that run in the cluster are built fro
 | --- | --- |
 | `api/v1alpha1/` | Go types of the custom resources (group `kybernate.io`) |
 | `cmd/node-agent/` | Entry point of the node agent, which runs as a DaemonSet on every GPU node |
+| `cmd/kybernate-build/` | Job that warms an inference server up and writes it to disk as a reusable image |
+| `shim/` | Kybernate's containerd shim, its own Go module: runc with writing containers to disk and restoring them. `shim/cmd/kybernate-launch/` starts the commands of `cuda-checkpoint` jobs |
 | `internal/inventory/` | GPU inventory through NVML: GPUs, VRAM, architecture and links between GPUs |
 | `internal/agent/` | Keeps the `GPUNode` resource of the local node up to date |
 | `internal/deviceplugin/` | Device plugins for `nvidia.com/gpu` and the scheduling slots of `kybernate.io/gpu` |
 | `internal/lease/` | The Kybernate pool and exclusive GPU leases per container, device maps for moving workloads |
-| `internal/checkpoint/` | Finds a container's processes and runs `cuda-checkpoint` |
-| `internal/workload/` | NRI plugin that injects leased GPUs, and the controller of `GPUWorkload`: suspend, resume, migration |
+| `internal/checkpoint/` | Finds a container's processes and checkpoints their CUDA state through the CUDA driver API, or `cuda-checkpoint` as a fallback |
+| `internal/containerd/` | containerd's task API: writing a container to disk and back through the shim |
+| `internal/workload/` | NRI plugin that injects leased GPUs and launches multi-GPU containers as `cuda-checkpoint` jobs, and the controller of `GPUWorkload`: suspend, resume, migration, the disk tier, images and budgets |
 | `internal/version/` | Build information |
 | `config/crd/bases/` | CRDs generated from the API types |
 | `charts/kybernate/` | Helm chart for all components. The CRDs are copied into `files/crds/` and installed and upgraded through the template `crds.yaml`. |
@@ -24,9 +27,9 @@ Kybernate is a Go monorepo. All components that run in the cluster are built fro
 
 | Component | Image | Status |
 | --- | --- | --- |
-| node agent | `ghcr.io/kybernate/node-agent` | GPU inventory (read only): publishes every GPU of its node as a `GPUNode` resource. Reservation is stored, enforcement comes next. |
+| node agent | `ghcr.io/kybernate/node-agent` | GPU inventory and reservations, device plugin, GPU leases, the warm and the disk tier. The image also carries the containerd shim, `kybernate-launch` and `kybernate-build`; the agent's init container copies the first two to the host. |
 
-Further components (shim installer, proxy, operator) follow the same pattern: an entry point under `cmd/`, an image `ghcr.io/kybernate/<component>` and a switch in the Helm chart.
+Further components (proxy, operator) follow the same pattern: an entry point under `cmd/`, an image `ghcr.io/kybernate/<component>` and a switch in the Helm chart.
 
 ## Requirements
 
@@ -98,6 +101,8 @@ Kybernate follows [Semantic Versioning](https://semver.org/). All components and
 | --- | --- |
 | `v0.1.0` | GPU inventory as `GPUNode` resources |
 | `v0.2.0` | GPUs blocked by kubelet allocation, reservations that wait for the release, immediate reaction to changes, CRD upgraded with the chart. Enforcement: the Kybernate device plugin replaces the NVIDIA device plugin and offers `nvidia.com/gpu` without the reserved GPUs, NVLink-aware allocation, admission policy against bypassing it. |
+| `v0.3.0` | GPU leases for pods with the RuntimeClass `kybernate`, `GPUWorkload`, suspend and resume to host memory |
+| `v0.4.0` | The disk tier with Kybernate's containerd shim, images that start new pods and standbys, `kybernate-build`, budgets, launch jobs for tensor-parallel workloads with peer-to-peer access, checkpoints through the CUDA driver API |
 
 ## Acceptance and end-to-end tests
 
