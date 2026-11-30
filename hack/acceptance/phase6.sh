@@ -169,12 +169,15 @@ expect "both images are on the node and the build pods are gone" 120 bash -c "
 expect "model a keeps its minimum of one standby, suspended without GPUs" 600 standby_suspended a
 check "the gateway lists both models" bash -c "curl -s $URL/v1/models | grep -q '\"id\":\"a\"' && curl -s $URL/v1/models | grep -q '\"id\":\"b\"'"
 
+# The gateway answers as soon as a replica is ready and records the start
+# in the model's status a moment later.
+
 # --- T02 First request ---------------------------------------------------
 echo "--- T02 a request for a model without a replica starts one"
 start=$SECONDS
 check "model a answers through the gateway, its GPU memory intact" answers a
 echo "      first answer of a after $((SECONDS - start)) s"
-check "model a started from its standby" bash -c "[[ \$($KUBECTL -n $NS get model a -o jsonpath='{.status.lastActivation.source}') == Standby ]]"
+expect "model a started from its standby" 30 bash -c "[[ \$($KUBECTL -n $NS get model a -o jsonpath='{.status.lastActivation.source}') == Standby ]]"
 check "model a has one replica" bash -c "[[ \$($KUBECTL -n $NS get pods -l kybernate.io/model=a,kybernate.io/role=Replica -o name | wc -l) -eq 1 ]]"
 A1=$(k -n "$NS" get pods -l kybernate.io/model=a,kybernate.io/role=Replica -o jsonpath='{.items[0].metadata.name}')
 
@@ -192,7 +195,7 @@ wait $SP
 check "the stream of a finished with all tokens" bash -c "grep -q '\"11 \"' $stream && grep -q 'DONE' $stream"
 check "b was answered only after the stream of a ended (${switch}s)" test "$switch" -ge 4
 check "the replica of a was ended for b" bash -c "out=\$($KUBECTL -n $NS get pod $A1 --ignore-not-found -o jsonpath='{.metadata.name}/{.metadata.deletionTimestamp}'); [[ -z \$out || \$out != */ ]]"
-check "b's start lists the ended replica of a" bash -c "$KUBECTL -n $NS get model b -o jsonpath='{.status.lastActivation.evicted}' | grep -q $A1"
+expect "b's start lists the ended replica of a" 30 bash -c "$KUBECTL -n $NS get model b -o jsonpath='{.status.lastActivation.evicted}' | grep -q $A1"
 check "no new image was written" bash -c "[[ \$($KUBECTL get gpunode $NODE -o jsonpath='{range .status.images[?(@.namespace==\"$NS\")]}{.pod} {end}' | wc -w) -eq 2 ]]"
 rm -f "$stream"
 
@@ -202,7 +205,7 @@ expect "the standby of a is refilled from its image" 600 standby_suspended a
 start=$SECONDS
 check "model a answers again" answers a
 echo "      a after b in $((SECONDS - start)) s"
-check "a started again from a standby" bash -c "[[ \$($KUBECTL -n $NS get model a -o jsonpath='{.status.lastActivation.source}') == Standby ]]"
+expect "a started again from a standby" 30 bash -c "[[ \$($KUBECTL -n $NS get model a -o jsonpath='{.status.lastActivation.source}') == Standby ]]"
 check "the images are unchanged" bash -c "imgs=\$($KUBECTL get gpunode $NODE -o jsonpath='{range .status.images[?(@.namespace==\"$NS\")]}{.pod} {end}'); [[ \$imgs == *$IMG_A* && \$imgs == *$IMG_B* && \$(echo \$imgs | wc -w) -eq 2 ]]"
 
 # --- T05 Errors and statistics -------------------------------------------
