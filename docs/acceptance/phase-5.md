@@ -20,3 +20,19 @@ Pass the `kubectl` command in `KUBECTL` if it is not `kubectl`, for example `KUB
 | T06 | An image with `kybernate.io/keep-image` stays after its pod is deleted. The image of a pod without it is deleted with the pod. |
 
 The script leaves the kept image of T05 on the node; it prints its path.
+
+## Build and restore a model
+
+The script tests the disk tier with small PyTorch workloads. This part takes a real inference server through the build and two restores, as planned for the phase. It needs a vLLM image and a model, and shell access to the GPU node for the checksums.
+
+1. Start vLLM as a Kybernate pod with `kybernate.io/keep-image: "true"`, the readiness gate `kybernate.io/gpu-ready` and its internal sockets on loopback, see [Start pods from an image](../install/kybernate.md#start-pods-from-an-image). With tensor parallelism, request two or more GPUs.
+2. Run `kybernate-build` as a Job, see [Build an image](../install/kybernate.md#build-an-image). It must complete, and its log shows the warm-up and the image.
+3. Delete the build pod. On the node, record the checksums of the image files, without the CRIU logs:
+
+   ```bash
+   cd <imageDir>/<namespace>/<pod>/<container>
+   find . -type f ! -name '*.log' | sort | xargs sha256sum > /tmp/image.sha256
+   ```
+
+4. Start a pod with `kybernate.io/restore-from: <pod>` and otherwise the same spec. It becomes ready, has its own UID and lease, and answers a fixed request like the original server. Delete it and repeat with a second pod.
+5. Compare the checksums: `sha256sum -c /tmp/image.sha256` reports every file as `OK`.

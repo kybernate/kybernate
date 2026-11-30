@@ -160,7 +160,7 @@ Because a frozen model generation can be resumed more than once, Kybernate can a
   - [Host prerequisites](docs/install/ubuntu/host-basis.md): NVIDIA driver, NVIDIA Container Toolkit, CRIU, `cuda-checkpoint`
   - [K3s, single node](docs/install/ubuntu/k3s/single-node.md)
   - [K3s, multi node](docs/install/ubuntu/k3s/multi-node.md): embedded etcd, every node is control plane and worker
-- [Installing Kybernate](docs/install/kybernate.md): Helm chart from `oci://ghcr.io/kybernate/charts/kybernate`, GPU inventory, reservations
+- [Installing Kybernate](docs/install/kybernate.md): Helm chart from `oci://ghcr.io/kybernate/charts/kybernate`, GPU inventory, reservations, leases, the warm and the disk tier, images and standbys
 
 Every component is installed in its latest release from its upstream source. Nothing is pinned.
 
@@ -172,6 +172,7 @@ For contributors: [Development](docs/development.md) covers the repository layou
 - A checkpoint resumes only on GPUs of the same chip type with enough VRAM, and on a node with a matching runtime profile: kernel, NVIDIA driver, CRIU and runc.
 - Tensor parallelism across nodes (NCCL over InfiniBand/RoCE) cannot be checkpointed, because CRIU does not support RDMA resources. Replicas on different nodes are not affected.
 - Containers must not use active `io_uring` mappings, CRIU cannot dump them.
+- Images live on the disk of the node that wrote them. Distributing them between nodes comes with the checkpoint registry.
 
 ## Roadmap
 
