@@ -31,7 +31,7 @@ The cluster is set up with one of the [installation guides](README.md). In parti
 | ClusterRoles `kybernate-viewer` and `kybernate-editor` | Read `GPUNode` and `GPUWorkload` resources, or also change reservations and suspend or resume workloads. They are added to the built-in roles `view` and `edit`. |
 | ValidatingAdmissionPolicy `<release>-gpu-access` | Rejects pods that bypass the device plugin, see [How reservations are enforced](#4-how-reservations-are-enforced), and checks the requests of Kybernate workloads |
 | CRD `gpuworkloads.kybernate.io` | One `GPUWorkload` per Kybernate pod, to suspend and resume it, see [Run workloads on the Kybernate pool](#5-run-workloads-on-the-kybernate-pool) |
-| RuntimeClass `kybernate` | Pods with it get GPUs of the Kybernate pool. Its handler is containerd's `runc`. |
+| RuntimeClass `kybernate` | Pods with it get GPUs of the Kybernate pool. Its handler is containerd's `runc`, or Kybernate's shim with the disk tier. |
 
 The node agent does not request `nvidia.com/gpu`. It sees all GPUs of its node through the RuntimeClass `nvidia` and only has the driver capability `utility`, so it uses no GPU memory and does not block a GPU for other pods.
 
@@ -367,7 +367,7 @@ The handler of a RuntimeClass cannot change. When you switch an installation, de
 kubectl delete runtimeclass kybernate
 ```
 
-Pods created before the switch keep runc and cannot be written to disk; recreate them. Keep `imageDir` off the disk of etcd: writing an image can take the disk's whole bandwidth for a while, and etcd then misses its deadlines.
+Pods created before the switch keep runc and cannot be written to disk, the node agent refuses with a message in their `GPUWorkload`; recreate them. Keep `imageDir` off the disk of etcd: writing an image can take the disk's whole bandwidth for a while, and etcd then misses its deadlines.
 
 ### Write to disk and back
 
