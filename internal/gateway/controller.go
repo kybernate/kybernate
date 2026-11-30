@@ -176,6 +176,7 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 
 	if hasImage {
+		c.resumeStrandedReplicas(ctx, m, pods.Items)
 		c.reconcileStandbys(ctx, m, pods.Items)
 		c.endIdle(ctx, m, pods.Items)
 		if need, first := c.Router.NeedsReplica(key); need {
@@ -342,6 +343,28 @@ func (c *Controller) adoptImage(ctx context.Context, m *v1alpha1.Model, hash str
 func transient(err error) bool {
 	return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsTooManyRequests(err) ||
 		apierrors.IsServiceUnavailable(err) || apierrors.IsInternalError(err) || strings.Contains(err.Error(), "request timed out")
+}
+
+// resumeStrandedReplicas sets replicas back to Running whose start was cut
+// short, for example by a timeout of the API server after the standby had
+// become a replica but before it was told to resume.
+func (c *Controller) resumeStrandedReplicas(ctx context.Context, m *v1alpha1.Model, pods []corev1.Pod) {
+	for i := range pods {
+		p := &pods[i]
+		if roleOf(p) != v1alpha1.RoleReplica || podGone(p) || time.Since(p.CreationTimestamp.Time) < time.Minute {
+			continue
+		}
+		w := &v1alpha1.GPUWorkload{}
+		if err := c.Client.Get(ctx, client.ObjectKeyFromObject(p), w); err != nil {
+			continue
+		}
+		if w.Spec.State == v1alpha1.WorkloadSuspended && w.Status.Phase == v1alpha1.PhaseSuspended {
+			c.Log.Info("resuming a replica whose start was cut short", "model", m.Namespace+"/"+m.Name, "pod", p.Name)
+			patch := client.MergeFrom(w.DeepCopy())
+			w.Spec.State = v1alpha1.WorkloadRunning
+			_ = c.Client.Patch(ctx, w, patch)
+		}
+	}
 }
 
 // reconcileStandbys asks for more standbys or deletes extra ones.

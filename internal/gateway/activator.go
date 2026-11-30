@@ -13,6 +13,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
@@ -297,10 +298,12 @@ func (a *Activator) activate(ctx context.Context, node string, key types.Namespa
 		pod = standby
 		patch := client.MergeFrom(pod.DeepCopy())
 		pod.Labels[LabelRole] = string(v1alpha1.RoleReplica)
-		if err := a.Client.Patch(ctx, pod, patch); err != nil {
+		if err := retry.OnError(retry.DefaultBackoff, transient, func() error { return a.Client.Patch(ctx, pod, patch) }); err != nil {
 			return fmt.Errorf("making standby %s a replica: %w", pod.Name, err)
 		}
-		if err := a.setState(ctx, client.ObjectKeyFromObject(pod), v1alpha1.WorkloadRunning); err != nil {
+		if err := retry.OnError(retry.DefaultBackoff, transient, func() error {
+			return a.setState(ctx, client.ObjectKeyFromObject(pod), v1alpha1.WorkloadRunning)
+		}); err != nil {
 			return err
 		}
 	} else {
@@ -312,7 +315,7 @@ func (a *Activator) activate(ctx context.Context, node string, key types.Namespa
 			return err
 		}
 		pod = newPod(m, v1alpha1.RoleReplica, m.Status.TemplateHash, m.Status.Image)
-		if err := a.Client.Create(ctx, pod); err != nil {
+		if err := retry.OnError(retry.DefaultBackoff, transient, func() error { return a.Client.Create(ctx, pod) }); err != nil && !apierrors.IsAlreadyExists(err) {
 			return fmt.Errorf("creating a replica from the image: %w", err)
 		}
 	}
@@ -336,7 +339,7 @@ func (a *Activator) recordActivation(ctx context.Context, key types.NamespacedNa
 	}
 	patch := client.MergeFrom(m.DeepCopy())
 	m.Status.LastActivation = &act
-	return client.IgnoreNotFound(a.Client.Status().Patch(ctx, m, patch))
+	return client.IgnoreNotFound(retry.OnError(retry.DefaultBackoff, transient, func() error { return a.Client.Status().Patch(ctx, m, patch) }))
 }
 
 // setState sets the desired state of a pod's GPUWorkload.

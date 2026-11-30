@@ -321,3 +321,20 @@ func TestBuildPodNamesDifferPerModel(t *testing.T) {
 		t.Fatalf("name %q longer than 63", n)
 	}
 }
+
+// A replica left suspended by a start that was cut short resumes.
+func TestControllerResumesStrandedReplicas(t *testing.T) {
+	a := testModel("a", 1)
+	p := podOf(a, "a-1", v1alpha1.RoleReplica, false)
+	p.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
+	w := workloadOf("a-1", v1alpha1.PhaseSuspended)
+	w.Spec.State = v1alpha1.WorkloadSuspended
+	c := newClient(t, a, p, w)
+	ctl := &Controller{Client: c, Log: quiet()}
+	ctl.resumeStrandedReplicas(context.Background(), a, []corev1.Pod{*p})
+	got := &v1alpha1.GPUWorkload{}
+	_ = c.Get(context.Background(), client.ObjectKeyFromObject(w), got)
+	if got.Spec.State != v1alpha1.WorkloadRunning {
+		t.Fatalf("state %q, want Running", got.Spec.State)
+	}
+}
