@@ -44,7 +44,7 @@ type Activator struct {
 	mu       sync.Mutex
 	nodes    map[string]*nodeQueue
 	pending  map[taskKey]bool
-	failures map[types.NamespacedName]*failure
+	failures map[taskKey]*failure
 }
 
 // failure is the backoff of a model after failed tasks.
@@ -64,24 +64,29 @@ const (
 func (a *Activator) LastError(key types.NamespacedName) string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if f := a.failures[key]; f != nil && time.Now().Before(f.until) {
-		return f.err
+	for tk, f := range a.failures {
+		if tk.model == key && time.Now().Before(f.until) {
+			return f.err
+		}
 	}
 	return ""
 }
 
-func (a *Activator) backingOff(key types.NamespacedName) bool {
+// backingOff reports whether tasks of this kind wait after failures. The
+// kinds back off separately, so that a failed refill of standbys does not
+// delay the replica that waiting requests need.
+func (a *Activator) backingOff(key taskKey) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	f := a.failures[key]
 	return f != nil && time.Now().Before(f.until)
 }
 
-func (a *Activator) record(key types.NamespacedName, err error) {
+func (a *Activator) record(key taskKey, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.failures == nil {
-		a.failures = map[types.NamespacedName]*failure{}
+		a.failures = map[taskKey]*failure{}
 	}
 	if err == nil {
 		delete(a.failures, key)
@@ -175,7 +180,7 @@ func (a *Activator) work(ctx context.Context, node string, q *nodeQueue) {
 				continue
 			}
 		}
-		if a.backingOff(t.model) {
+		if a.backingOff(t) {
 			if a.OnDone != nil {
 				a.OnDone(t.model)
 			}
@@ -191,11 +196,14 @@ func (a *Activator) work(ctx context.Context, node string, q *nodeQueue) {
 			err = a.freeForBuild(ctx, node, t.model)
 		}
 		switch {
+		case errors.Is(err, errPodDeleted):
+			// Someone else ended the pod; not a reason to wait.
+			a.Log.Info("task given up", "node", node, "model", t.model.String(), "task", t.kind.String(), "reason", err)
 		case err != nil && !errors.Is(err, errNothingToDo) && ctx.Err() == nil:
 			a.Log.Warn("task failed", "node", node, "model", t.model.String(), "task", t.kind.String(), "error", err)
-			a.record(t.model, err)
+			a.record(t, err)
 		case err == nil:
-			a.record(t.model, nil)
+			a.record(t, nil)
 		}
 		if a.OnDone != nil {
 			a.OnDone(t.model)
@@ -203,7 +211,12 @@ func (a *Activator) work(ctx context.Context, node string, q *nodeQueue) {
 	}
 }
 
-var errNothingToDo = errors.New("nothing to do")
+var (
+	errNothingToDo = errors.New("nothing to do")
+	// errPodDeleted means the pod of a task was deleted, by the controller
+	// following the plan or by someone else.
+	errPodDeleted = errors.New("the pod was deleted")
+)
 
 func (a *Activator) poll() time.Duration {
 	if a.Poll > 0 {
@@ -347,12 +360,15 @@ func (a *Activator) waitReady(ctx context.Context, key types.NamespacedName) err
 		if err := a.Client.Get(ctx, key, p); err != nil {
 			// A pod just created is not in the cache yet.
 			if apierrors.IsNotFound(err) && seen {
-				return errors.New("the pod was deleted")
+				return errPodDeleted
 			}
 		} else {
 			seen = true
 			if podReady(p) {
 				return nil
+			}
+			if p.DeletionTimestamp != nil {
+				return errPodDeleted
 			}
 			if podGone(p) {
 				return fmt.Errorf("the pod ended: %s", p.Status.Phase)
@@ -606,8 +622,11 @@ func (a *Activator) addStandby(ctx context.Context, node string, key types.Names
 		if err == nil {
 			seen = true
 		}
-		if (apierrors.IsNotFound(err) && seen) || (err == nil && podGone(p)) {
-			return fmt.Errorf("standby %s ended while restoring", pod.Name)
+		if (apierrors.IsNotFound(err) && seen) || (err == nil && p.DeletionTimestamp != nil) {
+			return fmt.Errorf("standby %s: %w", pod.Name, errPodDeleted)
+		}
+		if err == nil && podGone(p) {
+			return fmt.Errorf("standby %s ended while restoring: %s", pod.Name, p.Status.Phase)
 		}
 		if err := sleepCtx(ctx2, a.poll()); err != nil {
 			return fmt.Errorf("standby %s not restored in time: %w", pod.Name, err)

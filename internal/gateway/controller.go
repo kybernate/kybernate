@@ -301,10 +301,15 @@ func (c *Controller) reconcileStandbys(ctx context.Context, m *v1alpha1.Model, p
 	case len(standbys) < want:
 		c.Activator.Enqueue(c.ctx, m.Spec.NodeName, client.ObjectKeyFromObject(m), taskStandby)
 	case len(standbys) > want:
+		// The newest go first, but only standbys older than a minute: the
+		// cache may still show a standby that just became a replica.
 		sort.Slice(standbys, func(i, j int) bool {
-			return standbys[i].CreationTimestamp.After(standbys[j].CreationTimestamp.Time)
+			return standbys[j].CreationTimestamp.Before(&standbys[i].CreationTimestamp)
 		})
 		for _, p := range standbys[:len(standbys)-want] {
+			if time.Since(p.CreationTimestamp.Time) < time.Minute {
+				continue
+			}
 			c.Log.Info("deleting a standby beyond the plan", "model", m.Namespace+"/"+m.Name, "pod", p.Name)
 			_ = c.Client.Delete(ctx, p)
 		}
