@@ -292,8 +292,17 @@ func (m *Manager) release(id, why string) {
 
 func (m *Manager) getPod(ctx context.Context, namespace, name string, uid types.UID) (*corev1.Pod, error) {
 	pod := &corev1.Pod{}
-	if err := m.Client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, pod); err != nil {
-		return nil, err
+	key := types.NamespacedName{Namespace: namespace, Name: name}
+	cached := false
+	if m.Pods != nil {
+		if err := m.Pods.Get(ctx, key, pod); err == nil && (uid == "" || pod.UID == uid) {
+			cached = true
+		}
+	}
+	if !cached {
+		if err := m.Client.Get(ctx, key, pod); err != nil {
+			return nil, err
+		}
 	}
 	if uid != "" && pod.UID != uid {
 		return nil, apierrors.NewNotFound(corev1.Resource("pods"), name)

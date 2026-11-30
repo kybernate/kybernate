@@ -57,6 +57,13 @@ standby_suspended() {
 	done
 	return 1
 }
+# The images of this run's models: exactly the two built in T01. Images of
+# earlier runs in the namespace stay on the node and do not count.
+own_images_unchanged() {
+	local imgs
+	imgs=$(images_of_ns | tr ' ' '\n' | grep -E "^($A|$B)-" | sort | tr '\n' ' ')
+	[[ $imgs == "$(printf '%s\n' "$IMG_A" "$IMG_B" | sort | tr '\n' ' ')" ]]
+}
 images_of_ns() { jp gpunode "$NODE" -o jsonpath="{range .status.images[?(@.namespace==\"$NS\")]}{.pod} {end}"; }
 
 # --- Preparation ---------------------------------------------------------
@@ -202,7 +209,7 @@ check "the stream of a finished with all tokens" bash -c "grep -q '\"11 \"' $str
 check "b was answered only after the stream of a ended (${switch}s)" test "$switch" -ge 4
 check "the replica of a was ended for b" bash -c "out=\$($KUBECTL -n $NS get pod $A1 --ignore-not-found -o jsonpath='{.metadata.name}/{.metadata.deletionTimestamp}'); [[ -z \$out || \$out != */ ]]"
 expect "b's start lists the ended replica of a" 30 bash -c "$KUBECTL -n $NS get model $B -o jsonpath='{.status.lastActivation.evicted}' | grep -q $A1"
-check "no new image was written" bash -c "[[ \$($KUBECTL get gpunode $NODE -o jsonpath='{range .status.images[?(@.namespace==\"$NS\")]}{.pod} {end}' | wc -w) -eq 2 ]]"
+check "no new image was written" own_images_unchanged
 rm -f "$stream"
 
 # --- T04 Back to a -------------------------------------------------------
@@ -212,7 +219,7 @@ start=$SECONDS
 check "model a answers again" answers "$A"
 echo "      a after b in $((SECONDS - start)) s"
 expect "a started again from a standby" 30 bash -c "[[ \$($KUBECTL -n $NS get model $A -o jsonpath='{.status.lastActivation.source}') == Standby ]]"
-check "the images are unchanged" bash -c "imgs=\$($KUBECTL get gpunode $NODE -o jsonpath='{range .status.images[?(@.namespace==\"$NS\")]}{.pod} {end}'); [[ \$imgs == *$IMG_A* && \$imgs == *$IMG_B* && \$(echo \$imgs | wc -w) -eq 2 ]]"
+check "the images are unchanged" own_images_unchanged
 
 # --- T05 Errors and statistics -------------------------------------------
 echo "--- T05 errors, idle replicas and statistics"

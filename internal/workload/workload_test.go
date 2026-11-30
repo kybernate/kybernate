@@ -2,6 +2,7 @@ package workload
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -456,4 +457,23 @@ func (e *env) handler() string {
 		return "runc"
 	}
 	return DefaultShimHandler
+}
+
+// slowReader fails every read, like an API server that does not answer.
+type slowReader struct{ client.Client }
+
+func (slowReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	return errors.New("the API server timed out")
+}
+
+// The NRI handler reads the pod from the node's cache and does not need the
+// API server.
+func TestCreateContainerReadsThePodFromTheCache(t *testing.T) {
+	e := newEnv(t, "GPU-a")
+	pod := e.pod("model", 1, "")
+	e.m.Pods = e.c
+	e.m.Client = slowReader{e.c}
+	if _, err := e.start(pod, "main", 10); err != nil {
+		t.Fatalf("container not created from the cached pod: %v", err)
+	}
 }

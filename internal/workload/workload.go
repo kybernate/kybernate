@@ -65,7 +65,11 @@ type ProcessFinder interface {
 
 // Manager is the NRI plugin and the workload controller of one node.
 type Manager struct {
-	Client   client.Client
+	Client client.Client
+	// Pods, if set, reads the pods of this node from a cache. The handlers
+	// of containerd's NRI must answer within seconds, also while the API
+	// server is slow; Client is asked only for pods not in the cache yet.
+	Pods     client.Reader
 	NodeName string
 	// RuntimeClass selects the pods whose containers get leases.
 	RuntimeClass string

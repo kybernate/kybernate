@@ -10,12 +10,15 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/fields"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"strings"
 	"syscall"
 	"time"
@@ -163,6 +166,14 @@ func run(log *slog.Logger, o options) error {
 	if err != nil {
 		return fmt.Errorf("creating the Kubernetes client: %w", err)
 	}
+	// The pods of this node, for the NRI handlers, which must not wait for
+	// a slow API server.
+	podCache, err := cache.New(restConfig, cache.Options{Scheme: scheme, ByObject: map[client.Object]cache.ByObject{
+		&corev1.Pod{}: {Field: fields.OneTermEqualSelector("spec.nodeName", nodeName)},
+	}})
+	if err != nil {
+		return fmt.Errorf("creating the pod cache: %w", err)
+	}
 
 	resourceNames := strings.Split(o.gpuResources, ",")
 	strategy := deviceplugin.Strategy(o.deviceStrategy)
@@ -216,6 +227,7 @@ func run(log *slog.Logger, o options) error {
 		workloads = &workload.Manager{
 			Client:       c,
 			NodeName:     nodeName,
+			Pods:         podCache,
 			RuntimeClass: o.runtimeClass,
 			ResourceName: o.leaseResource,
 			CDIKind:      o.cdiKind,
@@ -254,6 +266,14 @@ func run(log *slog.Logger, o options) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if _, err := podCache.GetInformer(ctx, &corev1.Pod{}); err != nil {
+		return fmt.Errorf("watching the pods of the node: %w", err)
+	}
+	go func() {
+		if err := podCache.Start(ctx); err != nil {
+			log.Warn("the pod cache stopped", "error", err)
+		}
+	}()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
