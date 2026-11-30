@@ -10,7 +10,7 @@ hack/acceptance/phase6.sh <gpu-node>
 
 Pass the `kubectl` command in `KUBECTL` if it is not `kubectl`, and the gateway's Service in `GATEWAY` if it is not `kybernate-system/kybernate-gateway`. The script reaches the gateway through `kubectl port-forward` and needs `curl`. The node needs at least one GPU and no pods holding them. The script reserves every GPU of the node for the test and restores the previous reservations at the end, also if the test fails.
 
-It creates two models, `a` and `b`, that each need every GPU of the node, so that one has to end for the other. Their server is a small OpenAI-compatible server in PyTorch: it keeps 1 GiB per GPU in GPU memory, checks on every request that the memory still holds its value, and streams one token every half second when asked to. Model `a` keeps one standby (`minStandby: 1`), model `b` none and ends after 20 seconds without requests. Set `IMAGE` to use another PyTorch image than `pytorch/pytorch:latest`.
+It creates two models, `a` and `b`, that each need every GPU of the node, so that one has to end for the other. Their server is a small OpenAI-compatible server in PyTorch: it keeps 1 GiB per GPU in GPU memory, checks on every request that the memory still holds its value, and streams one token every half second when asked to. Model `a` keeps one standby (`minStandby: 1`), model `b` none and ends after 20 seconds without requests. Set `IMAGE` to use another PyTorch image than `pytorch/pytorch:latest`, for example the newest one with CUDA 13 for GPUs that `latest` does not support yet, such as Blackwell GPUs.
 
 | Test | What is checked |
 | --- | --- |

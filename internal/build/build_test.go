@@ -162,3 +162,18 @@ func TestBuildLeavesNoConnectionOpen(t *testing.T) {
 		t.Fatalf("%d connections still open", n)
 	}
 }
+
+func TestBuildFailsWhenThePodEnds(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = v1alpha1.AddToScheme(scheme)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "model", Annotations: map[string]string{"kybernate.io/keep-image": "true"}},
+		Status: corev1.PodStatus{Phase: corev1.PodFailed}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
+	b := &Builder{Client: c, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), HTTP: http.DefaultClient, Poll: time.Millisecond}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := b.Build(ctx, Options{Namespace: "ml", Pod: "model"}); err == nil || ctx.Err() != nil {
+		t.Fatalf("err %v, ctx %v: want a failure before the timeout", err, ctx.Err())
+	}
+}

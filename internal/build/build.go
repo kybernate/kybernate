@@ -137,6 +137,12 @@ func (b *Builder) waitReady(ctx context.Context, key types.NamespacedName) (*cor
 					return pod, nil
 				}
 			}
+			if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+				return nil, fmt.Errorf("pod %s ended before it was ready: %s", key, pod.Status.Phase)
+			}
+			if pod.DeletionTimestamp != nil {
+				return nil, fmt.Errorf("pod %s was deleted before it was ready", key)
+			}
 		}
 		if err := sleep(ctx, b.Poll); err != nil {
 			return nil, fmt.Errorf("waiting for pod %s to be ready: %w", key, err)
