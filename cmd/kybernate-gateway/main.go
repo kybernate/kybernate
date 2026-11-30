@@ -16,6 +16,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -35,7 +36,8 @@ import (
 func main() {
 	var (
 		listen, metricsAddr, probeAddr string
-		maxBody, defaultBudget         int64
+		maxBody                        int64
+		defaultBudget                  string
 		planInterval, drainTimeout     time.Duration
 		readyTimeout                   time.Duration
 		leaderElection                 bool
@@ -46,7 +48,7 @@ func main() {
 	flag.StringVar(&metricsAddr, "metrics-listen", ":9090", "address of the Prometheus metrics")
 	flag.StringVar(&probeAddr, "health-listen", ":8081", "address of the health probes")
 	flag.Int64Var(&maxBody, "max-body-bytes", 256<<20, "largest request body, for example audio uploads")
-	flag.Int64Var(&defaultBudget, "default-ram-budget", 0, "host memory in bytes for standbys and cached images on nodes whose agent reports no RAM budget")
+	flag.StringVar(&defaultBudget, "default-ram-budget", "", "host memory for standbys and cached images on nodes whose agent reports no RAM budget, for example 100Gi")
 	flag.DurationVar(&planInterval, "plan-interval", time.Minute, "interval of the standby planner")
 	flag.DurationVar(&drainTimeout, "drain-timeout", 10*time.Minute, "how long a replica may finish its requests before it ends for another model")
 	flag.DurationVar(&readyTimeout, "ready-timeout", 15*time.Minute, "how long a replica may take to become ready")
@@ -63,8 +65,17 @@ func main() {
 	ctrl.SetLogger(logr.FromSlogHandler(log.Handler()))
 	log.Info("starting the Kybernate gateway", "version", version.Version, "commit", version.Commit)
 
+	var budget int64
+	if defaultBudget != "" {
+		q, err := resource.ParseQuantity(defaultBudget)
+		if err != nil {
+			log.Error("invalid --default-ram-budget", "value", defaultBudget, "error", err)
+			os.Exit(2)
+		}
+		budget = q.Value()
+	}
 	if err := run(log, options{
-		listen: listen, metrics: metricsAddr, probe: probeAddr, maxBody: maxBody, budget: defaultBudget,
+		listen: listen, metrics: metricsAddr, probe: probeAddr, maxBody: maxBody, budget: budget,
 		planInterval: planInterval, drainTimeout: drainTimeout, readyTimeout: readyTimeout,
 		leaderElection: leaderElection, leaderNamespace: leaderNamespace,
 	}); err != nil {

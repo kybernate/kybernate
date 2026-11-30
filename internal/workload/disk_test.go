@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -317,5 +318,30 @@ func TestDiskNeedsTheShim(t *testing.T) {
 	e.setState("model", v1alpha1.WorkloadDisk)
 	if w := e.workload("model"); w.Status.Phase != v1alpha1.PhaseSuspended || !strings.Contains(w.Status.Message, "shim") || len(p.calls) != 0 {
 		t.Fatalf("status %+v calls %v", w.Status, p.calls)
+	}
+}
+
+func TestImagesReportTheirPageCacheShare(t *testing.T) {
+	dir := t.TempDir()
+	img := filepath.Join(dir, "ml", "model", "main")
+	if err := os.MkdirAll(img, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(img, "pages-1.img"), make([]byte, 1<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeImageMeta(img, &imageMeta{Namespace: "ml", Pod: "model", Container: "main", GPUCount: 1, Keep: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := warmDir(context.Background(), img); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{ImageDir: dir}
+	imgs := m.Images()
+	if len(imgs) != 1 || imgs[0].SizeBytes < 1<<20 {
+		t.Fatalf("images %+v", imgs)
+	}
+	if runtime.GOOS == "linux" && imgs[0].CachedBytes < 1<<20 {
+		t.Fatalf("a file just read is not reported as cached: %+v", imgs[0])
 	}
 }

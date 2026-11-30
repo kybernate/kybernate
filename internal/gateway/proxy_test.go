@@ -190,8 +190,8 @@ func TestRouterDrainWaitsForRequests(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- r.Drain(context.Background(), keyA, "a-1") }()
 	select {
-	case <-done:
-		t.Fatal("drained with a request in flight")
+	case err := <-done:
+		t.Fatalf("drained with a request in flight: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
 	// No new request goes to a draining replica.

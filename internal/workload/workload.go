@@ -115,6 +115,7 @@ type Manager struct {
 	refused    map[podKey]refusal // a state change that failed and is not retried
 	suspended  map[podKey]time.Time
 	gpuMemory  map[string]int64 // used memory of every GPU, by UUID
+	cache      imageCache
 	kick       chan struct{}
 }
 

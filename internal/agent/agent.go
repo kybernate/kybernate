@@ -48,6 +48,12 @@ type TierReporter interface {
 	Tiers() (v1alpha1.TierUsage, []v1alpha1.DiskImage)
 }
 
+// ImageCacher keeps the images named in the GPUNode's spec in the page
+// cache. The workload manager implements it.
+type ImageCacher interface {
+	SetCachedImages([]v1alpha1.ImageReference)
+}
+
 type LeaseHolders interface {
 	LeaseHolders() map[string]v1alpha1.PodReference
 	Kick()
@@ -205,6 +211,9 @@ func (a *Agent) Sync(ctx context.Context) error {
 		a.setConditions(&gpuNode.Status, collectErr == nil, cdiMissing, cdiErr)
 		a.setLeases(&gpuNode.Status)
 		if a.Tiers != nil {
+			if c, ok := a.Tiers.(ImageCacher); ok {
+				c.SetCachedImages(gpuNode.Spec.CachedImages)
+			}
 			usage, images := a.Tiers.Tiers()
 			gpuNode.Status.Tiers, gpuNode.Status.Images = &usage, images
 		}

@@ -163,7 +163,7 @@ func (p *Planner) planNode(ctx context.Context, node string, models []*v1alpha1.
 	slices.SortFunc(cached, func(a, b v1alpha1.ImageReference) int {
 		return compareKeys(types.NamespacedName{Namespace: a.Namespace, Name: a.Pod}, types.NamespacedName{Namespace: b.Namespace, Name: b.Pod})
 	})
-	if !equality.Semantic.DeepEqual(cached, n.Spec.CachedImages) && !(len(cached) == 0 && len(n.Spec.CachedImages) == 0) {
+	if (len(cached) != 0 || len(n.Spec.CachedImages) != 0) && !equality.Semantic.DeepEqual(cached, n.Spec.CachedImages) {
 		patch := client.MergeFrom(n.DeepCopy())
 		n.Spec.CachedImages = cached
 		if err := p.Client.Patch(ctx, n, patch); err != nil {

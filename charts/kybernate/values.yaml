@@ -135,6 +135,44 @@ nodeAgent:
     limits:
       memory: 128Mi
 
+# The gateway serves an OpenAI-compatible API for all Models of the cluster
+# and starts their replicas on demand: from standbys in host memory or from
+# images on disk, after ending idle replicas of other models if their GPUs
+# are needed. It builds the images of the models and keeps the standbys its
+# planner wants. It needs the leases and the disk tier.
+gateway:
+  enabled: false
+  # The gateway is part of the node agent's image.
+  image:
+    repository: ghcr.io/kybernate/node-agent
+    # Defaults to the chart's appVersion.
+    tag: ""
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 80
+  # Largest request body, for example audio uploads.
+  maxBodyBytes: 268435456
+  # Host memory for standbys and cached images on nodes whose agent has no
+  # ramBudget, for example 100Gi. Without either, the planner keeps only the
+  # minStandby of each model.
+  defaultRamBudget: ""
+  # Interval of the standby planner.
+  planInterval: 1m
+  # How long a replica may finish its requests before it ends for another
+  # model; streams are cut after it.
+  drainTimeout: 10m
+  # How long a replica may take to become ready.
+  readyTimeout: 15m
+  nodeSelector: {}
+  tolerations: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 512Mi
+
 imagePullSecrets: []
 
 crds:
