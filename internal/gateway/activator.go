@@ -306,6 +306,11 @@ func (a *Activator) activate(ctx context.Context, node string, key types.Namespa
 	} else {
 		source = v1alpha1.SourceImage
 		cached = a.imageCached(ctx, node, m)
+		// Ended replicas count against the node's slots until their pods
+		// are gone; the kubelet would reject the new pod before.
+		if err := a.waitSlots(ctx, node, int64(count)); err != nil {
+			return err
+		}
 		pod = newPod(m, v1alpha1.RoleReplica, m.Status.TemplateHash, m.Status.Image)
 		if err := a.Client.Create(ctx, pod); err != nil {
 			return fmt.Errorf("creating a replica from the image: %w", err)
@@ -649,6 +654,22 @@ func (a *Activator) restoring(ctx context.Context, node string) (bool, error) {
 	return false, nil
 }
 
+// waitSlots waits until the node can admit a pod requesting n of
+// Kybernate's GPU resource.
+func (a *Activator) waitSlots(ctx context.Context, node string, n int64) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	for {
+		ok, err := a.slotsFree(ctx, node, n)
+		if err == nil && ok {
+			return nil
+		}
+		if err := sleepCtx(ctx, a.poll()); err != nil {
+			return fmt.Errorf("no free %s slots on node %s for a new pod: %w", ResourceName, node, err)
+		}
+	}
+}
+
 // slotsFree reports whether the node can admit a pod requesting n of
 // Kybernate's GPU resource.
 func (a *Activator) slotsFree(ctx context.Context, node string, n int64) (bool, error) {
@@ -689,6 +710,9 @@ func (a *Activator) freeForBuild(ctx context.Context, node string, key types.Nam
 		}
 	}
 	if _, err := a.makeRoom(ctx, node, key, int(gpuCount(&m.Spec.Template)), true); err != nil {
+		return err
+	}
+	if err := a.waitSlots(ctx, node, int64(gpuCount(&m.Spec.Template))); err != nil {
 		return err
 	}
 	pod := newPod(m, v1alpha1.RoleBuild, hash, "")

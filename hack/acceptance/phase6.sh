@@ -65,11 +65,12 @@ if [[ -z $GPUS || $GPUS -lt 1 ]]; then echo "node $NODE has no GPUNode with GPUs
 PREVIOUS=$(jp gpunode "$NODE" -o jsonpath='{.spec.reservedGPUs}')
 ALL=$(jp gpunode "$NODE" -o jsonpath='{range .status.gpus[*]}"{.uuid}",{end}')
 cleanup() {
-	if [[ -n ${PF:-} ]]; then pkill -P "$PF" 2>/dev/null; kill "$PF" 2>/dev/null; fi
+	if [[ -n ${PF:-} ]]; then kill "$PF" 2>/dev/null; pkill -f "port-forward svc/${GATEWAY##*/} $PORT:80" 2>/dev/null; fi
 	k delete namespace "$NS" --wait=true >/dev/null 2>&1
 	k patch gpunode "$NODE" --type merge -p "{\"spec\":{\"reservedGPUs\":${PREVIOUS:-[]}}}" >/dev/null 2>&1
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM
 k patch gpunode "$NODE" --type merge -p "{\"spec\":{\"reservedGPUs\":[${ALL%,}]}}" >/dev/null
 k create namespace "$NS" >/dev/null 2>&1
 
@@ -157,6 +158,7 @@ model "$B" 20s 0
 ( while true; do k -n "${GATEWAY%%/*}" port-forward "svc/${GATEWAY##*/}" "$PORT:80" >/dev/null 2>&1; sleep 1; done ) &
 PF=$!
 URL=http://127.0.0.1:$PORT
+expect "the gateway answers" 60 curl -sf -m 5 "$URL/healthz"
 ask() { curl -s -m 600 "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "{\"model\":\"$1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"; }
 answers() { ask "$1" | grep -q "\"$1 pid .* memory ok\""; }
 

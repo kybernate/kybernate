@@ -59,6 +59,9 @@ func workloadOf(name string, phase v1alpha1.WorkloadPhase, leased ...string) *v1
 }
 
 func newClient(t *testing.T, objs ...client.Object) client.Client {
+	// The node with slots of Kybernate's GPU resource.
+	objs = append(objs, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{ResourceName: *resource.NewQuantity(16, resource.DecimalSI)}}})
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)
 	_ = v1alpha1.AddToScheme(scheme)
@@ -238,5 +241,29 @@ func TestNewPodRoles(t *testing.T) {
 	}
 	if templateHash(m) == templateHash(testModel("a", 1)) {
 		t.Fatal("the hash ignores the template")
+	}
+}
+
+// A replica is created only when the node has slots for it: an ended
+// replica counts until its pod is gone.
+func TestActivationWaitsForSlots(t *testing.T) {
+	a := testModel("a", 2)
+	node := &v1alpha1.GPUNode{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Status: v1alpha1.GPUNodeStatus{GPUs: []v1alpha1.GPU{
+		{UUID: "GPU-0", State: v1alpha1.GPUStateReserved}, {UUID: "GPU-1", State: v1alpha1.GPUStateReserved},
+	}}}
+	ending := podOf(testModel("b", 15), "b-1", v1alpha1.RoleReplica, false)
+	c := newClient(t, a, node, ending)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	act := &Activator{Client: c, Router: NewRouter(), Log: quiet(), Poll: 5 * time.Millisecond}
+	if ok, _ := act.slotsFree(ctx, "n1", 2); ok {
+		t.Fatal("15 of 16 slots taken, yet 2 reported free")
+	}
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_ = c.Delete(ctx, ending)
+	}()
+	if err := act.waitSlots(ctx, "n1", 2); err != nil {
+		t.Fatalf("slots not seen free after the pod went: %v", err)
 	}
 }

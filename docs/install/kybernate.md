@@ -346,6 +346,9 @@ ghost-limit 134217728
 link-remap
 # Connections between the processes of a container, for example between tensor-parallel ranks.
 tcp-established
+# Connections not yet accepted, for example a health check arriving while the
+# workload is written: drop them instead of failing.
+skip-in-flight
 EOF
 ```
 
