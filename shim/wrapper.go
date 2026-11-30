@@ -510,7 +510,7 @@ func openHolds(ctx context.Context, r *taskAPI.CreateTaskRequest) []*os.File {
 
 func closeAll(fs []*os.File) {
 	for _, f := range fs {
-		f.Close()
+		_ = f.Close()
 	}
 }
 

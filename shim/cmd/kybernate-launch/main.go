@@ -38,7 +38,10 @@ func main() {
 			fmt.Fprintln(os.Stderr, "kybernate-launch: copying the cuda-checkpoint job file:", err)
 			os.Exit(1)
 		}
-		os.Setenv(envJobFile, dst)
+		if err := os.Setenv(envJobFile, dst); err != nil {
+			fmt.Fprintln(os.Stderr, "kybernate-launch:", err)
+			os.Exit(1)
+		}
 	}
 	path, err := exec.LookPath(os.Args[1])
 	if err != nil {
@@ -55,7 +58,7 @@ func copyJobFile(src string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer in.Close()
+	defer func() { _ = in.Close() }()
 	var errs []error
 	for _, dir := range copyDirs {
 		dst := filepath.Join(dir, ".kybernate-cuda-job")

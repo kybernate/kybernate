@@ -46,6 +46,7 @@ test:
 .PHONY: lint
 lint:
 	golangci-lint run
+	cd shim && golangci-lint run --config ../.golangci.yml
 
 .PHONY: build
 build: ## Build all binaries into ./bin.

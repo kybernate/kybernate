@@ -53,6 +53,6 @@ func init() {
 func main() {
 	// CRIU dumps tmpfs mounts with tar and needs GNU tar. K3s puts its BusyBox
 	// tools first in the PATH it hands to containerd and its shims.
-	os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:"+os.Getenv("PATH"))
+	_ = os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:"+os.Getenv("PATH"))
 	shim.RunShim(context.Background(), manager.NewShimManager("io.containerd.runc.v2"))
 }

@@ -20,7 +20,7 @@ func tarDir(root, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer out.Close()
+	defer func() { _ = out.Close() }() // closed below on success
 	tw := tar.NewWriter(out)
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -62,7 +62,7 @@ func tarDir(root, dst string) error {
 				return err
 			}
 			_, err = io.Copy(tw, f)
-			f.Close()
+			_ = f.Close() // read only
 			return err
 		}
 		return nil
@@ -70,7 +70,10 @@ func tarDir(root, dst string) error {
 	if err != nil {
 		return err
 	}
-	return tw.Close()
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	return out.Close()
 }
 
 func untarIfPresent(src, root string) error {
@@ -81,7 +84,7 @@ func untarIfPresent(src, root string) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	defer func() { _ = in.Close() }()
 	tr := tar.NewReader(in)
 	for {
 		h, err := tr.Next()
@@ -115,7 +118,9 @@ func untarIfPresent(src, root string) error {
 				return err
 			}
 			_, err = io.Copy(f, tr)
-			f.Close()
+			if cerr := f.Close(); err == nil {
+				err = cerr
+			}
 			if err != nil {
 				return err
 			}
