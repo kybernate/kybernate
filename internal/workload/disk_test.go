@@ -369,10 +369,10 @@ func TestKeptImageWaitsForExternalConnections(t *testing.T) {
 	if _, err := e.start(pod, "main", 10); err != nil {
 		t.Fatal(err)
 	}
-	e.m.Procs = connProcs{fakeProcs: e.procs, conns: []string{"10.42.4.1:48414"}}
+	e.m.Procs = connProcs{fakeProcs: e.procs, conns: []string{"10.0.0.1:41234"}}
 	e.m.ReconcileAll(context.Background())
 	e.setState("model", v1alpha1.WorkloadDisk)
-	if w := e.workload("model"); w.Status.Phase != v1alpha1.PhaseSuspended || !strings.Contains(w.Status.Message, "10.42.4.1:48414") || len(p.calls) != 0 {
+	if w := e.workload("model"); w.Status.Phase != v1alpha1.PhaseSuspended || !strings.Contains(w.Status.Message, "10.0.0.1:41234") || len(p.calls) != 0 {
 		t.Fatalf("status %+v calls %v", w.Status, p.calls)
 	}
 }
