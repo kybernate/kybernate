@@ -9065,8 +9065,6 @@ spec:
                     description: Time the plan last changed.
                     format: date-time
                     type: string
-                required:
-                - standby
                 type: object
               pods:
                 description: Pods lists the pods of the model.

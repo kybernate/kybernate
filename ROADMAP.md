@@ -9,7 +9,7 @@ Kybernate is built in phases. Each phase ends with documented, reproducible acce
 | 3 | Minimal dashboard: inventory and reservation | `dashboard` | first release `v0.1.0` |
 | 4 | Node agent: GPU leases and the warm tier | `kybernate` | done, see [acceptance](docs/acceptance/phase-4.md) |
 | 5 | Cold tier, local model snapshot builds and restores into new pods | `kybernate` | done, see [acceptance](docs/acceptance/phase-5.md) |
-| 6 | Single-node model switching from prepared snapshots | `kybernate` | planned |
+| 6 | Single-node model switching from prepared snapshots | `kybernate` | in progress |
 | 7 | Cluster scheduling and concurrent replicas from one generation | `kybernate` | planned |
 | 8 | Full dashboard, model availability at zero replicas and access control | `dashboard`, `kybernate` | planned |
 | 9 | Checkpoint registry, snapshot distribution and migration | `kybernate` | planned |

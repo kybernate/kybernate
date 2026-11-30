@@ -47,6 +47,9 @@ type Controller struct {
 	events chan event.GenericEvent
 }
 
+// failedPodTTL is how long pods that ended stay for their logs.
+const failedPodTTL = 10 * time.Minute
+
 // SetupWithManager registers the controller.
 func (c *Controller) SetupWithManager(ctx context.Context, mgr ctrl.Manager) error {
 	c.ctx = ctx
@@ -286,8 +289,10 @@ func (c *Controller) reconcileStandbys(ctx context.Context, m *v1alpha1.Model, p
 		if roleOf(p) == v1alpha1.RoleStandby && !podGone(p) && p.Labels[LabelTemplateHash] == m.Status.TemplateHash {
 			standbys = append(standbys, p)
 		}
-		// Pods that ended are cleaned up.
-		if p.DeletionTimestamp == nil && (p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded) && roleOf(p) != v1alpha1.RoleBuild {
+		// Pods that ended are cleaned up after a while, so that their logs
+		// can be read.
+		if p.DeletionTimestamp == nil && (p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded) &&
+			roleOf(p) != v1alpha1.RoleBuild && time.Since(p.CreationTimestamp.Time) > failedPodTTL {
 			_ = c.Client.Delete(ctx, p)
 		}
 	}
@@ -383,6 +388,11 @@ func (c *Controller) fillStatus(ctx context.Context, m *v1alpha1.Model, pods []c
 		c.mu.Lock()
 		c.wrote[key] = time.Now()
 		c.mu.Unlock()
+	}
+	if msg := c.Activator.LastError(key); msg != "" && m.Status.Phase == v1alpha1.ModelReady {
+		m.Status.Message = "starting a replica failed, retrying later: " + msg
+	} else if m.Status.Phase == v1alpha1.ModelReady {
+		m.Status.Message = ""
 	}
 	m.Status.ObservedGeneration = m.Generation
 }

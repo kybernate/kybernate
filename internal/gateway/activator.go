@@ -41,9 +41,60 @@ type Activator struct {
 	// model again.
 	OnDone func(key types.NamespacedName)
 
-	mu      sync.Mutex
-	nodes   map[string]*nodeQueue
-	pending map[taskKey]bool
+	mu       sync.Mutex
+	nodes    map[string]*nodeQueue
+	pending  map[taskKey]bool
+	failures map[types.NamespacedName]*failure
+}
+
+// failure is the backoff of a model after failed tasks.
+type failure struct {
+	count int
+	until time.Time
+	err   string
+}
+
+const (
+	backoffBase = 10 * time.Second
+	backoffMax  = 5 * time.Minute
+)
+
+// LastError is the error of the last failed task of a model while its
+// backoff lasts, or "".
+func (a *Activator) LastError(key types.NamespacedName) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if f := a.failures[key]; f != nil && time.Now().Before(f.until) {
+		return f.err
+	}
+	return ""
+}
+
+func (a *Activator) backingOff(key types.NamespacedName) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	f := a.failures[key]
+	return f != nil && time.Now().Before(f.until)
+}
+
+func (a *Activator) record(key types.NamespacedName, err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.failures == nil {
+		a.failures = map[types.NamespacedName]*failure{}
+	}
+	if err == nil {
+		delete(a.failures, key)
+		return
+	}
+	f := a.failures[key]
+	if f == nil {
+		f = &failure{}
+		a.failures[key] = f
+	}
+	f.count++
+	d := backoffBase << min(f.count-1, 10)
+	f.until, f.err = time.Now().Add(min(d, backoffMax)), err.Error()
 }
 
 // taskKind orders the work of a node: lower kinds go first.
@@ -124,6 +175,12 @@ func (a *Activator) work(ctx context.Context, node string, q *nodeQueue) {
 				continue
 			}
 		}
+		if a.backingOff(t.model) {
+			if a.OnDone != nil {
+				a.OnDone(t.model)
+			}
+			continue
+		}
 		var err error
 		switch t.kind {
 		case taskFirst, taskMore:
@@ -133,8 +190,12 @@ func (a *Activator) work(ctx context.Context, node string, q *nodeQueue) {
 		case taskBuild:
 			err = a.freeForBuild(ctx, node, t.model)
 		}
-		if err != nil && !errors.Is(err, errNothingToDo) && ctx.Err() == nil {
+		switch {
+		case err != nil && !errors.Is(err, errNothingToDo) && ctx.Err() == nil:
 			a.Log.Warn("task failed", "node", node, "model", t.model.String(), "task", t.kind.String(), "error", err)
+			a.record(t.model, err)
+		case err == nil:
+			a.record(t.model, nil)
 		}
 		if a.OnDone != nil {
 			a.OnDone(t.model)
@@ -305,18 +366,57 @@ func (a *Activator) waitReady(ctx context.Context, key types.NamespacedName) err
 }
 
 // freeGPUs is the number of pool GPUs of the node that no workload holds.
+// The leases come from the GPUWorkloads, which the node agent updates at
+// once, and from the GPUNode, which it updates periodically.
 func (a *Activator) freeGPUs(ctx context.Context, node string) (int, error) {
 	n := &v1alpha1.GPUNode{}
 	if err := a.Client.Get(ctx, types.NamespacedName{Name: node}, n); err != nil {
 		return 0, fmt.Errorf("reading the GPUNode %s: %w", node, err)
 	}
+	leased := map[string]bool{}
+	ws := &v1alpha1.GPUWorkloadList{}
+	if err := a.Client.List(ctx, ws); err != nil {
+		return 0, err
+	}
+	for _, w := range ws.Items {
+		if w.Status.NodeName != node {
+			continue
+		}
+		for _, c := range w.Status.Containers {
+			for _, g := range c.LeasedGPUs {
+				leased[g] = true
+			}
+		}
+	}
 	free := 0
 	for _, g := range n.Status.GPUs {
-		if g.State == v1alpha1.GPUStateReserved && g.LeasedTo == nil {
+		if g.State == v1alpha1.GPUStateReserved && g.LeasedTo == nil && !leased[g.UUID] {
 			free++
 		}
 	}
 	return free, nil
+}
+
+// waitLeased waits until the pod's workload holds its GPUs, so that the
+// next task of the node sees them taken.
+func (a *Activator) waitLeased(ctx context.Context, key types.NamespacedName, count int) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	for {
+		w := &v1alpha1.GPUWorkload{}
+		if err := a.Client.Get(ctx, key, w); err == nil {
+			held := 0
+			for _, c := range w.Status.Containers {
+				held += len(c.LeasedGPUs)
+			}
+			if held >= count || w.Status.Phase == v1alpha1.PhaseFailed {
+				return nil
+			}
+		}
+		if err := sleepCtx(ctx, a.poll()); err != nil {
+			return fmt.Errorf("%s holds no GPUs yet: %w", key.Name, err)
+		}
+	}
 }
 
 // victim is a running replica of another model that may give its GPUs.
@@ -578,7 +678,7 @@ func (a *Activator) freeForBuild(ctx context.Context, node string, key types.Nam
 		return fmt.Errorf("creating the build pod: %w", err)
 	}
 	a.Log.Info("building the image", "model", key.String(), "pod", pod.Name)
-	return nil
+	return a.waitLeased(ctx, client.ObjectKeyFromObject(pod), int(gpuCount(&m.Spec.Template)))
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {

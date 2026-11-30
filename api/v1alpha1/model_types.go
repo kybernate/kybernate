@@ -229,6 +229,7 @@ type ModelStats struct {
 // ModelPlan is what the planner wants to keep ready for the model.
 type ModelPlan struct {
 	// Standby is the number of standbys.
+	// +optional
 	Standby int32 `json:"standby"`
 	// CacheImage keeps the image files in the page cache of the node.
 	// +optional

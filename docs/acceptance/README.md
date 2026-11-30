@@ -9,6 +9,7 @@ Every phase ends with documented, reproducible acceptance tests on real GPU hard
 | 3 – Minimal dashboard | [Phase 3](https://github.com/kybernate/dashboard/blob/main/docs/acceptance.md), in the dashboard repository |
 | 4 – GPU leases and the warm tier | [Phase 4](phase-4.md) |
 | 5 – Cold tier and reusable model snapshots | [Phase 5](phase-5.md) |
+| 6 – Model switching on a node | [Phase 6](phase-6.md) |
 
 ## Automated tests
 
@@ -18,6 +19,7 @@ Every phase ends with documented, reproducible acceptance tests on real GPU hard
 | [`hack/acceptance/phase2.sh`](../../hack/acceptance/phase2.sh) | against the cluster, with `kubectl` | allocations, reservations, enforcement, admission policy and roles on one GPU node |
 | [`hack/acceptance/phase4.sh`](../../hack/acceptance/phase4.sh) | against the cluster, with `kubectl` | leases, suspend and resume, waiting, migration, GPU sets and a node agent restart on one GPU node |
 | [`hack/acceptance/phase5.sh`](../../hack/acceptance/phase5.sh) | against the cluster, with `kubectl` | the disk tier: to disk and back, workloads launched as a `cuda-checkpoint` job, standbys restored from an image onto other GPUs, image cleanup |
+| [`hack/acceptance/phase6.sh`](../../hack/acceptance/phase6.sh) | against the cluster, with `kubectl` and `curl` | models and the gateway: builds, standbys, starts on demand, switching between two models while one streams, idle replicas |
 | [`hack/e2e/chart.sh`](../../hack/e2e/chart.sh) | in CI on k3d, without GPUs | installation, CRD fields, admission policy, uninstall and reinstall |
 
 Tests that need special hardware, such as NVLink or MIG, run only where that hardware exists. Their logic is also covered by unit tests.

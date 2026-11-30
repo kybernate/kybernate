@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
@@ -102,13 +103,28 @@ func main() {
 	flag.Parse()
 
 	if *installShim != "" {
-		for _, src := range []string{shimPath, launcherPath} {
-			if err := copyShim(src, *installShim); err != nil {
-				fmt.Fprintln(os.Stderr, "installing", filepath.Base(src)+":", err)
-				os.Exit(1)
-			}
-			fmt.Println("installed", filepath.Join(*installShim, filepath.Base(src)))
+		if err := copyShim(shimPath, *installShim, filepath.Base(shimPath)); err != nil {
+			fmt.Fprintln(os.Stderr, "installing the shim:", err)
+			os.Exit(1)
 		}
+		fmt.Println("installed", filepath.Join(*installShim, filepath.Base(shimPath)))
+		// Containers mount kybernate-launch from the host, and images of
+		// them refer to that file. Each version gets a file of its own that
+		// is never replaced, so that an upgrade leaves the images intact.
+		name, err := versionedName(launcherPath)
+		if err == nil {
+			if _, statErr := os.Stat(filepath.Join(*installShim, name)); statErr != nil {
+				err = copyShim(launcherPath, *installShim, name)
+			}
+		}
+		if err == nil {
+			err = copyShim(launcherPath, *installShim, filepath.Base(launcherPath))
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "installing kybernate-launch:", err)
+			os.Exit(1)
+		}
+		fmt.Println("installed", filepath.Join(*installShim, name))
 		return
 	}
 
@@ -206,7 +222,7 @@ func run(log *slog.Logger, o options) error {
 			Leases:       leases,
 			Tool:         checkpointer(log, o),
 			LaunchJob:    launchJobPath(o),
-			Launcher:     o.hostLauncher,
+			Launcher:     hostLauncherPath(o.hostLauncher),
 			RAMBudget:    ramBudget,
 			DiskBudget:   diskBudget,
 			Procs:        checkpoint.Procfs{Root: o.procRoot},
@@ -322,7 +338,34 @@ const (
 
 // copyShim installs the shim into dir atomically: running shims keep the old
 // file, new containers start the new one.
-func copyShim(src, dir string) error {
+// versionedName is the file name of a binary with the start of its SHA-256.
+func versionedName(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s-%x", filepath.Base(path), h.Sum(nil)[:6]), nil
+}
+
+// hostLauncherPath is the versioned file of kybernate-launch on the host
+// that matches the agent's image, or the given path if it cannot tell.
+func hostLauncherPath(host string) string {
+	if host == "" {
+		return ""
+	}
+	name, err := versionedName(launcherPath)
+	if err != nil {
+		return host
+	}
+	return filepath.Join(filepath.Dir(host), name)
+}
+
+func copyShim(src, dir, name string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -344,5 +387,5 @@ func copyShim(src, dir string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), filepath.Join(dir, filepath.Base(src)))
+	return os.Rename(tmp.Name(), filepath.Join(dir, name))
 }
