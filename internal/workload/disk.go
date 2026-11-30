@@ -155,6 +155,15 @@ func (m *Manager) park(ctx context.Context, key podKey, cs []*container, w *v1al
 		m.Log.Warn("not writing a workload to disk", "pod", key.Namespace+"/"+key.Name, "error", err)
 		return
 	}
+	if pod.Annotations[AnnotationKeepImage] == "true" {
+		if open := m.externalConnections(ctx, cs); len(open) > 0 {
+			msg := fmt.Sprintf("not written to disk: connections from outside the pod are open (%s), and an image with them cannot start other pods; "+
+				"close them, for example keep health checks from waiting for the GPU, and try again", strings.Join(open, ", "))
+			m.setPhase(key, v1alpha1.PhaseSuspended, msg)
+			m.Log.Warn("not writing a workload to disk", "pod", key.Namespace+"/"+key.Name, "connections", open)
+			return
+		}
+	}
 	start := m.now()
 	m.setPhase(key, v1alpha1.PhaseParking, "")
 	_ = m.writeStatus(ctx, key, cs)
@@ -391,6 +400,48 @@ func (m *Manager) memoryOf(cs []*container) int64 {
 // implements it.
 type MemoryReader interface {
 	ResidentBytes(pid int) (int64, error)
+}
+
+// ConnectionReader lists the connections of a process from outside its pod.
+// Procfs implements it.
+type ConnectionReader interface {
+	ExternalConnections(pid int) ([]string, error)
+}
+
+// connectionWait is how long a kept image waits for connections from
+// outside the pod to close before it is written.
+var connectionWait = 30 * time.Second
+
+// externalConnections waits until the containers have no connection from
+// outside the pod and returns those still open after connectionWait. An
+// image with such a connection cannot start another pod: CRIU cannot bind
+// the old pod address there.
+func (m *Manager) externalConnections(ctx context.Context, cs []*container) []string {
+	r, ok := m.Procs.(ConnectionReader)
+	if !ok {
+		return nil
+	}
+	deadline := m.now().Add(connectionWait)
+	for {
+		var open []string
+		for _, c := range cs {
+			pids, err := m.Procs.ContainerPIDs(c.ID)
+			if err != nil || len(pids) == 0 {
+				continue
+			}
+			conns, _ := r.ExternalConnections(pids[0])
+			open = append(open, conns...)
+		}
+		if len(open) == 0 || !m.now().Before(deadline) || ctx.Err() != nil {
+			return open
+		}
+		t := time.NewTimer(500 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+		case <-t.C:
+		}
+	}
 }
 
 func bytes(n int64) string {

@@ -345,3 +345,34 @@ func TestImagesReportTheirPageCacheShare(t *testing.T) {
 		t.Fatalf("a file just read is not reported as cached: %+v", imgs[0])
 	}
 }
+
+// connProcs reports a connection from outside the pod.
+type connProcs struct {
+	fakeProcs
+	conns []string
+}
+
+func (c connProcs) ExternalConnections(int) ([]string, error) { return c.conns, nil }
+
+// A kept image is not written while a connection from outside the pod is
+// open: no other pod could restore it.
+func TestKeptImageWaitsForExternalConnections(t *testing.T) {
+	old := connectionWait
+	connectionWait = 0
+	defer func() { connectionWait = old }()
+	e, p := diskEnv(t, "GPU-a")
+	pod := e.pod("model", 1, "")
+	pod.Annotations = map[string]string{AnnotationKeepImage: "true"}
+	if err := e.c.Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.start(pod, "main", 10); err != nil {
+		t.Fatal(err)
+	}
+	e.m.Procs = connProcs{fakeProcs: e.procs, conns: []string{"10.42.4.1:48414"}}
+	e.m.ReconcileAll(context.Background())
+	e.setState("model", v1alpha1.WorkloadDisk)
+	if w := e.workload("model"); w.Status.Phase != v1alpha1.PhaseSuspended || !strings.Contains(w.Status.Message, "10.42.4.1:48414") || len(p.calls) != 0 {
+		t.Fatalf("status %+v calls %v", w.Status, p.calls)
+	}
+}

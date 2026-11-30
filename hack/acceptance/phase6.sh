@@ -61,7 +61,7 @@ if [[ -z $GPUS || $GPUS -lt 1 ]]; then echo "node $NODE has no GPUNode with GPUs
 PREVIOUS=$(jp gpunode "$NODE" -o jsonpath='{.spec.reservedGPUs}')
 ALL=$(jp gpunode "$NODE" -o jsonpath='{range .status.gpus[*]}"{.uuid}",{end}')
 cleanup() {
-	[[ -n ${PF:-} ]] && kill "$PF" 2>/dev/null
+	if [[ -n ${PF:-} ]]; then pkill -P "$PF" 2>/dev/null; kill "$PF" 2>/dev/null; fi
 	k delete namespace "$NS" --wait=true >/dev/null 2>&1
 	k patch gpunode "$NODE" --type merge -p "{\"spec\":{\"reservedGPUs\":${PREVIOUS:-[]}}}" >/dev/null 2>&1
 }
@@ -76,7 +76,7 @@ metadata: { name: server }
 data:
   server.py: |
     # A small OpenAI-compatible server. It keeps 1 GiB per GPU in GPU memory
-    # and checks on every request that the memory still holds its value.
+    # and checks on every completion that the memory still holds its value.
     import json, os, sys, time, torch
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     name = os.environ["MODEL"]
@@ -96,7 +96,10 @@ data:
             self.send_response(code); self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
         def do_GET(self):
-            if self.path == "/health": return self.reply(200 if healthy() else 500, {})
+            # The health check must answer without the GPU: while the
+            # workload is suspended, CUDA calls wait, and a waiting probe
+            # connection would end up in the image.
+            if self.path == "/health": return self.reply(200, {})
             if self.path == "/v1/models": return self.reply(200, {"data": [{"id": name}]})
             self.reply(404, {})
         def do_POST(self):
@@ -146,7 +149,8 @@ EOF
 model a 30m 1
 model b 20s 0
 
-k -n "${GATEWAY%%/*}" port-forward "svc/${GATEWAY##*/}" "$PORT:80" >/dev/null 2>&1 &
+# The forward ends when the gateway's pod is replaced; start it again then.
+( while true; do k -n "${GATEWAY%%/*}" port-forward "svc/${GATEWAY##*/}" "$PORT:80" >/dev/null 2>&1; sleep 1; done ) &
 PF=$!
 URL=http://127.0.0.1:$PORT
 ask() { curl -s -m 600 "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "{\"model\":\"$1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"; }
