@@ -218,7 +218,8 @@ func (p Procfs) Environ(pid int) (map[string]string, error) {
 
 // InCheckpointJob reports whether the process belongs to a job launched with
 // cuda-checkpoint --launch-job: the CUDA driver of every process of the job
-// keeps the job file, a memfd, open.
+// keeps the job file open, the memfd of cuda-checkpoint or the copy that
+// kybernate-launch makes of it.
 func (p Procfs) InCheckpointJob(pid int) (bool, error) {
 	root := p.Root
 	if root == "" {
@@ -230,7 +231,8 @@ func (p Procfs) InCheckpointJob(pid int) (bool, error) {
 		return false, err
 	}
 	for _, e := range entries {
-		if target, err := os.Readlink(filepath.Join(dir, e.Name())); err == nil && strings.Contains(target, "cudacheckpointjobfile") {
+		target, err := os.Readlink(filepath.Join(dir, e.Name()))
+		if err == nil && (strings.Contains(target, "cudacheckpointjobfile") || strings.HasSuffix(target, "/.kybernate-cuda-job")) {
 			return true, nil
 		}
 	}

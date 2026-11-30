@@ -148,6 +148,13 @@ func TestProcfsJobAndMemory(t *testing.T) {
 	if in, _ := p.InCheckpointJob(7); in {
 		t.Fatal("not a job member any more")
 	}
+	// A process that only has the copy of kybernate-launch open.
+	if err := os.Symlink("/dev/shm/.kybernate-cuda-job", filepath.Join(fd, "11")); err != nil {
+		t.Fatal(err)
+	}
+	if in, err := p.InCheckpointJob(7); err != nil || !in {
+		t.Fatalf("job member through the copy: %v %v", in, err)
+	}
 	if n, err := p.ResidentBytes(7); err != nil || n != 2048<<10 {
 		t.Fatalf("rss = %d %v", n, err)
 	}
