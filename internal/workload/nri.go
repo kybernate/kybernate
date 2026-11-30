@@ -181,7 +181,12 @@ func running(ctr *api.Container) bool {
 // them as CDI devices.
 func (m *Manager) CreateContainer(ctx context.Context, sandbox *api.PodSandbox, ctr *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
 	m.init()
+	start := m.now()
+	defer m.slow("create", sandbox, ctr, start)
 	pod, err := m.getPod(ctx, sandbox.GetNamespace(), sandbox.GetName(), types.UID(sandbox.GetUid()))
+	if d := m.now().Sub(start); d > slowNRI {
+		m.Log.Warn("reading the pod for NRI was slow", "pod", sandbox.GetNamespace()+"/"+sandbox.GetName(), "seconds", d.Seconds())
+	}
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil, nil
@@ -251,13 +256,15 @@ func (m *Manager) CreateContainer(ctx context.Context, sandbox *api.PodSandbox, 
 // stopped container never runs again: when the kubelet restarts it, it
 // creates a new container with the same name, and the kubelet keeps the
 // stopped one around for its logs.
-func (m *Manager) StopContainer(_ context.Context, _ *api.PodSandbox, ctr *api.Container) ([]*api.ContainerUpdate, error) {
+func (m *Manager) StopContainer(_ context.Context, sandbox *api.PodSandbox, ctr *api.Container) ([]*api.ContainerUpdate, error) {
+	defer m.slow("stop", sandbox, ctr, m.now())
 	m.forget(ctr.GetId(), "stopped")
 	return nil, nil
 }
 
 // RemoveContainer forgets a removed container.
-func (m *Manager) RemoveContainer(_ context.Context, _ *api.PodSandbox, ctr *api.Container) error {
+func (m *Manager) RemoveContainer(_ context.Context, sandbox *api.PodSandbox, ctr *api.Container) error {
+	defer m.slow("remove", sandbox, ctr, m.now())
 	m.forget(ctr.GetId(), "removed")
 	return nil
 }
@@ -327,3 +334,13 @@ func sleep(ctx context.Context, d time.Duration) {
 }
 
 var errNoProcess = errors.New("no CUDA process to suspend yet; the workload must have initialized CUDA")
+
+// slowNRI is the duration of an NRI handler worth a warning: containerd
+// closes the connection of a plugin that takes two seconds.
+const slowNRI = 500 * time.Millisecond
+
+func (m *Manager) slow(what string, sandbox *api.PodSandbox, ctr *api.Container, start time.Time) {
+	if d := m.now().Sub(start); d > slowNRI {
+		m.Log.Warn("an NRI handler was slow", "handler", what, "pod", sandbox.GetNamespace()+"/"+sandbox.GetName(), "container", ctr.GetName(), "seconds", d.Seconds())
+	}
+}
