@@ -338,3 +338,18 @@ func TestControllerResumesStrandedReplicas(t *testing.T) {
 		t.Fatalf("state %q, want Running", got.Spec.State)
 	}
 }
+
+func TestWantStandby(t *testing.T) {
+	m := testModel("a", 1)
+	for _, c := range []struct{ plan, min, max, want int32 }{
+		{plan: 1, min: 0, max: 0, want: 0},
+		{plan: 3, min: 0, max: 2, want: 2},
+		{plan: 0, min: 1, max: 0, want: 1},
+		{plan: 1, min: 0, max: 2, want: 1},
+	} {
+		m.Status.Plan.Standby, m.Spec.MinStandby, m.Spec.MaxStandby = c.plan, c.min, c.max
+		if got := wantStandby(m); got != c.want {
+			t.Errorf("plan %d min %d max %d: %d, want %d", c.plan, c.min, c.max, got, c.want)
+		}
+	}
+}

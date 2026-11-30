@@ -646,12 +646,10 @@ func (a *Activator) addStandby(ctx context.Context, node string, key types.Names
 
 // wantStandby is the number of standbys the model should have.
 func wantStandby(m *v1alpha1.Model) int32 {
-	n := m.Status.Plan.Standby
-	n = max(n, m.Spec.MinStandby)
-	if m.Spec.MaxStandby > 0 || m.Spec.MinStandby > 0 {
-		n = min(n, max(m.Spec.MaxStandby, m.Spec.MinStandby))
-	}
-	return n
+	// maxStandby defaults to 2 in the CRD; an explicit 0 keeps none beyond
+	// minStandby.
+	n := max(m.Status.Plan.Standby, m.Spec.MinStandby)
+	return min(n, max(m.Spec.MaxStandby, m.Spec.MinStandby))
 }
 
 // restoring reports whether a workload on the node is being read from disk.
