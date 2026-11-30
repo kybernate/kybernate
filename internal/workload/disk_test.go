@@ -304,3 +304,18 @@ func TestImageOfAJobMountsCudaCheckpoint(t *testing.T) {
 		t.Fatalf("CRIU needs the mount of the original container: %v", m)
 	}
 }
+
+// A container started with runc would really end on a checkpoint with exit.
+func TestDiskNeedsTheShim(t *testing.T) {
+	e, p := diskEnv(t, "GPU-a")
+	e.runc = true
+	pod := e.pod("model", 1, "")
+	if _, err := e.start(pod, "main", 10); err != nil {
+		t.Fatal(err)
+	}
+	e.m.ReconcileAll(context.Background())
+	e.setState("model", v1alpha1.WorkloadDisk)
+	if w := e.workload("model"); w.Status.Phase != v1alpha1.PhaseSuspended || !strings.Contains(w.Status.Message, "shim") || len(p.calls) != 0 {
+		t.Fatalf("status %+v calls %v", w.Status, p.calls)
+	}
+}

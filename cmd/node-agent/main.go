@@ -60,6 +60,7 @@ type options struct {
 	hostLauncher       string
 	launchJob          bool
 	containerdSocket   string
+	shimHandler        string
 	imageDir           string
 	ramBudget          string
 	diskBudget         string
@@ -90,6 +91,7 @@ func main() {
 	flag.StringVar(&o.hostLauncher, "host-launcher", "", "path of kybernate-launch on the host; jobs start through it, so that their processes may open the job file")
 	flag.StringVar(&o.hostCudaCheckpoint, "host-cuda-checkpoint", "/usr/local/bin/cuda-checkpoint", "path of cuda-checkpoint on the host, mounted into containers launched as a job")
 	flag.StringVar(&o.containerdSocket, "containerd-socket", "", "containerd's socket; enables the disk tier together with --image-dir. The RuntimeClass must use Kybernate's containerd shim")
+	flag.StringVar(&o.shimHandler, "shim-handler", workload.DefaultShimHandler, "containerd runtime handler of Kybernate's shim; only containers of pods with it can go to disk")
 	flag.StringVar(&o.imageDir, "image-dir", "/var/lib/kybernate/images", "directory of the images on the node's disk, the same path on the host and in the agent's container")
 	flag.StringVar(&o.ramBudget, "ram-budget", "", "limit for the host memory of suspended workloads, for example 200Gi; empty means no limit")
 	flag.StringVar(&o.diskBudget, "disk-budget", "", "limit for the size of all images on disk, for example 1Ti; empty means no limit")
@@ -225,7 +227,7 @@ func run(log *slog.Logger, o options) error {
 				return err
 			}
 			defer func() { _ = tasks.Close() }()
-			workloads.Parker, workloads.ImageDir = tasks, o.imageDir
+			workloads.Parker, workloads.ImageDir, workloads.ShimHandler = tasks, o.imageDir, o.shimHandler
 			log.Info("disk tier enabled", "images", o.imageDir, "containerd", o.containerdSocket)
 		}
 		a.Inventory = workloads

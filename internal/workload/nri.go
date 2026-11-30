@@ -84,7 +84,7 @@ func (m *Manager) Synchronize(ctx context.Context, sandboxes []*api.PodSandbox, 
 		c := &container{
 			Pod: key, PodUID: uid, Name: ctr.GetName(), ID: ctr.GetId(),
 			Count: parseCount(ann[AnnotationGPUCount]), Visible: visible, Physical: slices.Clone(visible),
-			Isolation: v1alpha1.IsolationStrict,
+			Isolation: v1alpha1.IsolationStrict, Shim: sb.GetRuntimeHandler() == m.shimHandler(),
 		}
 		if len(visible) > c.Count {
 			c.Isolation = v1alpha1.IsolationMigratable
@@ -196,7 +196,8 @@ func (m *Manager) CreateContainer(ctx context.Context, sandbox *api.PodSandbox, 
 		return nil, nil, nil
 	}
 	key := podKey{Namespace: pod.Namespace, Name: pod.Name}
-	c := &container{Pod: key, PodUID: pod.UID, Name: ctr.GetName(), ID: ctr.GetId(), Isolation: isolation, Count: count}
+	c := &container{Pod: key, PodUID: pod.UID, Name: ctr.GetName(), ID: ctr.GetId(), Isolation: isolation, Count: count,
+		Shim: sandbox.GetRuntimeHandler() == m.shimHandler()}
 	restoreAdj := &api.ContainerAdjustment{}
 	if restored, err := m.restoreFrom(pod, c, restoreAdj); restored {
 		if err != nil {

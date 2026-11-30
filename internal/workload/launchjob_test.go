@@ -32,7 +32,7 @@ func (e *env) create(name string, gpus int64, annotations map[string]string, arg
 		}
 	}
 	adj, _, err := e.m.CreateContainer(context.Background(),
-		&api.PodSandbox{Namespace: pod.Namespace, Name: pod.Name, Uid: string(pod.UID)},
+		&api.PodSandbox{Namespace: pod.Namespace, Name: pod.Name, Uid: string(pod.UID), RuntimeHandler: e.handler()},
 		&api.Container{Id: "ctr-" + name + "-main", Name: "main", Args: args})
 	if err != nil {
 		e.t.Fatal(err)

@@ -109,6 +109,22 @@ func removeImage(dir string) error {
 	return errs
 }
 
+// DefaultShimHandler is the runtime handler of Kybernate's containerd shim.
+const DefaultShimHandler = "kybernate"
+
+func (m *Manager) shimHandler() string {
+	if m.ShimHandler != "" {
+		return m.ShimHandler
+	}
+	return DefaultShimHandler
+}
+
+// errNoShim explains why a container cannot go to disk.
+func (m *Manager) errNoShim(c *container) error {
+	return fmt.Errorf("container %s does not run with Kybernate's containerd shim (runtime handler %s), so it cannot be written to disk; "+
+		"recreate the pod once the RuntimeClass uses that handler", c.Name, m.shimHandler())
+}
+
 // diskReady reports why the disk tier is not available, or "".
 func (m *Manager) diskReady() string {
 	if m.Parker == nil || m.ImageDir == "" {
@@ -127,6 +143,12 @@ func (m *Manager) park(ctx context.Context, key podKey, cs []*container, w *v1al
 	if err != nil {
 		m.setPhase(key, v1alpha1.PhaseSuspended, "writing to disk failed: "+err.Error())
 		return
+	}
+	for _, c := range cs {
+		if !c.Shim {
+			m.setPhase(key, v1alpha1.PhaseSuspended, m.errNoShim(c).Error())
+			return
+		}
 	}
 	if err := m.checkDiskBudget(cs); err != nil {
 		m.setPhase(key, v1alpha1.PhaseSuspended, err.Error())
@@ -221,6 +243,9 @@ func (m *Manager) restoreFrom(pod *corev1.Pod, c *container, adj *api.ContainerA
 	}
 	if why := m.diskReady(); why != "" {
 		return true, errors.New(why)
+	}
+	if !c.Shim {
+		return true, m.errNoShim(c)
 	}
 	if !namePattern.MatchString(name) {
 		return true, fmt.Errorf("invalid image name %q in the annotation %s", name, AnnotationRestoreFrom)

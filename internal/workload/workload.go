@@ -88,6 +88,9 @@ type Manager struct {
 	// ImageDir is the directory of the images on the node's disk, the same
 	// path on the host and in the node agent's container.
 	ImageDir string
+	// ShimHandler is the containerd runtime handler of Kybernate's shim,
+	// "kybernate" by default.
+	ShimHandler string
 	// DiskBudget limits the size of all images in bytes; 0 means no limit.
 	DiskBudget int64
 	// RAMBudget limits the host memory of suspended workloads in bytes; 0
@@ -133,6 +136,9 @@ type container struct {
 	Devices []string
 	// Job reports that the container was launched through cuda-checkpoint.
 	Job bool
+	// Shim reports that the container runs with Kybernate's containerd shim,
+	// which the disk tier needs.
+	Shim bool
 }
 
 func (m *Manager) init() {

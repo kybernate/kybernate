@@ -91,6 +91,7 @@ spec:
             {{- end }}
             {{- if .disk.enabled }}
             - --containerd-socket={{ .disk.containerdSocket }}
+            - --shim-handler={{ .runtimeHandler }}
             - --image-dir={{ .disk.imageDir }}
             {{- with .disk.diskBudget }}
             - --disk-budget={{ . }}

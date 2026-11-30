@@ -82,6 +82,7 @@ func (f fakeProcs) ContainerPIDs(id string) ([]int, error) { return f[id], nil }
 
 type env struct {
 	t     *testing.T
+	runc  bool // the pods run with runc instead of Kybernate's shim
 	m     *Manager
 	tool  *fakeTool
 	procs fakeProcs
@@ -134,7 +135,7 @@ func (e *env) start(pod *corev1.Pod, container string, pids ...int) (*api.Contai
 	e.t.Helper()
 	id := "ctr-" + pod.Name + "-" + container
 	adj, _, err := e.m.CreateContainer(context.Background(),
-		&api.PodSandbox{Namespace: pod.Namespace, Name: pod.Name, Uid: string(pod.UID)},
+		&api.PodSandbox{Namespace: pod.Namespace, Name: pod.Name, Uid: string(pod.UID), RuntimeHandler: e.handler()},
 		&api.Container{Id: id, Name: container})
 	if err == nil {
 		e.procs[id] = pids
@@ -448,4 +449,11 @@ func TestSynchronizeDetectsContainersWithoutGPUs(t *testing.T) {
 	if len(e.m.Leases.Free()) != 1 {
 		t.Fatal("a GPU was leased to a container that cannot use it")
 	}
+}
+
+func (e *env) handler() string {
+	if e.runc {
+		return "runc"
+	}
+	return DefaultShimHandler
 }
