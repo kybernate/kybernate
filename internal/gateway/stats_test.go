@@ -1,0 +1,66 @@
+package gateway
+
+import (
+	"math"
+	"testing"
+	"time"
+
+	"github.com/kybernate/kybernate/api/v1alpha1"
+)
+
+func TestStatsRatesDecay(t *testing.T) {
+	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	s := newStats(now)
+	for i := range 60 {
+		s.request(now.Add(time.Duration(i) * time.Second))
+	}
+	r := s.rate.at(now.Add(time.Minute))
+	if r < 0.1 || r > 1 {
+		t.Fatalf("rate %v after one request per second", r)
+	}
+	if later := s.rate.at(now.Add(6 * time.Minute)); math.Abs(later-r/2) > r*0.05 {
+		t.Fatalf("rate %v five minutes later, want about %v", later, r/2)
+	}
+}
+
+func TestStatsRampUpAndWeeklyProfile(t *testing.T) {
+	mon9 := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC) // a Monday
+	s := newStats(mon9)
+	s.demandEvent(mon9, true)
+	s.request(mon9.Add(time.Second))
+	s.request(mon9.Add(2 * time.Second))
+	s.demandEvent(mon9.Add(10*time.Second), false)
+	s.request(mon9.Add(2 * time.Minute)) // closes the ramp-up window
+	if len(s.rampUp) != 2 || s.rampUp[1] != 1 || s.rampRequests != 2 {
+		t.Fatalf("ramp-up %v requests %v", s.rampUp, s.rampRequests)
+	}
+	// The next week at 8:00 the planner expects the Monday 9:00 rush.
+	next := mon9.Add(7*24*time.Hour - time.Hour)
+	if e := s.expected(next); e < 0.5 {
+		t.Fatalf("expected %v demand events before the weekly rush", e)
+	}
+	if hourOfWeek(mon9) != 9 {
+		t.Fatalf("hour of week %d", hourOfWeek(mon9))
+	}
+}
+
+func TestStatsSurviveExportAndLoad(t *testing.T) {
+	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	s := newStats(now)
+	s.demandEvent(now, true)
+	s.activated(v1alpha1.SourceStandby, false, 4.8)
+	s.activated(v1alpha1.SourceImage, true, 14)
+	out := s.export(now.Add(2 * time.Minute))
+	l := newStats(now)
+	l.load(out, now.Add(2*time.Minute))
+	if l.standby != 4.8 || l.cached != 14 || len(l.rampUp) != 1 {
+		t.Fatalf("loaded %+v", l)
+	}
+	if math.Abs(l.demand.at(now.Add(2*time.Minute))-s.demand.at(now.Add(2*time.Minute))) > 1e-6 {
+		t.Fatal("demand rate lost")
+	}
+	st, c, img := newStats(now).times()
+	if st != defaultStandbySeconds || c != defaultCachedSeconds || img != defaultImageSeconds {
+		t.Fatalf("defaults %v %v %v", st, c, img)
+	}
+}

@@ -1,0 +1,298 @@
+// Package build turns a running inference server into an image on its
+// node's disk:
+//
+//  1. It waits until the build pod is ready.
+//  2. It warms the server up with synthetic requests of the configured input
+//     lengths and concurrency, so that kernels are compiled and CUDA graphs
+//     captured for them.
+//  3. It waits until the server has no request running or waiting.
+//  4. It sets the pod's GPUWorkload to Disk and waits until the image is
+//     written.
+//
+// The server must speak the OpenAI chat API, as vLLM does, unless the
+// warm-up is skipped.
+package build
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/kybernate/kybernate/api/v1alpha1"
+)
+
+// Builder turns a running inference server into an image on its node's
+// disk.
+type Builder struct {
+	Client client.Client
+	Log    *slog.Logger
+	HTTP   *http.Client
+	// Poll is the interval of status checks.
+	Poll time.Duration
+}
+
+// Options describe one build.
+type Options struct {
+	// Namespace and Pod of the build pod.
+	Namespace, Pod string
+	// Port of the server in the pod.
+	Port int
+	// URL is the base URL of the server, instead of the pod's IP and Port.
+	URL string
+	// Inputs are the approximate prompt lengths to warm up.
+	Inputs []int
+	// Output is the number of tokens generated per warm-up request.
+	Output int
+	// Requests per prompt length and Concurrency of the warm-up.
+	Requests, Concurrency int
+	// SkipWarmUp writes the image as soon as the pod is ready.
+	SkipWarmUp bool
+}
+
+// Result tells how the build went.
+type Result struct {
+	// Image is the name of the image.
+	Image string
+	// WarmUp is the duration of the warm-up.
+	WarmUp time.Duration
+	// SuspendSeconds and ParkSeconds as reported by the GPUWorkload.
+	SuspendSeconds, ParkSeconds string
+}
+
+// Build waits until the build pod is ready, warms the server up, waits until
+// it is idle and writes it to disk. The pod must carry
+// kybernate.io/keep-image: "true".
+func (b *Builder) Build(ctx context.Context, o Options) (Result, error) {
+	var res Result
+	key := types.NamespacedName{Namespace: o.Namespace, Name: o.Pod}
+	pod, err := b.waitReady(ctx, key)
+	if err != nil {
+		return res, err
+	}
+	if pod.Annotations["kybernate.io/keep-image"] != "true" {
+		return res, fmt.Errorf("pod %s needs the annotation kybernate.io/keep-image: \"true\", or its image is deleted with it", key)
+	}
+	base := o.URL
+	if base == "" {
+		base = fmt.Sprintf("http://%s:%d", pod.Status.PodIP, o.Port)
+	}
+	if !o.SkipWarmUp {
+		model, err := b.model(ctx, base)
+		if err != nil {
+			return res, err
+		}
+		start := time.Now()
+		for _, n := range o.Inputs {
+			if err := b.warmUp(ctx, base, model, n, o); err != nil {
+				return res, err
+			}
+		}
+		res.WarmUp = time.Since(start)
+		b.Log.Info("warm-up done", "pod", key.String(), "seconds", int(res.WarmUp.Seconds()))
+		if err := b.waitIdle(ctx, base); err != nil {
+			return res, err
+		}
+	}
+	w, err := b.toDisk(ctx, key)
+	if err != nil {
+		return res, err
+	}
+	res.Image, res.SuspendSeconds, res.ParkSeconds = w.Status.Image, w.Status.LastSuspendSeconds, w.Status.LastParkSeconds
+	return res, nil
+}
+
+func (b *Builder) waitReady(ctx context.Context, key types.NamespacedName) (*corev1.Pod, error) {
+	for {
+		pod := &corev1.Pod{}
+		if err := b.Client.Get(ctx, key, pod); err == nil {
+			for _, c := range pod.Status.Conditions {
+				if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+					b.Log.Info("pod ready", "pod", key.String(), "ip", pod.Status.PodIP)
+					return pod, nil
+				}
+			}
+		}
+		if err := sleep(ctx, b.Poll); err != nil {
+			return nil, fmt.Errorf("waiting for pod %s to be ready: %w", key, err)
+		}
+	}
+}
+
+// model returns the first model the server serves.
+func (b *Builder) model(ctx context.Context, base string) (string, error) {
+	var resp struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := b.get(ctx, base+"/v1/models", &resp); err != nil {
+		return "", err
+	}
+	if len(resp.Data) == 0 {
+		return "", errors.New("the server lists no model")
+	}
+	return resp.Data[0].ID, nil
+}
+
+// warmUp sends synthetic requests of about n prompt tokens, concurrently.
+func (b *Builder) warmUp(ctx context.Context, base, model string, n int, o Options) error {
+	prompt := strings.TrimSpace(strings.Repeat("Kybernate warms up the server. ", n/6+1))
+	body, _ := json.Marshal(map[string]any{
+		"model": model, "max_tokens": o.Output, "temperature": 0,
+		"messages": []map[string]string{{"role": "user", "content": prompt}},
+	})
+	start := time.Now()
+	var wg sync.WaitGroup
+	errs := make(chan error, o.Requests)
+	sem := make(chan struct{}, max(1, o.Concurrency))
+	for range o.Requests {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			errs <- b.post(ctx, base+"/v1/chat/completions", body)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			return fmt.Errorf("warm-up with about %d prompt tokens: %w", n, err)
+		}
+	}
+	b.Log.Info("warmed up", "promptTokens", n, "requests", o.Requests, "seconds", time.Since(start).Round(time.Second).Seconds())
+	return nil
+}
+
+// waitIdle waits until the server reports no running or waiting request.
+// Servers without vLLM's metrics are taken as idle.
+func (b *Builder) waitIdle(ctx context.Context, base string) error {
+	for {
+		busy, ok, err := b.inFlight(ctx, base)
+		if err != nil || !ok || busy == 0 {
+			return nil
+		}
+		b.Log.Info("waiting for requests to finish", "requests", busy)
+		if err := sleep(ctx, b.Poll); err != nil {
+			return err
+		}
+	}
+}
+
+func (b *Builder) inFlight(ctx context.Context, base string) (float64, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/metrics", nil)
+	if err != nil {
+		return 0, false, err
+	}
+	resp, err := b.HTTP.Do(req)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var total float64
+	found := false
+	s := bufio.NewScanner(resp.Body)
+	for s.Scan() {
+		line := s.Text()
+		if !strings.HasPrefix(line, "vllm:num_requests_running") && !strings.HasPrefix(line, "vllm:num_requests_waiting") {
+			continue
+		}
+		f := strings.Fields(line)
+		if v, err := strconv.ParseFloat(f[len(f)-1], 64); err == nil {
+			total += v
+			found = true
+		}
+	}
+	return total, found, s.Err()
+}
+
+func (b *Builder) toDisk(ctx context.Context, key types.NamespacedName) (*v1alpha1.GPUWorkload, error) {
+	w := &v1alpha1.GPUWorkload{}
+	if err := b.Client.Get(ctx, key, w); err != nil {
+		return nil, fmt.Errorf("reading the GPUWorkload of %s: %w", key, err)
+	}
+	patch := client.MergeFrom(w.DeepCopy())
+	w.Spec.State = v1alpha1.WorkloadDisk
+	if err := b.Client.Patch(ctx, w, patch); err != nil {
+		return nil, fmt.Errorf("writing %s to disk: %w", key, err)
+	}
+	b.Log.Info("writing the workload to disk", "workload", key.String())
+	for {
+		if err := b.Client.Get(ctx, key, w); err == nil {
+			switch w.Status.Phase {
+			case v1alpha1.PhaseDisk:
+				b.Log.Info("image written", "image", w.Status.Image, "suspendSeconds", w.Status.LastSuspendSeconds, "parkSeconds", w.Status.LastParkSeconds)
+				return w, nil
+			case v1alpha1.PhaseFailed:
+				return nil, fmt.Errorf("writing to disk failed: %s", w.Status.Message)
+			case v1alpha1.PhaseRunning, v1alpha1.PhaseSuspended:
+				if w.Status.Message != "" {
+					return nil, fmt.Errorf("writing to disk failed: %s", w.Status.Message)
+				}
+			}
+		}
+		if err := sleep(ctx, b.Poll); err != nil {
+			return nil, fmt.Errorf("waiting for the image: %w", err)
+		}
+	}
+}
+
+func (b *Builder) get(ctx context.Context, url string, into any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := b.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET %s: %s", url, resp.Status)
+	}
+	return json.NewDecoder(resp.Body).Decode(into)
+}
+
+func (b *Builder) post(ctx context.Context, url string, body []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := b.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("POST %s: %s: %s", url, resp.Status, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}

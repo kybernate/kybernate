@@ -62,6 +62,26 @@ spec:
           spec:
             description: GPUNodeSpec is the desired state of the GPUs of one node.
             properties:
+              cachedImages:
+                description: |-
+                  CachedImages lists images on the node's disk whose files the node
+                  agent keeps in the page cache, so that restores read them from memory.
+                  The gateway sets them from the plans of the models.
+                items:
+                  description: |-
+                    ImageReference names an image on a node's disk by the pod it was written
+                    from.
+                  properties:
+                    namespace:
+                      type: string
+                    pod:
+                      type: string
+                  required:
+                  - namespace
+                  - pod
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
               reservedGPUs:
                 description: |-
                   ReservedGPUs lists the UUIDs of the GPUs that belong to the Kybernate pool.
@@ -303,6 +323,11 @@ spec:
                     DiskImage is the image of one container on the node's disk. A pod with the
                     annotation kybernate.io/restore-from naming the pod restores from it.
                   properties:
+                    cachedBytes:
+                      description: CachedBytes is the part of the image in the page
+                        cache.
+                      format: int64
+                      type: integer
                     container:
                       description: Container of that pod.
                       type: string

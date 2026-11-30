@@ -1,4 +1,4 @@
-package main
+package build
 
 import (
 	"context"
@@ -86,9 +86,9 @@ func TestBuildWarmsUpAndWritesToDisk(t *testing.T) {
 		}
 	}()
 
-	b := &builder{Client: c, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), HTTP: srv.Client(), Poll: 10 * time.Millisecond,
-		opts: options{namespace: "ml", pod: "model", url: srv.URL, inputs: []int{16, 64}, output: 4, requests: 3, concurrency: 2}}
-	if err := b.build(ctx); err != nil {
+	b := &Builder{Client: c, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), HTTP: srv.Client(), Poll: 10 * time.Millisecond}
+	o := Options{Namespace: "ml", Pod: "model", URL: srv.URL, Inputs: []int{16, 64}, Output: 4, Requests: 3, Concurrency: 2}
+	if _, err := b.Build(ctx, o); err != nil {
 		t.Fatal(err)
 	}
 	if chats.Load() != 6 {
@@ -112,9 +112,8 @@ func TestBuildNeedsKeepImage(t *testing.T) {
 		Status:     corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
-	b := &builder{Client: c, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), HTTP: http.DefaultClient, Poll: time.Millisecond,
-		opts: options{namespace: "ml", pod: "model", url: "http://127.0.0.1:1"}}
-	if err := b.build(context.Background()); err == nil {
+	b := &Builder{Client: c, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), HTTP: http.DefaultClient, Poll: time.Millisecond}
+	if _, err := b.Build(context.Background(), Options{Namespace: "ml", Pod: "model", URL: "http://127.0.0.1:1"}); err == nil {
 		t.Fatal("a pod without keep-image must be refused")
 	}
 }

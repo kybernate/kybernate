@@ -1,0 +1,171 @@
+// Command kybernate-gateway serves an OpenAI-compatible API for the Models
+// of a cluster and starts their replicas on demand. It builds the images of
+// the models, keeps the standbys the planner wants and ends idle replicas.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+
+	"github.com/kybernate/kybernate/api/v1alpha1"
+	"github.com/kybernate/kybernate/internal/build"
+	"github.com/kybernate/kybernate/internal/gateway"
+	"github.com/kybernate/kybernate/internal/planner"
+	"github.com/kybernate/kybernate/internal/version"
+)
+
+func main() {
+	var (
+		listen, metricsAddr, probeAddr string
+		maxBody, defaultBudget         int64
+		planInterval, drainTimeout     time.Duration
+		readyTimeout                   time.Duration
+		leaderElection                 bool
+		leaderNamespace                string
+		debug                          bool
+	)
+	flag.StringVar(&listen, "listen", ":8080", "address of the OpenAI-compatible API")
+	flag.StringVar(&metricsAddr, "metrics-listen", ":9090", "address of the Prometheus metrics")
+	flag.StringVar(&probeAddr, "health-listen", ":8081", "address of the health probes")
+	flag.Int64Var(&maxBody, "max-body-bytes", 256<<20, "largest request body, for example audio uploads")
+	flag.Int64Var(&defaultBudget, "default-ram-budget", 0, "host memory in bytes for standbys and cached images on nodes whose agent reports no RAM budget")
+	flag.DurationVar(&planInterval, "plan-interval", time.Minute, "interval of the standby planner")
+	flag.DurationVar(&drainTimeout, "drain-timeout", 10*time.Minute, "how long a replica may finish its requests before it ends for another model")
+	flag.DurationVar(&readyTimeout, "ready-timeout", 15*time.Minute, "how long a replica may take to become ready")
+	flag.BoolVar(&leaderElection, "leader-elect", true, "run only one active gateway at a time")
+	flag.StringVar(&leaderNamespace, "leader-election-namespace", "", "namespace of the leader election lease (default: the gateway's)")
+	flag.BoolVar(&debug, "debug", false, "log debug messages")
+	flag.Parse()
+
+	level := slog.LevelInfo
+	if debug {
+		level = slog.LevelDebug
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	ctrl.SetLogger(logr.FromSlogHandler(log.Handler()))
+	log.Info("starting the Kybernate gateway", "version", version.Version, "commit", version.Commit)
+
+	if err := run(log, options{
+		listen: listen, metrics: metricsAddr, probe: probeAddr, maxBody: maxBody, budget: defaultBudget,
+		planInterval: planInterval, drainTimeout: drainTimeout, readyTimeout: readyTimeout,
+		leaderElection: leaderElection, leaderNamespace: leaderNamespace,
+	}); err != nil {
+		log.Error("the gateway failed", "error", err)
+		os.Exit(1)
+	}
+}
+
+type options struct {
+	listen, metrics, probe     string
+	maxBody, budget            int64
+	planInterval, drainTimeout time.Duration
+	readyTimeout               time.Duration
+	leaderElection             bool
+	leaderNamespace            string
+}
+
+func run(log *slog.Logger, o options) error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = v1alpha1.AddToScheme(scheme)
+	cfg, err := ctrl.GetConfig()
+	if err != nil {
+		return err
+	}
+	mgr, err := ctrl.NewManager(cfg, manager.Options{
+		Scheme:                  scheme,
+		Metrics:                 metricsserver.Options{BindAddress: o.metrics},
+		HealthProbeBindAddress:  o.probe,
+		LeaderElection:          o.leaderElection,
+		LeaderElectionID:        "kybernate-gateway",
+		LeaderElectionNamespace: o.leaderNamespace,
+		// The routing state lives in memory; a new leader takes over at once.
+		LeaderElectionReleaseOnCancel: true,
+	})
+	if err != nil {
+		return err
+	}
+	// Free slots of a node are counted from its pods.
+	if err := mgr.GetFieldIndexer().IndexField(ctx, &corev1.Pod{}, "spec.nodeName", func(o client.Object) []string {
+		return []string{o.(*corev1.Pod).Spec.NodeName}
+	}); err != nil {
+		return err
+	}
+	metrics := gateway.NewMetrics(crmetrics.Registry)
+	router := gateway.NewRouter()
+	act := &gateway.Activator{
+		Client: mgr.GetClient(), Router: router, Log: log.With("component", "activator"), Metrics: metrics,
+		DrainTimeout: o.drainTimeout, ReadyTimeout: o.readyTimeout,
+	}
+	ctl := &gateway.Controller{
+		Client: mgr.GetClient(), Router: router, Activator: act, Log: log.With("component", "controller"),
+		Builder: &build.Builder{Client: mgr.GetClient(), Log: log.With("component", "build"), HTTP: &http.Client{}, Poll: 2 * time.Second},
+	}
+	if err := ctl.SetupWithManager(ctx, mgr); err != nil {
+		return err
+	}
+	pl := &gateway.Planner{
+		Client: mgr.GetClient(), Router: router, Log: log.With("component", "planner"),
+		Settings: planner.DefaultSettings, Interval: o.planInterval, DefaultBudget: o.budget,
+		OnPlan: ctl.Poke,
+	}
+	if err := mgr.Add(pl); err != nil {
+		return err
+	}
+	srv := &http.Server{
+		Addr:              o.listen,
+		Handler:           gateway.Handler(router, log.With("component", "proxy"), metrics, o.maxBody),
+		ReadHeaderTimeout: 30 * time.Second,
+	}
+	if err := mgr.Add(&httpServer{srv: srv, log: log}); err != nil {
+		return err
+	}
+	_ = mgr.AddHealthzCheck("ping", healthz.Ping)
+	_ = mgr.AddReadyzCheck("ping", healthz.Ping)
+	return mgr.Start(ctx)
+}
+
+// httpServer runs the proxy while this gateway is the leader.
+type httpServer struct {
+	srv *http.Server
+	log *slog.Logger
+}
+
+func (h *httpServer) Start(ctx context.Context) error {
+	errs := make(chan error, 1)
+	go func() { errs <- h.srv.ListenAndServe() }()
+	h.log.Info("serving the OpenAI-compatible API", "address", h.srv.Addr)
+	select {
+	case err := <-errs:
+		return err
+	case <-ctx.Done():
+		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := h.srv.Shutdown(sctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	}
+}
+
+func (h *httpServer) NeedLeaderElection() bool { return true }

@@ -26,6 +26,8 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&GPUNodeList{},
 		&GPUWorkload{},
 		&GPUWorkloadList{},
+		&Model{},
+		&ModelList{},
 	)
 	metav1.AddToGroupVersion(scheme, GroupVersion)
 	return nil
