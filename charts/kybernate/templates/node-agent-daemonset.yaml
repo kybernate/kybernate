@@ -37,7 +37,7 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if and (include "kybernate.leases" .) .Values.nodeAgent.leases.disk.enabled .Values.nodeAgent.leases.shim.install }}
+      {{- if include "kybernate.installShim" . }}
       initContainers:
         - name: install-shim
           image: {{ include "kybernate.nodeAgent.image" . }}
@@ -83,6 +83,9 @@ spec:
             - --cuda-checkpoint={{ .cudaCheckpointPath }}
             - --host-cuda-checkpoint={{ .cudaCheckpointPath }}
             - --launch-job={{ .launchJob }}
+            {{- if include "kybernate.installShim" $ }}
+            - --host-launcher={{ .shim.hostDir }}/kybernate-launch
+            {{- end }}
             {{- with .ramBudget }}
             - --ram-budget={{ . }}
             {{- end }}
@@ -193,7 +196,7 @@ spec:
           hostPath:
             path: {{ .Values.nodeAgent.leases.cudaCheckpointPath }}
             type: File
-        {{- if and .Values.nodeAgent.leases.disk.enabled .Values.nodeAgent.leases.shim.install }}
+        {{- if include "kybernate.installShim" . }}
         - name: shim-dir
           hostPath:
             path: {{ .Values.nodeAgent.leases.shim.hostDir }}

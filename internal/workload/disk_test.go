@@ -97,6 +97,9 @@ func TestParkAndRestore(t *testing.T) {
 	if _, err := os.Stat(e.m.imageDir("ml", "model", "main")); !os.IsNotExist(err) {
 		t.Fatalf("image not deleted: %v", err)
 	}
+	if _, err := os.Stat(filepath.Join(e.m.ImageDir, "ml")); !os.IsNotExist(err) {
+		t.Fatalf("empty directories left: %v", err)
+	}
 }
 
 func TestDiskWithoutShimStaysSuspended(t *testing.T) {

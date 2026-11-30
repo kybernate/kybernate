@@ -119,10 +119,11 @@ nodeAgent:
     # 200Gi. With the disk tier, the workloads suspended longest move to disk
     # to make room; without it, a suspend that does not fit is refused.
     ramBudget: ""
-    # Kybernate's containerd shim, with disk.enabled. The node agent copies it
-    # from its image to this directory of the host when it starts, so it
-    # matches the agent's version. Running containers keep the shim they
-    # started with.
+    # Kybernate's containerd shim and kybernate-launch, which starts the
+    # commands of launch jobs. With disk.enabled or launchJob, the node agent
+    # copies both from its image to this directory of the host when it
+    # starts, so they match the agent's version. Running containers keep the
+    # binaries they started with.
     shim:
       install: true
       hostDir: /usr/local/bin

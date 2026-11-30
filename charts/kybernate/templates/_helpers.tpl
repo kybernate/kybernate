@@ -28,3 +28,13 @@ app.kubernetes.io/component: node-agent
 {{- define "kybernate.leases" -}}
 {{- if and .Values.nodeAgent.enabled .Values.nodeAgent.devicePlugin.enabled .Values.nodeAgent.leases.enabled -}}true{{- end -}}
 {{- end -}}
+
+{{/*
+The node agent installs Kybernate's containerd shim and kybernate-launch on
+the host when the disk tier or launch jobs need them.
+*/}}
+{{- define "kybernate.installShim" -}}
+{{- with .Values.nodeAgent.leases -}}
+{{- if and (include "kybernate.leases" $) .shim.install (or .disk.enabled .launchJob) -}}true{{- end -}}
+{{- end -}}
+{{- end -}}

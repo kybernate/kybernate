@@ -26,6 +26,10 @@ const (
 	AnnotationLaunchedAsJob = "kybernate.io/launched-as-job"
 	// LaunchJobPath is where the host's cuda-checkpoint appears in the container.
 	LaunchJobPath = "/.kybernate/cuda-checkpoint"
+	// LauncherPath is where kybernate-launch appears in the container. It
+	// copies the job file to a regular file the processes of the container
+	// may open, and starts the container's command.
+	LauncherPath = "/.kybernate/launch"
 
 	envP2PDisable = "NCCL_P2P_DISABLE"
 )
@@ -61,10 +65,22 @@ func (m *Manager) launchJob(pod *corev1.Pod, c *container, ctr *api.Container, a
 	if path.Base(args[0]) == "cuda-checkpoint" && slices.Contains(args, "--launch-job") {
 		return true // the image or the pod already does it
 	}
-	adj.AddMount(&api.Mount{Source: m.LaunchJob, Destination: LaunchJobPath, Type: "bind", Options: []string{"rbind", "ro"}})
-	adj.SetArgs(append([]string{LaunchJobPath, "--launch-job"}, args...))
+	m.mountLaunchJob(adj)
+	wrap := []string{LaunchJobPath, "--launch-job"}
+	if m.Launcher != "" {
+		wrap = append(wrap, LauncherPath)
+	}
+	adj.SetArgs(append(wrap, args...))
 	adj.AddAnnotation(AnnotationLaunchedAsJob, "true")
 	return true
+}
+
+// mountLaunchJob mounts cuda-checkpoint and kybernate-launch from the host.
+func (m *Manager) mountLaunchJob(adj *api.ContainerAdjustment) {
+	adj.AddMount(&api.Mount{Source: m.LaunchJob, Destination: LaunchJobPath, Type: "bind", Options: []string{"rbind", "ro"}})
+	if m.Launcher != "" {
+		adj.AddMount(&api.Mount{Source: m.Launcher, Destination: LauncherPath, Type: "bind", Options: []string{"rbind", "ro"}})
+	}
 }
 
 // SetPeerToPeer records which GPUs of the node can access each other's

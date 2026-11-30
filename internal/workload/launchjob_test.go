@@ -41,13 +41,19 @@ func (e *env) create(name string, gpus int64, annotations map[string]string, arg
 }
 
 func TestMultiGPUContainersAreLaunchedAsJob(t *testing.T) {
-	e := newEnv(t, "GPU-a", "GPU-b", "GPU-c", "GPU-d", "GPU-e", "GPU-f")
+	e := newEnv(t, "GPU-a", "GPU-b", "GPU-c", "GPU-d", "GPU-e", "GPU-f", "GPU-g", "GPU-h")
 	e.m.LaunchJob = "/usr/local/bin/cuda-checkpoint"
 
 	adj := e.create("tp2", 2, nil, "vllm", "serve", "model")
 	if want := []string{LaunchJobPath, "--launch-job", "vllm", "serve", "model"}; !slices.Equal(adj.GetArgs(), want) {
 		t.Fatalf("args = %v, want %v", adj.GetArgs(), want)
 	}
+	e.m.Launcher = "/usr/local/bin/kybernate-launch"
+	adj2 := e.create("tp2-launcher", 2, nil, "vllm", "serve")
+	if want := []string{LaunchJobPath, "--launch-job", LauncherPath, "vllm", "serve"}; !slices.Equal(adj2.GetArgs(), want) || len(adj2.GetMounts()) != 2 {
+		t.Fatalf("with the launcher: args %v mounts %v", adj2.GetArgs(), adj2.GetMounts())
+	}
+	e.m.Launcher = ""
 	if m := adj.GetMounts(); len(m) != 1 || m[0].GetSource() != e.m.LaunchJob || m[0].GetDestination() != LaunchJobPath || !slices.Contains(m[0].GetOptions(), "ro") {
 		t.Fatalf("mounts = %v", m)
 	}

@@ -14,13 +14,14 @@ RUN go build -trimpath \
       -ldflags "-s -w -X github.com/kybernate/kybernate/internal/version.Version=${VERSION} -X github.com/kybernate/kybernate/internal/version.Commit=${COMMIT}" \
       -o /out/node-agent ./cmd/node-agent
 # The containerd shim is its own module without cgo.
-RUN cd shim && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/containerd-shim-kybernate-v2 .
+RUN cd shim && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/containerd-shim-kybernate-v2 . \
+ && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/kybernate-launch ./cmd/kybernate-launch
 
 # glibc-based, because NVML is loaded at runtime from the driver libraries
 # that the NVIDIA container runtime mounts into the container.
 FROM gcr.io/distroless/base-debian13:nonroot
 COPY --from=build /out/node-agent /usr/local/bin/node-agent
 # Copied to the host by the init container, see --install-shim.
-COPY --from=build /out/containerd-shim-kybernate-v2 /usr/local/bin/containerd-shim-kybernate-v2
+COPY --from=build /out/containerd-shim-kybernate-v2 /out/kybernate-launch /usr/local/bin/
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/node-agent"]

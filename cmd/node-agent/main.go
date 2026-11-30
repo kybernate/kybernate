@@ -57,6 +57,7 @@ type options struct {
 	nriSocket          string
 	cudaCheckpoint     string
 	hostCudaCheckpoint string
+	hostLauncher       string
 	launchJob          bool
 	containerdSocket   string
 	imageDir           string
@@ -86,6 +87,7 @@ func main() {
 	flag.StringVar(&o.nriSocket, "nri-socket", workload.DefaultNRISocket, "containerd's NRI socket")
 	flag.StringVar(&o.cudaCheckpoint, "cuda-checkpoint", "/usr/local/bin/cuda-checkpoint", "path of NVIDIA's cuda-checkpoint, used when the CUDA driver API is not available")
 	flag.BoolVar(&o.launchJob, "launch-job", true, "launch containers with two or more GPUs through cuda-checkpoint --launch-job, so that their tensor-parallel ranks can be checkpointed with peer-to-peer access; see the pod annotation kybernate.io/launch-job")
+	flag.StringVar(&o.hostLauncher, "host-launcher", "", "path of kybernate-launch on the host; jobs start through it, so that their processes may open the job file")
 	flag.StringVar(&o.hostCudaCheckpoint, "host-cuda-checkpoint", "/usr/local/bin/cuda-checkpoint", "path of cuda-checkpoint on the host, mounted into containers launched as a job")
 	flag.StringVar(&o.containerdSocket, "containerd-socket", "", "containerd's socket; enables the disk tier together with --image-dir. The RuntimeClass must use Kybernate's containerd shim")
 	flag.StringVar(&o.imageDir, "image-dir", "/var/lib/kybernate/images", "directory of the images on the node's disk, the same path on the host and in the agent's container")
@@ -94,15 +96,17 @@ func main() {
 	flag.DurationVar(&o.checkpointTimeout, "checkpoint-timeout", checkpoint.DefaultTimeout, "how long one checkpoint step of a process may take before it fails")
 	flag.StringVar(&o.procRoot, "proc", "/proc", "proc file system of the host; the agent needs the host's PID namespace")
 	showVersion := flag.Bool("version", false, "print the version and exit")
-	installShim := flag.String("install-shim", "", "copy Kybernate's containerd shim from the image into this directory and exit")
+	installShim := flag.String("install-shim", "", "copy Kybernate's containerd shim and kybernate-launch from the image into this directory and exit")
 	flag.Parse()
 
 	if *installShim != "" {
-		if err := copyShim(shimPath, *installShim); err != nil {
-			fmt.Fprintln(os.Stderr, "installing the shim:", err)
-			os.Exit(1)
+		for _, src := range []string{shimPath, launcherPath} {
+			if err := copyShim(src, *installShim); err != nil {
+				fmt.Fprintln(os.Stderr, "installing", filepath.Base(src)+":", err)
+				os.Exit(1)
+			}
+			fmt.Println("installed", filepath.Join(*installShim, filepath.Base(src)))
 		}
-		fmt.Println("installed", filepath.Join(*installShim, filepath.Base(shimPath)))
 		return
 	}
 
@@ -200,6 +204,7 @@ func run(log *slog.Logger, o options) error {
 			Leases:       leases,
 			Tool:         checkpointer(log, o),
 			LaunchJob:    launchJobPath(o),
+			Launcher:     o.hostLauncher,
 			RAMBudget:    ramBudget,
 			DiskBudget:   diskBudget,
 			Procs:        checkpoint.Procfs{Root: o.procRoot},
@@ -306,8 +311,12 @@ func parseBytes(s string) (int64, error) {
 	return q.Value(), nil
 }
 
-// shimPath is where the image carries Kybernate's containerd shim.
-const shimPath = "/usr/local/bin/containerd-shim-kybernate-v2"
+// shimPath and launcherPath are where the image carries Kybernate's
+// containerd shim and kybernate-launch.
+const (
+	shimPath     = "/usr/local/bin/containerd-shim-kybernate-v2"
+	launcherPath = "/usr/local/bin/kybernate-launch"
+)
 
 // copyShim installs the shim into dir atomically: running shims keep the old
 // file, new containers start the new one.

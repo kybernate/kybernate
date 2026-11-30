@@ -254,7 +254,7 @@ func (m *Manager) restoreFrom(pod *corev1.Pod, c *container, adj *api.ContainerA
 		if m.LaunchJob == "" {
 			return true, fmt.Errorf("the image %s was launched through cuda-checkpoint, which the node agent does not mount (--launch-job)", dir)
 		}
-		adj.AddMount(&api.Mount{Source: m.LaunchJob, Destination: LaunchJobPath, Type: "bind", Options: []string{"rbind", "ro"}})
+		m.mountLaunchJob(adj)
 		adj.AddAnnotation(AnnotationLaunchedAsJob, "true")
 		c.Job = true
 	}
@@ -284,7 +284,11 @@ func (m *Manager) deleteImage(c *container) {
 		m.Log.Warn("deleting an image failed", "dir", dir, "error", err)
 		return
 	}
+	// The directories of the pod and the namespace go when they are empty.
+	_ = os.Remove(filepath.Dir(dir))
+	_ = os.Remove(filepath.Dir(filepath.Dir(dir)))
 	m.Log.Info("image deleted", "pod", c.Pod.Namespace+"/"+c.Pod.Name, "container", c.Name)
+	m.changed()
 }
 
 // Images lists the images on the node's disk with their size.

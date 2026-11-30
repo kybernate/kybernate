@@ -79,6 +79,9 @@ type Manager struct {
 	// LaunchJob is the host path of cuda-checkpoint. If set, containers with
 	// two or more GPUs are launched through it as a job, see AnnotationLaunchJob.
 	LaunchJob string
+	// Launcher is the host path of kybernate-launch, which jobs start
+	// through; empty starts the command directly under cuda-checkpoint.
+	Launcher string
 	// Parker moves containers to disk and back. Without it, and without
 	// ImageDir, the disk tier is off.
 	Parker Parker
