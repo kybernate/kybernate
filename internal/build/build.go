@@ -35,8 +35,13 @@ import (
 	"github.com/kybernate/kybernate/api/v1alpha1"
 )
 
+// connectionsClosed is how long the server gets to close the connections of
+// the warm-up before its image is written.
+const connectionsClosed = 2 * time.Second
+
 // Builder turns a running inference server into an image on its node's
-// disk.
+// disk. Its requests close their connections, so that the image holds no
+// connection to the builder.
 type Builder struct {
 	Client client.Client
 	Log    *slog.Logger
@@ -106,6 +111,13 @@ func (b *Builder) Build(ctx context.Context, o Options) (Result, error) {
 		if err := b.waitIdle(ctx, base); err != nil {
 			return res, err
 		}
+	}
+	// The image keeps the server's TCP connections. A connection to this
+	// builder would refer to the build pod's address, which no other pod
+	// can take over, so none may stay open.
+	b.HTTP.CloseIdleConnections()
+	if err := sleep(ctx, connectionsClosed); err != nil {
+		return res, err
 	}
 	w, err := b.toDisk(ctx, key)
 	if err != nil {
@@ -199,6 +211,7 @@ func (b *Builder) inFlight(ctx context.Context, base string) (float64, bool, err
 	if err != nil {
 		return 0, false, err
 	}
+	req.Close = true
 	resp, err := b.HTTP.Do(req)
 	if err != nil {
 		return 0, false, err
@@ -257,6 +270,7 @@ func (b *Builder) get(ctx context.Context, url string, into any) error {
 	if err != nil {
 		return err
 	}
+	req.Close = true
 	resp, err := b.HTTP.Do(req)
 	if err != nil {
 		return err
@@ -273,6 +287,7 @@ func (b *Builder) post(ctx context.Context, url string, body []byte) error {
 	if err != nil {
 		return err
 	}
+	req.Close = true
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := b.HTTP.Do(req)
 	if err != nil {

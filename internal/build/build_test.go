@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -115,5 +116,49 @@ func TestBuildNeedsKeepImage(t *testing.T) {
 	b := &Builder{Client: c, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), HTTP: http.DefaultClient, Poll: time.Millisecond}
 	if _, err := b.Build(context.Background(), Options{Namespace: "ml", Pod: "model", URL: "http://127.0.0.1:1"}); err == nil {
 		t.Fatal("a pod without keep-image must be refused")
+	}
+}
+
+// The warm-up leaves no connection open that the image would keep.
+func TestBuildLeavesNoConnectionOpen(t *testing.T) {
+	var open atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !r.Close {
+			t.Errorf("request %s keeps its connection", r.URL.Path)
+		}
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"m"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		switch s {
+		case http.StateNew:
+			open.Add(1)
+		case http.StateClosed, http.StateHijacked:
+			open.Add(-1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+	b := &Builder{HTTP: srv.Client(), Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Poll: time.Millisecond}
+	ctx := context.Background()
+	model, err := b.model(ctx, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.warmUp(ctx, srv.URL, model, 8, Options{Output: 1, Requests: 4, Concurrency: 2}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = b.inFlight(ctx, srv.URL)
+	b.HTTP.CloseIdleConnections()
+	deadline := time.Now().Add(2 * time.Second)
+	for open.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := open.Load(); n != 0 {
+		t.Fatalf("%d connections still open", n)
 	}
 }
