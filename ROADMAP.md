@@ -8,7 +8,7 @@ Kybernate is built in phases. Each phase ends with documented, reproducible acce
 | 2 | GPU inventory and reservation | `kybernate` | done in `v0.2.0`, see [acceptance](docs/acceptance/phase-2.md) |
 | 3 | Minimal dashboard: inventory and reservation | `dashboard` | first release `v0.1.0` |
 | 4 | Node agent: GPU leases and the warm tier | `kybernate` | done, see [acceptance](docs/acceptance/phase-4.md) |
-| 5 | Cold tier, local model snapshot builds and restores into new pods | `kybernate` | in progress |
+| 5 | Cold tier, local model snapshot builds and restores into new pods | `kybernate` | done, see [acceptance](docs/acceptance/phase-5.md) |
 | 6 | Single-node model switching from prepared snapshots | `kybernate` | planned |
 | 7 | Cluster scheduling and concurrent replicas from one generation | `kybernate` | planned |
 | 8 | Full dashboard, model availability at zero replicas and access control | `dashboard`, `kybernate` | planned |
@@ -84,8 +84,8 @@ Without its own GPU allocation, model switching is impossible. A pod that reques
   - The shim keeps reporting the container as running, so neither containerd nor the kubelet restart it while its processes are gone.
 - `cuda-checkpoint` and CRIU are orchestrated for all tensor-parallel ranks of an instance, one process after the other.
 - The node agent calls the checkpoint functions of the CUDA driver directly instead of starting `cuda-checkpoint` for every step.
-- Tensor-parallel instances over NVLink or PCIe peer-to-peer. Their ranks share GPU memory through CUDA IPC, which `cuda-checkpoint` checkpoints only in jobs it launched itself (`cuda-checkpoint --launch-job`). Kybernate starts such workloads that way and refuses to suspend one that was started otherwise. Verified on NVLink hardware, including NVSwitch systems.
-- A decision on which runc the shim uses: the one shipped by the distribution, or a current upstream runc for the `kybernate` class only.
+- Tensor-parallel instances over NVLink or PCIe peer-to-peer. Their ranks share GPU memory through CUDA IPC, which `cuda-checkpoint` checkpoints only in jobs it launched itself (`cuda-checkpoint --launch-job`). Kybernate starts such workloads that way and refuses to suspend one that was started otherwise. Verified on GPUs connected through NVLink and PCIe peer-to-peer; NVSwitch systems are not tested yet.
+- The shim uses the runc shipped by the distribution.
 
 ### Local build and restore
 
