@@ -341,13 +341,16 @@ func (a *Activator) waitReady(ctx context.Context, key types.NamespacedName) err
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	seen := false
 	for {
 		p := &corev1.Pod{}
 		if err := a.Client.Get(ctx, key, p); err != nil {
-			if apierrors.IsNotFound(err) {
+			// A pod just created is not in the cache yet.
+			if apierrors.IsNotFound(err) && seen {
 				return errors.New("the pod was deleted")
 			}
 		} else {
+			seen = true
 			if podReady(p) {
 				return nil
 			}
@@ -587,6 +590,7 @@ func (a *Activator) addStandby(ctx context.Context, node string, key types.Names
 	// the other.
 	ctx2, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
+	seen := false
 	for {
 		w := &v1alpha1.GPUWorkload{}
 		if err := a.Client.Get(ctx2, client.ObjectKeyFromObject(pod), w); err == nil {
@@ -598,7 +602,11 @@ func (a *Activator) addStandby(ctx context.Context, node string, key types.Names
 			}
 		}
 		p := &corev1.Pod{}
-		if err := a.Client.Get(ctx2, client.ObjectKeyFromObject(pod), p); apierrors.IsNotFound(err) || (err == nil && podGone(p)) {
+		err := a.Client.Get(ctx2, client.ObjectKeyFromObject(pod), p)
+		if err == nil {
+			seen = true
+		}
+		if (apierrors.IsNotFound(err) && seen) || (err == nil && podGone(p)) {
 			return fmt.Errorf("standby %s ended while restoring", pod.Name)
 		}
 		if err := sleepCtx(ctx2, a.poll()); err != nil {
