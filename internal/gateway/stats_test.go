@@ -64,3 +64,16 @@ func TestStatsSurviveExportAndLoad(t *testing.T) {
 		t.Fatalf("defaults %v %v %v", st, c, img)
 	}
 }
+
+// The ramp-up of the last activation is written even when no request
+// follows it.
+func TestStatsCloseTheRampWithoutRequests(t *testing.T) {
+	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	s := newStats(now)
+	s.demandEvent(now, true)
+	_ = s.export(now.Add(time.Second))
+	s.tick(now.Add(2 * time.Minute))
+	if !s.dirty || len(s.rampUp) != 1 {
+		t.Fatalf("ramp-up %v dirty %v", s.rampUp, s.dirty)
+	}
+}

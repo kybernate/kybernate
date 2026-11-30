@@ -204,6 +204,12 @@ func parseFloat(s string) float64 {
 	return f
 }
 
+// tick closes a ramp-up window that has passed, so that it is written even
+// when no request follows it.
+func (s *stats) tick(now time.Time) {
+	s.closeRamp(now)
+}
+
 // export returns the statistics for the status of the Model.
 func (s *stats) export(now time.Time) v1alpha1.ModelStats {
 	s.closeRamp(now)

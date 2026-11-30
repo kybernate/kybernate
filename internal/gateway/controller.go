@@ -386,6 +386,7 @@ func (c *Controller) fillStatus(ctx context.Context, m *v1alpha1.Model, pods []c
 	c.mu.Unlock()
 	if time.Since(last) >= interval {
 		c.Router.withStats(key, func(s *stats) {
+			s.tick(time.Now())
 			if s.dirty || m.Status.Stats.UpdateTime == nil {
 				m.Status.Stats = s.export(time.Now())
 			}

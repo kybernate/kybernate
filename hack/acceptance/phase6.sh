@@ -191,7 +191,7 @@ switch=$((SECONDS - start))
 wait $SP
 check "the stream of a finished with all tokens" bash -c "grep -q '\"11 \"' $stream && grep -q 'DONE' $stream"
 check "b was answered only after the stream of a ended (${switch}s)" test "$switch" -ge 4
-check "the replica of a was ended for b" bash -c "! $KUBECTL -n $NS get pod $A1 >/dev/null 2>&1 || [[ -n \$($KUBECTL -n $NS get pod $A1 -o jsonpath='{.metadata.deletionTimestamp}') ]]"
+check "the replica of a was ended for b" bash -c "out=\$($KUBECTL -n $NS get pod $A1 --ignore-not-found -o jsonpath='{.metadata.name}/{.metadata.deletionTimestamp}'); [[ -z \$out || \$out != */ ]]"
 check "b's start lists the ended replica of a" bash -c "$KUBECTL -n $NS get model b -o jsonpath='{.status.lastActivation.evicted}' | grep -q $A1"
 check "no new image was written" bash -c "[[ \$($KUBECTL get gpunode $NODE -o jsonpath='{range .status.images[?(@.namespace==\"$NS\")]}{.pod} {end}' | wc -w) -eq 2 ]]"
 rm -f "$stream"
