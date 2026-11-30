@@ -15,6 +15,7 @@ package main
 import (
 	"context"
 	"os"
+	"path/filepath"
 
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/manager"
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/task"
@@ -50,9 +51,34 @@ func init() {
 	})
 }
 
+// runcBinary is the runc that containerd's PATH finds, the one of the
+// distribution. Containers run with it even though the shim changes PATH.
+var runcBinary string
+
+// envContainerdPath keeps containerd's PATH for the shim process that the
+// start command spawns, which inherits the changed PATH.
+const envContainerdPath = "KYBERNATE_CONTAINERD_PATH"
+
 func main() {
+	orig, ok := os.LookupEnv(envContainerdPath)
+	if !ok {
+		orig = os.Getenv("PATH")
+		_ = os.Setenv(envContainerdPath, orig)
+	}
+	runcBinary = lookPath("runc", orig)
 	// CRIU dumps tmpfs mounts with tar and needs GNU tar. K3s puts its BusyBox
 	// tools first in the PATH it hands to containerd and its shims.
-	_ = os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:"+os.Getenv("PATH"))
+	_ = os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:"+orig)
 	shim.RunShim(context.Background(), manager.NewShimManager("io.containerd.runc.v2"))
+}
+
+// lookPath finds an executable in the directories of path, or returns "".
+func lookPath(name, path string) string {
+	for _, dir := range filepath.SplitList(path) {
+		p := filepath.Join(dir, name)
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
+			return p
+		}
+	}
+	return ""
 }

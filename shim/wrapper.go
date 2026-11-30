@@ -103,6 +103,9 @@ func busy(id string) error {
 
 // Create starts a container with runc restore when its spec names a checkpoint.
 func (w *wrapper) Create(ctx context.Context, r *taskAPI.CreateTaskRequest) (*taskAPI.CreateTaskResponse, error) {
+	if err := pinRunc(r, runcBinary); err != nil {
+		return nil, err
+	}
 	var from string
 	if r.Checkpoint == "" {
 		// containerd passes pod annotations to the pause container as well.
@@ -584,6 +587,30 @@ func keepCriuLogs(r *taskAPI.CreateTaskRequest, dir string) error {
 		return err
 	}
 	opts.CriuWorkPath = dir
+	a, err := typeurl.MarshalAnyToProto(opts)
+	if err != nil {
+		return err
+	}
+	r.Options = a
+	return nil
+}
+
+// pinRunc makes the container use the given runc, unless its options name
+// one already.
+func pinRunc(r *taskAPI.CreateTaskRequest, binary string) error {
+	if binary == "" {
+		return nil
+	}
+	opts := &options.Options{}
+	if r.Options != nil {
+		if err := typeurl.UnmarshalTo(r.Options, opts); err != nil {
+			return err
+		}
+	}
+	if opts.BinaryName != "" {
+		return nil
+	}
+	opts.BinaryName = binary
 	a, err := typeurl.MarshalAnyToProto(opts)
 	if err != nil {
 		return err
