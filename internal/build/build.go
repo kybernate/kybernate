@@ -29,7 +29,9 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
@@ -247,7 +249,13 @@ func (b *Builder) toDisk(ctx context.Context, key types.NamespacedName) (*v1alph
 	}
 	patch := client.MergeFrom(w.DeepCopy())
 	w.Spec.State = v1alpha1.WorkloadDisk
-	if err := b.Client.Patch(ctx, w, patch); err != nil {
+	// The API server may time out for a moment, for example when etcd
+	// shares its disk with the image being written.
+	err := retry.OnError(retry.DefaultBackoff, func(err error) bool {
+		return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsTooManyRequests(err) ||
+			apierrors.IsServiceUnavailable(err) || apierrors.IsInternalError(err) || strings.Contains(err.Error(), "request timed out")
+	}, func() error { return b.Client.Patch(ctx, w, patch) })
+	if err != nil {
 		return nil, fmt.Errorf("writing %s to disk: %w", key, err)
 	}
 	b.Log.Info("writing the workload to disk", "workload", key.String())

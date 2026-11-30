@@ -16,6 +16,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -44,10 +45,23 @@ type Controller struct {
 	ctx    context.Context
 	mu     sync.Mutex
 	builds map[types.NamespacedName]string
-	failed map[types.NamespacedName]int64 // generation whose build failed
+	failed map[types.NamespacedName]*buildFailure
 	wrote  map[types.NamespacedName]time.Time
 	events chan event.GenericEvent
 }
+
+// buildFailure is a failed build of a generation of a model. It is tried
+// again after a backoff, because builds also fail for passing reasons such
+// as a slow API server.
+type buildFailure struct {
+	generation int64
+	count      int
+	retry      time.Time
+}
+
+// buildBackoff is the wait before the first retry of a failed build; it
+// doubles up to 30 minutes.
+var buildBackoff = time.Minute
 
 // failedPodTTL is how long pods that ended stay for their logs.
 const failedPodTTL = 10 * time.Minute
@@ -55,7 +69,7 @@ const failedPodTTL = 10 * time.Minute
 // SetupWithManager registers the controller.
 func (c *Controller) SetupWithManager(ctx context.Context, mgr ctrl.Manager) error {
 	c.ctx = ctx
-	c.builds, c.failed, c.wrote = map[types.NamespacedName]string{}, map[types.NamespacedName]int64{}, map[types.NamespacedName]time.Time{}
+	c.builds, c.failed, c.wrote = map[types.NamespacedName]string{}, map[types.NamespacedName]*buildFailure{}, map[types.NamespacedName]time.Time{}
 	c.events = make(chan event.GenericEvent, 256)
 	c.Activator.OnDone = c.Poke
 	c.Router.Demand = func(key types.NamespacedName, first bool) {
@@ -197,10 +211,15 @@ func (c *Controller) reconcileBuild(ctx context.Context, m *v1alpha1.Model, hash
 		return
 	}
 	c.mu.Lock()
-	failedGen, failed := c.failed[key]
+	failed := c.failed[key]
 	running := c.builds[key]
 	c.mu.Unlock()
-	if failed && failedGen == m.Generation {
+	if failed != nil && failed.generation == m.Generation && time.Now().Before(failed.retry) {
+		return
+	}
+	// The image may be written although its record in the status was lost,
+	// for example when the API server timed out: take it over.
+	if running == "" && c.adoptImage(ctx, m, hash) {
 		return
 	}
 	var buildPod *corev1.Pod
@@ -264,7 +283,13 @@ func (c *Controller) build(m *v1alpha1.Model, hash, pod string) {
 	if err != nil {
 		c.Log.Warn("build failed", "model", key.String(), "pod", pod, "error", err)
 		c.mu.Lock()
-		c.failed[key] = m.Generation
+		f := c.failed[key]
+		if f == nil || f.generation != m.Generation {
+			f = &buildFailure{generation: m.Generation}
+			c.failed[key] = f
+		}
+		f.count++
+		f.retry = time.Now().Add(min(buildBackoff<<min(f.count-1, 5), 30*time.Minute))
 		c.mu.Unlock()
 		if cur.Status.Image == "" {
 			cur.Status.Phase = v1alpha1.ModelFailed
@@ -275,12 +300,48 @@ func (c *Controller) build(m *v1alpha1.Model, hash, pod string) {
 		cur.Status.Image, cur.Status.TemplateHash = pod, hash
 		cur.Status.Phase, cur.Status.Message = v1alpha1.ModelReady, ""
 	}
-	if perr := c.Client.Status().Patch(c.ctx, cur, patch); perr != nil {
+	if perr := retry.OnError(retry.DefaultBackoff, transient, func() error {
+		return c.Client.Status().Patch(c.ctx, cur, patch)
+	}); perr != nil {
 		c.Log.Warn("writing the build result failed", "model", key.String(), "error", perr)
 	}
 	// The image stays; the build pod holds no GPU any more but goes.
 	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: m.Namespace, Name: pod}}
 	_ = c.Client.Delete(c.ctx, p)
+}
+
+// adoptImage records a kept image of the current template on the model's
+// node as the model's image, and reports whether it did.
+func (c *Controller) adoptImage(ctx context.Context, m *v1alpha1.Model, hash string) bool {
+	n := &v1alpha1.GPUNode{}
+	if err := c.Client.Get(ctx, types.NamespacedName{Name: m.Spec.NodeName}, n); err != nil {
+		return false
+	}
+	name := buildPodName(m, hash)
+	for _, img := range n.Status.Images {
+		if img.Namespace != m.Namespace || img.Pod != name || !img.Kept {
+			continue
+		}
+		// A build pod of that name still running is not done yet.
+		p := &corev1.Pod{}
+		if err := c.Client.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: name}, p); err == nil && !podGone(p) {
+			return false
+		}
+		c.Log.Info("taking over the image of the current template", "model", m.Namespace+"/"+m.Name, "image", name)
+		m.Status.Image, m.Status.TemplateHash = name, hash
+		m.Status.Phase, m.Status.Message = v1alpha1.ModelReady, ""
+		c.mu.Lock()
+		delete(c.failed, client.ObjectKeyFromObject(m))
+		c.mu.Unlock()
+		return true
+	}
+	return false
+}
+
+// transient reports errors of the API server worth retrying.
+func transient(err error) bool {
+	return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsTooManyRequests(err) ||
+		apierrors.IsServiceUnavailable(err) || apierrors.IsInternalError(err) || strings.Contains(err.Error(), "request timed out")
 }
 
 // reconcileStandbys asks for more standbys or deletes extra ones.

@@ -267,3 +267,26 @@ func TestActivationWaitsForSlots(t *testing.T) {
 		t.Fatalf("slots not seen free after the pod went: %v", err)
 	}
 }
+
+// An image written by a build whose result was not recorded is taken over.
+func TestControllerAdoptsAWrittenImage(t *testing.T) {
+	m := testModel("a", 1)
+	hash := m.Status.TemplateHash
+	m.Status = v1alpha1.ModelStatus{}
+	node := &v1alpha1.GPUNode{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Status: v1alpha1.GPUNodeStatus{
+		Images: []v1alpha1.DiskImage{{Namespace: "ml", Pod: buildPodName(m, hash), Container: "vllm", SizeBytes: 1, Kept: true}},
+	}}
+	c := &Controller{Client: newClient(t, m, node), Log: quiet(), failed: map[types.NamespacedName]*buildFailure{}}
+	if !c.adoptImage(context.Background(), m, hash) {
+		t.Fatal("the written image was not taken over")
+	}
+	if m.Status.Image != buildPodName(m, hash) || m.Status.Phase != v1alpha1.ModelReady {
+		t.Fatalf("status %+v", m.Status)
+	}
+	// An image of another template is not taken.
+	m2 := testModel("a", 2)
+	m2.Status = v1alpha1.ModelStatus{}
+	if c.adoptImage(context.Background(), m2, templateHash(m2)) {
+		t.Fatal("an image of another template was taken over")
+	}
+}
