@@ -45,6 +45,10 @@ const (
 const (
 	DefaultRuntimeClass = "kybernate"
 	DefaultResourceName = "kybernate.io/gpu"
+	// EnvGPUCount is set by the device plugin of the lease resource to the
+	// number of GPUs a container requested. The NRI handlers read it, so that
+	// they need not ask the API server for the pod.
+	EnvGPUCount = "KYBERNATE_GPU_COUNT"
 )
 
 // Checkpointer suspends and restores processes. checkpoint.Driver and

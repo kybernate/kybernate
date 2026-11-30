@@ -295,6 +295,8 @@ The pod annotation `kybernate.io/isolation` decides which GPUs a container sees:
 
 A process ignoring `CUDA_VISIBLE_DEVICES` could use every pool GPU in a `migratable` container. Use it only for workloads you trust. The pool GPUs a `migratable` container sees are those of the pool when it was created.
 
+The device plugin of `kybernate.io/gpu` sets `KYBERNATE_GPU_COUNT` in every container to the number of GPUs it requested. The node agent reads it when containerd creates the container, so that it needs no call to the API server there: containerd gives a plugin two seconds, and the API server may be slower while etcd is busy.
+
 ### Limitations
 
 - A workload moves only between GPUs of the same node.
