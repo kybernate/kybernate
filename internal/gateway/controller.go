@@ -2,10 +2,12 @@ package gateway
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -151,7 +153,7 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 	}
 	if created := c.Router.SetModel(ModelConfig{
-		Key: key, Node: m.Spec.NodeName, Names: servedNames(m),
+		Key: key, Created: m.CreationTimestamp.Time, Node: m.Spec.NodeName, Names: servedNames(m),
 		PerReplica: int(max(m.Spec.RequestsPerReplica, 1)), MaxReplicas: int(max(m.Spec.MaxReplicas, 1)),
 		MaxQueue: int(m.Spec.MaxQueue), QueueTimeout: m.Spec.QueueTimeout.Duration, IdleAfter: m.Spec.IdleAfter.Duration,
 		HasImage: hasImage,
@@ -395,10 +397,15 @@ func (c *Controller) fillStatus(ctx context.Context, m *v1alpha1.Model, pods []c
 		c.wrote[key] = time.Now()
 		c.mu.Unlock()
 	}
-	if msg := c.Activator.LastError(key); msg != "" && m.Status.Phase == v1alpha1.ModelReady {
-		m.Status.Message = "starting a replica failed, retrying later: " + msg
-	} else if m.Status.Phase == v1alpha1.ModelReady {
-		m.Status.Message = ""
+	var msgs []string
+	if names := c.Router.Conflicts(key); len(names) > 0 {
+		msgs = append(msgs, fmt.Sprintf("an older model serves %s; requests for it go there", strings.Join(names, ", ")))
+	}
+	if msg := c.Activator.LastError(key); msg != "" {
+		msgs = append(msgs, "starting a replica failed, retrying later: "+msg)
+	}
+	if m.Status.Phase == v1alpha1.ModelReady {
+		m.Status.Message = strings.Join(msgs, "; ")
 	}
 	m.Status.ObservedGeneration = m.Generation
 }

@@ -33,8 +33,10 @@ type endpoint struct {
 // route is the routing state of one model.
 type route struct {
 	key          types.NamespacedName
+	created      time.Time
 	node         string
 	names        []string
+	conflicts    []string
 	perReplica   int
 	maxReplicas  int
 	maxQueue     int
@@ -69,7 +71,10 @@ func NewRouter() *Router {
 
 // ModelConfig is what the router needs to know about a model.
 type ModelConfig struct {
-	Key          types.NamespacedName
+	Key types.NamespacedName
+	// Created orders models that serve the same name: the older one keeps
+	// it.
+	Created      time.Time
 	Node         string
 	Names        []string
 	PerReplica   int
@@ -98,14 +103,28 @@ func (r *Router) SetModel(c ModelConfig, eps []Endpoint) (created bool) {
 		r.routes[c.Key] = rt
 	}
 	for _, n := range rt.names {
-		delete(r.names, n)
+		if r.names[n] == c.Key {
+			delete(r.names, n)
+		}
 	}
 	gotImage := c.HasImage && !rt.hasImage
-	rt.node, rt.names = c.Node, slices.Clone(c.Names)
+	rt.created, rt.node, rt.names, rt.conflicts = c.Created, c.Node, nil, nil
 	rt.perReplica, rt.maxReplicas, rt.maxQueue = max(c.PerReplica, 1), max(c.MaxReplicas, 1), c.MaxQueue
 	rt.queueTimeout, rt.idleAfter, rt.hasImage = c.QueueTimeout, c.IdleAfter, c.HasImage
-	for _, n := range rt.names {
+	for _, n := range c.Names {
+		if owner, ok := r.names[n]; ok && owner != c.Key {
+			if o := r.routes[owner]; o != nil && !c.Created.Before(o.created) {
+				rt.conflicts = append(rt.conflicts, n)
+				continue
+			}
+			// This model is older and takes the name over.
+			if o := r.routes[owner]; o != nil {
+				o.names = slices.DeleteFunc(o.names, func(x string) bool { return x == n })
+				o.conflicts = append(o.conflicts, n)
+			}
+		}
 		r.names[n] = c.Key
+		rt.names = append(rt.names, n)
 	}
 	seen := map[string]bool{}
 	becameReady := false
@@ -146,10 +165,22 @@ func (r *Router) RemoveModel(key types.NamespacedName) {
 		return
 	}
 	for _, n := range rt.names {
-		delete(r.names, n)
+		if r.names[n] == key {
+			delete(r.names, n)
+		}
 	}
 	delete(r.routes, key)
 	close(rt.changed)
+}
+
+// Conflicts lists the names of a model that an older model serves.
+func (r *Router) Conflicts(key types.NamespacedName) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if rt, ok := r.routes[key]; ok {
+		return slices.Clone(rt.conflicts)
+	}
+	return nil
 }
 
 // Lookup returns the model that serves a name.

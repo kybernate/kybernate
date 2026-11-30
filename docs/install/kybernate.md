@@ -545,6 +545,7 @@ spec:
 ```
 
 - The server must serve the model's name and every name in `servedNames`, because the gateway forwards requests unchanged.
+- The gateway serves the names of all models of the cluster. When models in different namespaces have the same name, the oldest model gets the requests for it; the others report the conflict in `status.message` and keep their other names.
 - The gateway adds its labels, the annotations of section 6 and the readiness gate `kybernate.io/gpu-ready` to the pods and pins them to `nodeName`. The pods belong to the model and are deleted with it.
 - The template follows the rules of the disk tier: CRIU must support the server, and its internal sockets must use the loopback interface.
 - `kubectl get models -A` shows the phase, the ready replicas, the standbys and the planned standbys. `status.pods` lists the pods with their roles `Build`, `Standby` and `Replica`, `status.lastActivation` the last start on demand with its source and duration.

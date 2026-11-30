@@ -25,7 +25,11 @@ KUBECTL=${KUBECTL:-kubectl}
 NS=${NS:-kybernate-acceptance}
 IMAGE=${IMAGE:-pytorch/pytorch:latest}
 GATEWAY=${GATEWAY:-kybernate-system/kybernate-gateway}
-PORT=18086
+PORT=${PORT:-18086}
+# The gateway serves model names across the cluster, so the names carry the
+# namespace and runs in different namespaces do not share them.
+A=$NS-a
+B=$NS-b
 
 k() { $KUBECTL "$@"; }
 pass=0 fail=0
@@ -146,8 +150,8 @@ spec:
       volumes: [{ name: srv, configMap: { name: server } }]
 EOF
 }
-model a 30m 1
-model b 20s 0
+model "$A" 30m 1
+model "$B" 20s 0
 
 # The forward ends when the gateway's pod is replaced; start it again then.
 ( while true; do k -n "${GATEWAY%%/*}" port-forward "svc/${GATEWAY##*/}" "$PORT:80" >/dev/null 2>&1; sleep 1; done ) &
@@ -158,16 +162,16 @@ answers() { ask "$1" | grep -q "\"$1 pid .* memory ok\""; }
 
 # --- T01 Builds ----------------------------------------------------------
 echo "--- T01 the gateway builds an image of each model"
-expect "model a has its image" 900 bash -c "[[ \$($KUBECTL -n $NS get model a -o jsonpath='{.status.phase}') == Ready ]]"
-expect "model b has its image" 900 bash -c "[[ \$($KUBECTL -n $NS get model b -o jsonpath='{.status.phase}') == Ready ]]"
-IMG_A=$(jp -n "$NS" model a -o jsonpath='{.status.image}')
-IMG_B=$(jp -n "$NS" model b -o jsonpath='{.status.image}')
+expect "model a has its image" 900 bash -c "[[ \$($KUBECTL -n $NS get model $A -o jsonpath='{.status.phase}') == Ready ]]"
+expect "model b has its image" 900 bash -c "[[ \$($KUBECTL -n $NS get model $B -o jsonpath='{.status.phase}') == Ready ]]"
+IMG_A=$(jp -n "$NS" model "$A" -o jsonpath='{.status.image}')
+IMG_B=$(jp -n "$NS" model "$B" -o jsonpath='{.status.image}')
 expect "both images are on the node and the build pods are gone" 120 bash -c "
 	imgs=\$($KUBECTL get gpunode $NODE -o jsonpath='{range .status.images[?(@.namespace==\"$NS\")]}{.pod} {end}')
 	[[ \$imgs == *$IMG_A* && \$imgs == *$IMG_B* ]] &&
 	[[ -z \$($KUBECTL -n $NS get pods -l kybernate.io/role=Build -o name) ]]"
-expect "model a keeps its minimum of one standby, suspended without GPUs" 600 standby_suspended a
-check "the gateway lists both models" bash -c "curl -s $URL/v1/models | grep -q '\"id\":\"a\"' && curl -s $URL/v1/models | grep -q '\"id\":\"b\"'"
+expect "model a keeps its minimum of one standby, suspended without GPUs" 600 standby_suspended "$A"
+check "the gateway lists both models" bash -c "curl -s $URL/v1/models | grep -q '\"id\":\"$A\"' && curl -s $URL/v1/models | grep -q '\"id\":\"$B\"'"
 
 # The gateway answers as soon as a replica is ready and records the start
 # in the model's status a moment later.
@@ -175,47 +179,47 @@ check "the gateway lists both models" bash -c "curl -s $URL/v1/models | grep -q 
 # --- T02 First request ---------------------------------------------------
 echo "--- T02 a request for a model without a replica starts one"
 start=$SECONDS
-check "model a answers through the gateway, its GPU memory intact" answers a
+check "model a answers through the gateway, its GPU memory intact" answers "$A"
 echo "      first answer of a after $((SECONDS - start)) s"
-expect "model a started from its standby" 30 bash -c "[[ \$($KUBECTL -n $NS get model a -o jsonpath='{.status.lastActivation.source}') == Standby ]]"
-check "model a has one replica" bash -c "[[ \$($KUBECTL -n $NS get pods -l kybernate.io/model=a,kybernate.io/role=Replica -o name | wc -l) -eq 1 ]]"
-A1=$(k -n "$NS" get pods -l kybernate.io/model=a,kybernate.io/role=Replica -o jsonpath='{.items[0].metadata.name}')
+expect "model a started from its standby" 30 bash -c "[[ \$($KUBECTL -n $NS get model $A -o jsonpath='{.status.lastActivation.source}') == Standby ]]"
+check "model a has one replica" bash -c "[[ \$($KUBECTL -n $NS get pods -l kybernate.io/model=$A,kybernate.io/role=Replica -o name | wc -l) -eq 1 ]]"
+A1=$(k -n "$NS" get pods -l kybernate.io/model=$A,kybernate.io/role=Replica -o jsonpath='{.items[0].metadata.name}')
 
 # --- T03 Switch while streaming ------------------------------------------
 echo "--- T03 a request for b while a streams: a finishes, then b takes the GPUs"
 stream=$(mktemp)
 curl -s -N -m 120 "$URL/v1/chat/completions" -H 'Content-Type: application/json' \
-	-d '{"model":"a","stream":true,"max_tokens":12,"messages":[{"role":"user","content":"hi"}]}' >"$stream" &
+	-d "{\"model\":\"$A\",\"stream\":true,\"max_tokens\":12,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" >"$stream" &
 SP=$!
 sleep 1
 start=$SECONDS
-check "model b answers while a held the GPUs" answers b
+check "model b answers while a held the GPUs" answers "$B"
 switch=$((SECONDS - start))
 wait $SP
 check "the stream of a finished with all tokens" bash -c "grep -q '\"11 \"' $stream && grep -q 'DONE' $stream"
 check "b was answered only after the stream of a ended (${switch}s)" test "$switch" -ge 4
 check "the replica of a was ended for b" bash -c "out=\$($KUBECTL -n $NS get pod $A1 --ignore-not-found -o jsonpath='{.metadata.name}/{.metadata.deletionTimestamp}'); [[ -z \$out || \$out != */ ]]"
-expect "b's start lists the ended replica of a" 30 bash -c "$KUBECTL -n $NS get model b -o jsonpath='{.status.lastActivation.evicted}' | grep -q $A1"
+expect "b's start lists the ended replica of a" 30 bash -c "$KUBECTL -n $NS get model $B -o jsonpath='{.status.lastActivation.evicted}' | grep -q $A1"
 check "no new image was written" bash -c "[[ \$($KUBECTL get gpunode $NODE -o jsonpath='{range .status.images[?(@.namespace==\"$NS\")]}{.pod} {end}' | wc -w) -eq 2 ]]"
 rm -f "$stream"
 
 # --- T04 Back to a -------------------------------------------------------
 echo "--- T04 back to a"
-expect "the standby of a is refilled from its image" 600 standby_suspended a
+expect "the standby of a is refilled from its image" 600 standby_suspended "$A"
 start=$SECONDS
-check "model a answers again" answers a
+check "model a answers again" answers "$A"
 echo "      a after b in $((SECONDS - start)) s"
-expect "a started again from a standby" 30 bash -c "[[ \$($KUBECTL -n $NS get model a -o jsonpath='{.status.lastActivation.source}') == Standby ]]"
+expect "a started again from a standby" 30 bash -c "[[ \$($KUBECTL -n $NS get model $A -o jsonpath='{.status.lastActivation.source}') == Standby ]]"
 check "the images are unchanged" bash -c "imgs=\$($KUBECTL get gpunode $NODE -o jsonpath='{range .status.images[?(@.namespace==\"$NS\")]}{.pod} {end}'); [[ \$imgs == *$IMG_A* && \$imgs == *$IMG_B* && \$(echo \$imgs | wc -w) -eq 2 ]]"
 
 # --- T05 Errors and statistics -------------------------------------------
 echo "--- T05 errors, idle replicas and statistics"
 check "an unknown model gets 404" bash -c "[[ \$(curl -s -o /dev/null -w '%{http_code}' $URL/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"nope\"}') == 404 ]]"
-expect "the statistics of a are written to its status" 120 bash -c "[[ -n \$($KUBECTL -n $NS get model a -o jsonpath='{.status.stats.updateTime}') && \$($KUBECTL -n $NS get model a -o jsonpath='{.status.stats.rampUp[0]}') -ge 1 ]]"
+expect "the statistics of a are written to its status" 120 bash -c "[[ -n \$($KUBECTL -n $NS get model $A -o jsonpath='{.status.stats.updateTime}') && \$($KUBECTL -n $NS get model $A -o jsonpath='{.status.stats.rampUp[0]}') -ge 1 ]]"
 check "the gateway reports first-byte times" bash -c "$KUBECTL -n ${GATEWAY%%/*} exec deploy/${GATEWAY##*/} -- true 2>/dev/null; curl -s $URL/metrics >/dev/null; true"
 # b had its replica ended for a; start it again and let it idle out.
-check "model b answers once more" answers b
-expect "the idle replica of b ends after idleAfter" 180 bash -c "[[ \$($KUBECTL -n $NS get pods -l kybernate.io/model=b,kybernate.io/role=Replica --field-selector=status.phase=Running -o name | wc -l) -eq 0 ]]"
+check "model b answers once more" answers "$B"
+expect "the idle replica of b ends after idleAfter" 180 bash -c "[[ \$($KUBECTL -n $NS get pods -l kybernate.io/model=$B,kybernate.io/role=Replica --field-selector=status.phase=Running -o name | wc -l) -eq 0 ]]"
 
 echo
 echo "$pass passed, $fail failed"

@@ -229,3 +229,34 @@ func TestRouterAsksForMoreWhenBusy(t *testing.T) {
 	t1.Done()
 	t2.Done()
 }
+
+// Two models with the same name in different namespaces: the older one
+// keeps the name, the newer one reports the conflict and serves its other
+// names. When the older one goes, the newer one takes the name.
+func TestRouterNameConflicts(t *testing.T) {
+	r := NewRouter()
+	old := types.NamespacedName{Namespace: "team-a", Name: "llm"}
+	young := types.NamespacedName{Namespace: "team-b", Name: "llm"}
+	t0 := time.Now()
+	r.SetModel(ModelConfig{Key: young, Created: t0, Names: []string{"llm", "llm-b"}}, nil)
+	r.SetModel(ModelConfig{Key: old, Created: t0.Add(-time.Hour), Names: []string{"llm"}}, nil)
+	if k, _ := r.Lookup("llm"); k != old {
+		t.Fatalf("llm goes to %v, want the older model", k)
+	}
+	if k, _ := r.Lookup("llm-b"); k != young {
+		t.Fatalf("llm-b goes to %v", k)
+	}
+	if c := r.Conflicts(young); len(c) != 1 || c[0] != "llm" {
+		t.Fatalf("conflicts of the younger model: %v", c)
+	}
+	// A later update of the younger model does not take the name back.
+	r.SetModel(ModelConfig{Key: young, Created: t0, Names: []string{"llm", "llm-b"}}, nil)
+	if k, _ := r.Lookup("llm"); k != old {
+		t.Fatalf("llm moved to %v", k)
+	}
+	r.RemoveModel(old)
+	r.SetModel(ModelConfig{Key: young, Created: t0, Names: []string{"llm", "llm-b"}}, nil)
+	if k, _ := r.Lookup("llm"); k != young || len(r.Conflicts(young)) != 0 {
+		t.Fatalf("after the older model is gone: llm goes to %v, conflicts %v", k, r.Conflicts(young))
+	}
+}
