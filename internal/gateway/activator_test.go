@@ -260,9 +260,25 @@ func TestActivationWaitsForSlots(t *testing.T) {
 	if ok, _ := act.slotsFree(ctx, "n1", 2); ok {
 		t.Fatal("15 of 16 slots taken, yet 2 reported free")
 	}
+	// A pod being deleted still counts.
+	terminating := ending.DeepCopy()
+	terminating.Finalizers = []string{"test"}
+	terminating.ResourceVersion = ""
+	_ = c.Delete(ctx, ending)
+	if err := c.Create(ctx, terminating); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Delete(ctx, terminating)
+	if ok, _ := act.slotsFree(ctx, "n1", 2); ok {
+		t.Fatal("the slots of a pod being deleted were counted as free")
+	}
 	go func() {
 		time.Sleep(50 * time.Millisecond)
-		_ = c.Delete(ctx, ending)
+		p := &corev1.Pod{}
+		if c.Get(ctx, client.ObjectKeyFromObject(terminating), p) == nil {
+			p.Finalizers = nil
+			_ = c.Update(ctx, p)
+		}
 	}()
 	if err := act.waitSlots(ctx, "n1", 2); err != nil {
 		t.Fatalf("slots not seen free after the pod went: %v", err)

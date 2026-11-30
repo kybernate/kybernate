@@ -57,13 +57,10 @@ standby_suspended() {
 	done
 	return 1
 }
-# The images of this run's models: exactly the two built in T01. Images of
-# earlier runs in the namespace stay on the node and do not count.
-own_images_unchanged() {
-	local imgs
-	imgs=$(images_of_ns | tr ' ' '\n' | grep -E "^($A|$B)-" | sort | tr '\n' ' ')
-	[[ $imgs == "$(printf '%s\n' "$IMG_A" "$IMG_B" | sort | tr '\n' ' ')" ]]
-}
+# The images in the namespace, as after the builds of T01. Kept images of
+# earlier runs stay on the node and are part of the snapshot.
+own_images() { images_of_ns | tr ' ' '\n' | grep -E "^($A|$B)-" | sort | tr '\n' ' '; }
+own_images_unchanged() { [[ $(own_images) == "$IMAGES" && $IMAGES == *$IMG_A* && $IMAGES == *$IMG_B* ]]; }
 images_of_ns() { jp gpunode "$NODE" -o jsonpath="{range .status.images[?(@.namespace==\"$NS\")]}{.pod} {end}"; }
 
 # --- Preparation ---------------------------------------------------------
@@ -179,6 +176,7 @@ expect "both images are on the node and the build pods are gone" 120 bash -c "
 	imgs=\$($KUBECTL get gpunode $NODE -o jsonpath='{range .status.images[?(@.namespace==\"$NS\")]}{.pod} {end}')
 	[[ \$imgs == *$IMG_A* && \$imgs == *$IMG_B* ]] &&
 	[[ -z \$($KUBECTL -n $NS get pods -l kybernate.io/role=Build -o name) ]]"
+IMAGES=$(own_images)
 expect "model a keeps its minimum of one standby, suspended without GPUs" 600 standby_suspended "$A"
 check "the gateway lists both models" bash -c "curl -s $URL/v1/models | grep -q '\"id\":\"$A\"' && curl -s $URL/v1/models | grep -q '\"id\":\"$B\"'"
 

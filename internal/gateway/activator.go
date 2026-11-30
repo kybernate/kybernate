@@ -685,9 +685,11 @@ func (a *Activator) slotsFree(ctx context.Context, node string, n int64) (bool, 
 	if err := a.Client.List(ctx, pods, client.MatchingFields{"spec.nodeName": node}); err != nil {
 		return false, err
 	}
+	// The kubelet counts a pod until it has ended, also while it is being
+	// deleted.
 	used := int64(0)
 	for i := range pods.Items {
-		if !podGone(&pods.Items[i]) {
+		if ph := pods.Items[i].Status.Phase; ph != corev1.PodFailed && ph != corev1.PodSucceeded {
 			used += podRequests(&pods.Items[i])
 		}
 	}
