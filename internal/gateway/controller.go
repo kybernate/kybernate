@@ -301,7 +301,7 @@ func (c *Controller) build(m *v1alpha1.Model, hash, pod string) {
 		cur.Status.Image, cur.Status.TemplateHash = pod, hash
 		cur.Status.Phase, cur.Status.Message = v1alpha1.ModelReady, ""
 	}
-	if perr := retry.OnError(retry.DefaultBackoff, transient, func() error {
+	if perr := retry.OnError(apiBackoff, transient, func() error {
 		return c.Client.Status().Patch(c.ctx, cur, patch)
 	}); perr != nil {
 		c.Log.Warn("writing the build result failed", "model", key.String(), "error", perr)
@@ -363,9 +363,20 @@ func (c *Controller) resumeStrandedReplicas(ctx context.Context, m *v1alpha1.Mod
 			patch := client.MergeFrom(w.DeepCopy())
 			w.Spec.State = v1alpha1.WorkloadRunning
 			_ = c.Client.Patch(ctx, w, patch)
+			continue
+		}
+		// A replica that did not become ready and that no start waits for
+		// ends; the next request starts the model again.
+		if !podReady(p) && time.Since(p.CreationTimestamp.Time) > stuckReplica && !c.Activator.Starting(p.Namespace, p.Name) {
+			c.Log.Info("ending a replica that did not become ready", "model", m.Namespace+"/"+m.Name, "pod", p.Name, "phase", w.Status.Phase)
+			_ = c.Client.Delete(ctx, p)
 		}
 	}
 }
+
+// stuckReplica is how long a replica may stay unready without a start
+// waiting for it.
+var stuckReplica = 5 * time.Minute
 
 // reconcileStandbys asks for more standbys or deletes extra ones.
 func (c *Controller) reconcileStandbys(ctx context.Context, m *v1alpha1.Model, pods []corev1.Pod) {

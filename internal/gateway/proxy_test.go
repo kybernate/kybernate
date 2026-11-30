@@ -64,8 +64,13 @@ func TestProxyForwardsByModelName(t *testing.T) {
 	if resp.StatusCode != 200 || !strings.Contains(string(b), "hi") || seen.Load() != `{"model":"alias","messages":[]}` {
 		t.Fatalf("status %d body %s seen %v", resp.StatusCode, b, seen.Load())
 	}
-	if u, _ := r.Usage(keyA); u.Pods[0].Inflight != 0 {
-		t.Fatalf("request not released: %+v", u)
+	// The proxy releases the replica right after the response is sent.
+	deadline := time.Now().Add(2 * time.Second)
+	for u, _ := r.Usage(keyA); u.Pods[0].Inflight != 0; u, _ = r.Usage(keyA) {
+		if time.Now().After(deadline) {
+			t.Fatalf("request not released: %+v", u)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
