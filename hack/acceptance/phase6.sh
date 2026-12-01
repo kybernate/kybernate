@@ -57,9 +57,12 @@ standby_suspended() {
 	done
 	return 1
 }
-# The images in the namespace, as after the builds of T01. Kept images of
-# earlier runs stay on the node and are part of the snapshot.
-own_images() { images_of_ns | tr ' ' '\n' | grep -E "^($A|$B)-" | sort | tr '\n' ' '; }
+# The images of this run's models: kept images of earlier runs, which the
+# node agent deletes during the run, do not count.
+own_images() { images_of_ns | tr ' ' '\n' | grep -E "^($A|$B)-" | grep -vxF -f <(tr ' ' '\n' <<<"$EARLIER" | grep .) | sort | tr '\n' ' '; }
+image_owner() { jp gpunode "$NODE" -o jsonpath="{.status.images[?(@.pod==\"$1\")].owner.name}"; }
+has_image() { [[ $(images_of_ns) == *"$1"* ]]; }
+no_image()  { ! has_image "$1"; }
 own_images_unchanged() { [[ $(own_images) == "$IMAGES" && $IMAGES == *$IMG_A* && $IMAGES == *$IMG_B* ]]; }
 images_of_ns() { jp gpunode "$NODE" -o jsonpath="{range .status.images[?(@.namespace==\"$NS\")]}{.pod} {end}"; }
 
@@ -155,6 +158,7 @@ spec:
       volumes: [{ name: srv, configMap: { name: server } }]
 EOF
 }
+EARLIER=$(images_of_ns)
 model "$A" 30m 1
 model "$B" 20s 0
 
@@ -227,6 +231,13 @@ check "the gateway reports first-byte times" bash -c "$KUBECTL -n ${GATEWAY%%/*}
 # b had its replica ended for a; start it again and let it idle out.
 check "model b answers once more" answers "$B"
 expect "the idle replica of b ends after idleAfter" 180 bash -c "[[ \$($KUBECTL -n $NS get pods -l kybernate.io/model=$B,kybernate.io/role=Replica --field-selector=status.phase=Running -o name | wc -l) -eq 0 ]]"
+
+# --- T06 Cleanup ---------------------------------------------------------
+echo "--- T06 the image of a deleted model is deleted"
+check "the image of b names b as its owner" test "$(image_owner "$IMG_B")" == "$B"
+k -n "$NS" delete model "$B" --wait=true >/dev/null
+expect "the image of b is gone after its model" 300 no_image "$IMG_B"
+check "the image of a stays" has_image "$IMG_A"
 
 echo
 echo "$pass passed, $fail failed"

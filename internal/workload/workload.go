@@ -105,7 +105,10 @@ type Manager struct {
 	// means no limit. A suspend that would exceed it first writes the
 	// longest-suspended workloads to disk, if the disk tier is on.
 	RAMBudget int64
-	Log       *slog.Logger
+	// MemInfo is the kernel's report of the host memory, /proc/meminfo by
+	// default.
+	MemInfo string
+	Log     *slog.Logger
 	// Now returns the current time. It defaults to time.Now.
 	Now func() time.Time
 	// OnChange, if set, is called after a workload was suspended or resumed,

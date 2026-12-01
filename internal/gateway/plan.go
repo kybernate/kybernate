@@ -28,6 +28,9 @@ type Planner struct {
 	// DefaultBudget is the host memory for standbys and cached images on
 	// nodes whose agent reports no RAM budget.
 	DefaultBudget int64
+	// DefaultBudgetPercent, if above 0, sets that budget instead to this
+	// share of each node's host memory.
+	DefaultBudgetPercent float64
 	// OnPlan is called for models whose plan changed.
 	OnPlan func(key types.NamespacedName)
 
@@ -125,14 +128,7 @@ func (p *Planner) planNode(ctx context.Context, node string, models []*v1alpha1.
 		})
 		in.Models = append(in.Models, pm)
 	}
-	budget := p.DefaultBudget
-	if n.Status.Tiers != nil && n.Status.Tiers.RAMBudgetBytes > 0 {
-		// The budget of the agent covers every suspended workload; others
-		// than our standbys keep their share.
-		others := max(n.Status.Tiers.RAMUsedBytes-ours, 0)
-		budget = n.Status.Tiers.RAMBudgetBytes - others
-	}
-	in.Budget = max(budget, 0)
+	in.Budget = p.budget(n.Status.Tiers, ours)
 	plans, changed := planner.Decide(in, p.Settings)
 	if changed {
 		p.lastChange[node] = now
@@ -187,4 +183,23 @@ func compareKeys(a, b types.NamespacedName) int {
 		return 1
 	}
 	return 0
+}
+
+// budget is the host memory of a node for standbys and cached images. ours
+// is the host memory the node's standbys use now.
+func (p *Planner) budget(t *v1alpha1.TierUsage, ours int64) int64 {
+	budget := p.DefaultBudget
+	if p.DefaultBudgetPercent > 0 {
+		budget = 0
+		if t != nil {
+			budget = int64(float64(t.RAMTotalBytes) * p.DefaultBudgetPercent / 100)
+		}
+	}
+	if t != nil && t.RAMBudgetBytes > 0 {
+		// The budget of the agent covers every suspended workload; others
+		// than our standbys keep their share.
+		others := max(t.RAMUsedBytes-ours, 0)
+		budget = t.RAMBudgetBytes - others
+	}
+	return max(budget, 0)
 }

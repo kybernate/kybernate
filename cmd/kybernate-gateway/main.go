@@ -7,10 +7,13 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -48,7 +51,7 @@ func main() {
 	flag.StringVar(&metricsAddr, "metrics-listen", ":9090", "address of the Prometheus metrics")
 	flag.StringVar(&probeAddr, "health-listen", ":8081", "address of the health probes")
 	flag.Int64Var(&maxBody, "max-body-bytes", 256<<20, "largest request body, for example audio uploads")
-	flag.StringVar(&defaultBudget, "default-ram-budget", "", "host memory for standbys and cached images on nodes whose agent reports no RAM budget, for example 100Gi")
+	flag.StringVar(&defaultBudget, "default-ram-budget", "", "host memory for standbys and cached images on nodes whose agent reports no RAM budget, for example 100Gi or 30% of each node's host memory")
 	flag.DurationVar(&planInterval, "plan-interval", time.Minute, "interval of the standby planner")
 	flag.DurationVar(&drainTimeout, "drain-timeout", 10*time.Minute, "how long a replica may finish its requests before it ends for another model")
 	flag.DurationVar(&readyTimeout, "ready-timeout", 15*time.Minute, "how long a replica may take to become ready")
@@ -65,17 +68,13 @@ func main() {
 	ctrl.SetLogger(logr.FromSlogHandler(log.Handler()))
 	log.Info("starting the Kybernate gateway", "version", version.Version, "commit", version.Commit)
 
-	var budget int64
-	if defaultBudget != "" {
-		q, err := resource.ParseQuantity(defaultBudget)
-		if err != nil {
-			log.Error("invalid --default-ram-budget", "value", defaultBudget, "error", err)
-			os.Exit(2)
-		}
-		budget = q.Value()
+	budget, budgetPercent, err := parseBudget(defaultBudget)
+	if err != nil {
+		log.Error("invalid --default-ram-budget", "value", defaultBudget, "error", err)
+		os.Exit(2)
 	}
 	if err := run(log, options{
-		listen: listen, metrics: metricsAddr, probe: probeAddr, maxBody: maxBody, budget: budget,
+		listen: listen, metrics: metricsAddr, probe: probeAddr, maxBody: maxBody, budget: budget, budgetPercent: budgetPercent,
 		planInterval: planInterval, drainTimeout: drainTimeout, readyTimeout: readyTimeout,
 		leaderElection: leaderElection, leaderNamespace: leaderNamespace,
 	}); err != nil {
@@ -87,6 +86,7 @@ func main() {
 type options struct {
 	listen, metrics, probe     string
 	maxBody, budget            int64
+	budgetPercent              float64
 	planInterval, drainTimeout time.Duration
 	readyTimeout               time.Duration
 	leaderElection             bool
@@ -143,7 +143,7 @@ func run(log *slog.Logger, o options) error {
 	}
 	pl := &gateway.Planner{
 		Client: mgr.GetClient(), Router: router, Log: log.With("component", "planner"),
-		Settings: planner.DefaultSettings, Interval: o.planInterval, DefaultBudget: o.budget,
+		Settings: planner.DefaultSettings, Interval: o.planInterval, DefaultBudget: o.budget, DefaultBudgetPercent: o.budgetPercent,
 		OnPlan: ctl.Poke,
 	}
 	if err := mgr.Add(pl); err != nil {
@@ -188,3 +188,22 @@ func (h *httpServer) Start(ctx context.Context) error {
 func (h *httpServer) NeedLeaderElection() bool { return true }
 
 func ptr[T any](v T) *T { return &v }
+
+// parseBudget parses a quantity such as 100Gi or a percentage such as 30%.
+func parseBudget(s string) (bytes int64, percent float64, err error) {
+	if s == "" {
+		return 0, 0, nil
+	}
+	if pct, ok := strings.CutSuffix(s, "%"); ok {
+		p, err := strconv.ParseFloat(pct, 64)
+		if err != nil || p <= 0 || p > 100 {
+			return 0, 0, fmt.Errorf("%q is not a percentage between 0 and 100", s)
+		}
+		return 0, p, nil
+	}
+	q, err := resource.ParseQuantity(s)
+	if err != nil {
+		return 0, 0, err
+	}
+	return q.Value(), 0, nil
+}

@@ -364,8 +364,8 @@ nodeAgent:
       enabled: true
       containerdSocket: /run/k3s/containerd/containerd.sock   # /run/containerd/containerd.sock without K3s
       imageDir: /var/lib/kybernate/images
-      diskBudget: 1Ti        # optional
-    ramBudget: 200Gi         # optional
+      diskBudget: 1Ti        # optional, or a share of the file system such as 80%
+    ramBudget: 200Gi         # optional, or a share of the host memory such as 50%
 ```
 
 The handler of a RuntimeClass cannot change. When you switch an installation, delete the RuntimeClass before the upgrade, the chart creates it again; running pods are not affected:
@@ -414,8 +414,19 @@ spec:
 - The pod holds no GPU until it resumes and may resume on any free GPU set of the pool with the same GPU model. Its container gets the devices of every pool GPU for that; treat it like `migratable`.
 - One image can start several pods at once, each on its own GPUs.
 - With `kybernate.io/standby: "true"`, the pod stays suspended after the restore: a standby that holds host memory but no GPU and resumes in seconds when its `GPUWorkload` is set to `Running`.
-- The image of a pod is deleted together with the pod. With `kybernate.io/keep-image: "true"` on the source pod it stays, so that later pods can restore from it after the source pod is gone. Delete such an image with `rm -r <imageDir>/<namespace>/<pod>`.
-- `kubectl get gpunode <node> -o yaml` lists the images in `status.images` and the use of host memory and disk in `status.tiers`.
+- The image of a pod is deleted together with the pod. With `kybernate.io/keep-image: "true"` on the source pod it stays, so that later pods can restore from it after the source pod is gone.
+- The node agent deletes a kept image once nothing needs it, see [Kept images](#kept-images).
+- `kubectl get gpunode <node> -o yaml` lists the images in `status.images`, with size, part in the page cache, owner and creation time. `status.tiers` shows the use of host memory and disk with the budgets, the host memory of the node and the size and free space of the file system of `imageDir`.
+
+#### Kept images
+
+Every minute the node agent deletes the kept images that nothing needs any more:
+
+- The namespace of the image is gone. Pods restore only from images of their own namespace.
+- The source pod was controlled by a `Model`, for example the build pod of section 7, and that model is gone or was replaced by a model of the same name.
+- That model is ready with another image, and the image is at least five minutes old. That is the case after a change of the model's template.
+
+An image stays as long as its source pod exists or a pod on the same node with `kybernate.io/restore-from` naming it has not ended, also when one of the reasons above applies. Other kept images stay until you delete them with `rm -r <imageDir>/<namespace>/<pod>`, or their namespace.
 
 A restored process keeps the network addresses it had. Programs whose processes talk to each other through the pod's IP address cannot be restored into another pod. For vLLM, bind the internal sockets to the loopback interface:
 
@@ -481,6 +492,7 @@ spec:
 
 - `nodeAgent.leases.ramBudget` limits the host memory of suspended workloads on a node. A suspend that would exceed it first writes the workloads that have been suspended longest to disk and sets their `spec.state` to `Disk`. Without the disk tier, it is refused.
 - `nodeAgent.leases.disk.diskBudget` limits the size of all images on a node. Writing a workload that would exceed it is refused; the workload stays suspended.
+- Both take a quantity such as `200Gi` or a share such as `50%`: of the node's host memory for `ramBudget`, of the file system of `imageDir` for `diskBudget`. With nodes of different sizes, a share fits all of them. The node agent computes it when it starts.
 
 ### Limitations
 
@@ -508,8 +520,9 @@ The gateway needs the leases and the disk tier of section 6:
 gateway:
   enabled: true
   # Host memory for standbys and cached images on nodes without
-  # nodeAgent.leases.ramBudget.
-  defaultRamBudget: 200Gi
+  # nodeAgent.leases.ramBudget, a quantity or a share of each node's host
+  # memory such as 30%.
+  defaultRamBudget: 30%
 ```
 
 It runs as a Deployment with one replica in the release namespace, with the Service `<release>-gateway` on port 80. Clients use it like any OpenAI-compatible server: `GET /v1/models` lists the models, `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings` and the other `POST /v1/...` endpoints are forwarded to a replica of the model named in the field `model`, also in multipart requests such as audio transcriptions. Responses are streamed as they come. Prometheus metrics are on port 9090 of the Service, `kybernate_gateway_*`.
@@ -579,7 +592,7 @@ The gateway sends a request to the ready replica with the fewest requests in fli
 
 Every minute the planner decides per node how many standbys each model keeps and which images stay in the page cache. It learns from the requests: their rate, how often a model needs another replica (a demand event), a profile over the hours of the week, how many replicas a model needed in the minute after a start, and the measured start times from standbys, from cached images and from disk. These statistics are in `status.stats` of the model, written at most once a minute, so that they survive a restart of the gateway; single requests are only counted in the metrics.
 
-The value of the k-th standby of a model is the waiting time it saves per hour: the expected demand events, times the share of them that need at least k replicas, times the requests the k-th replica serves in its first minute, times the time a standby saves against the image. The expected demand is the larger of the recent rate and the weekly profile of the coming hour, so that a known morning rush is prepared for before it starts. A cached image saves the difference between disk and page cache for every start that finds no standby. The planner fills the node's host memory budget by value per byte. The budget is `nodeAgent.leases.ramBudget` of the node, less the host memory of other suspended workloads, or `gateway.defaultRamBudget`. A model in frequent demand with large peaks gets several standbys, a rarely used one memory only when the others have what saves them time.
+The value of the k-th standby of a model is the waiting time it saves per hour: the expected demand events, times the share of them that need at least k replicas, times the requests the k-th replica serves in its first minute, times the time a standby saves against the image. The expected demand is the larger of the recent rate and the weekly profile of the coming hour, so that a known morning rush is prepared for before it starts. A cached image saves the difference between disk and page cache for every start that finds no standby. The planner fills the node's host memory budget by value per byte. The budget is `nodeAgent.leases.ramBudget` of the node, less the host memory of other suspended workloads, or `gateway.defaultRamBudget`, as a share of the node's host memory if given in percent. A model in frequent demand with large peaks gets several standbys, a rarely used one memory only when the others have what saves them time.
 
 To keep things calm, it changes at most one thing per node and minute, and a standby or cached image gives way to another only when that is worth at least 1.5 times as much per byte and the existing one is ten minutes old. `status.plan` of a model shows the plan and its reason. Used standbys are refilled from the image in the background, one after the other.
 
@@ -588,7 +601,7 @@ To keep things calm, it changes at most one thing per node and minute, and a sta
 - A model runs on one node, the node of its image. Scheduling models across nodes follows in a later phase.
 - The gateway keeps its routing state in memory and runs as one replica. While it restarts, requests fail; waiting requests are lost.
 - The planner estimates the host memory of a standby from the size of the image.
-- Old images of a model are not deleted.
+- The node agent deletes the images of deleted models and older templates, see [Kept images](#kept-images).
 
 ## Update
 

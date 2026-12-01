@@ -23,8 +23,8 @@ const (
 	maxRamp = 8
 )
 
-// Times assumed until the first measurement, from the measurements of
-// phase 5 with a 35B model on two GPUs.
+// Times assumed until the first measurement: a standby resumes in seconds,
+// a restore from the page cache takes longer and one from disk longest.
 const (
 	defaultStandbySeconds = 5
 	defaultCachedSeconds  = 15

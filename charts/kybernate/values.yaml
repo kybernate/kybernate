@@ -113,10 +113,12 @@ nodeAgent:
       # Directory of the images on every GPU node. Keep it off the disk of
       # etcd: writing an image can take the disk's whole bandwidth.
       imageDir: /var/lib/kybernate/images
-      # Limit for the size of all images on a node, for example 1Ti.
+      # Limit for the size of all images on a node, for example 1Ti, or a
+      # share of the file system of imageDir such as 80%.
       diskBudget: ""
     # Limit for the host memory of suspended workloads on a node, for example
-    # 200Gi. With the disk tier, the workloads suspended longest move to disk
+    # 200Gi, or a share of the node's host memory such as 50%, which suits
+    # nodes of different sizes. With the disk tier, the workloads suspended longest move to disk
     # to make room; without it, a suspend that does not fit is refused.
     ramBudget: ""
     # Kybernate's containerd shim and kybernate-launch, which starts the
@@ -154,7 +156,8 @@ gateway:
   # Largest request body, for example audio uploads.
   maxBodyBytes: 268435456
   # Host memory for standbys and cached images on nodes whose agent has no
-  # ramBudget, for example 100Gi. Without either, the planner keeps only the
+  # ramBudget, for example 100Gi, or a share of each node's host memory such
+  # as 30%. Without either, the planner keeps only the
   # minStandby of each model.
   defaultRamBudget: ""
   # Interval of the standby planner.

@@ -19,6 +19,7 @@ It creates two models, `<namespace>-a` and `<namespace>-b`, called `a` and `b` b
 | T03 | While `a` streams a response, a request for `b` arrives. The stream of `a` finishes with all its tokens; `b` is answered only afterwards, from its image, and its start lists the ended replica of `a`. No new image is written. |
 | T04 | The standby of `a` is refilled from its image. `a` is answered again from a standby; the images are unchanged. |
 | T05 | An unknown model gets 404. The statistics of `a` are in its status. `b` starts once more and its replica ends after `idleAfter` without requests. |
+| T06 | The image of `b` names `b` as its owner. After `b` is deleted, the node agent deletes its image; the image of `a` stays. |
 
 ## Switching real models
 
