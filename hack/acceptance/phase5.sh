@@ -46,6 +46,8 @@ pod_cond()  { jp -n "$NS" pod "$1" -o jsonpath="{.status.conditions[?(@.type==\"
 restarts()  { jp -n "$NS" pod "$1" -o jsonpath='{.status.containerStatuses[0].restartCount}'; }
 state()     { k -n "$NS" patch gpuworkload "$1" --type merge -p "{\"spec\":{\"state\":\"$2\"}}" >/dev/null; }
 image_of()  { jp gpunode "$NODE" -o jsonpath="{.status.images[?(@.pod==\"$1\")].sizeBytes}"; }
+has_image() { [[ -n $(image_of "$1") ]]; }
+no_image()  { [[ -z $(image_of "$1") ]]; }
 last_step() { k -n "$NS" logs "$1" -c main --tail=1 2>/dev/null | grep -o 'step [0-9]*' | awk '{print $2}'; }
 continues() { # continues <pod> <step>: the counter is past step and still correct
 	local s; s=$(last_step "$1")
@@ -139,7 +141,7 @@ state a Disk
 expect "a is on disk" 300 is_phase a Disk
 check "the park took $(field a lastParkSeconds) s" test -n "$(field a lastParkSeconds)"
 check "a holds no GPU" test -z "$(leased a)"
-expect "the GPUNode lists the image of a" 90 test -n "$(image_of a)"
+expect "the GPUNode lists the image of a" 90 has_image a
 check "the pod is not ready while on disk" test "$(pod_cond a kybernate.io/gpu-ready)" == False
 check "the pod is still Running, without restarts" test "$(jp -n "$NS" pod a -o jsonpath='{.status.phase}')/$(restarts a)" == Running/0
 s1=$(last_step a)
@@ -195,11 +197,11 @@ expect "sb is ready" 30 pod_ready sb
 
 echo "--- T06 images and their pods"
 k -n "$NS" delete pod src --wait=true >/dev/null
-expect "the kept image of src stays after its pod is gone" 90 test -n "$(image_of src)"
+expect "the kept image of src stays after its pod is gone" 90 has_image src
 state a Disk
 expect "a is on disk" 300 is_phase a Disk
 k -n "$NS" delete pod a --wait=true >/dev/null
-expect "the image of a goes with its pod" 90 test -z "$(image_of a)"
+expect "the image of a goes with its pod" 90 no_image a
 
 echo "---"
 echo "$pass passed, $fail failed"

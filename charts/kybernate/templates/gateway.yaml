@@ -1,0 +1,182 @@
+{{- if .Values.gateway.enabled }}
+{{- if not (include "kybernate.leases" .) }}
+{{- fail "gateway.enabled needs nodeAgent.leases.enabled and the device plugin" }}
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "kybernate.gateway.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "kybernate.gateway.name" . }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+rules:
+  - apiGroups: ["kybernate.io"]
+    resources: ["models"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["kybernate.io"]
+    resources: ["models/status"]
+    verbs: ["get", "update", "patch"]
+  # Standbys resume and build pods go to disk through spec.state.
+  - apiGroups: ["kybernate.io"]
+    resources: ["gpuworkloads"]
+    verbs: ["get", "list", "watch", "patch"]
+  # The planner sets spec.cachedImages.
+  - apiGroups: ["kybernate.io"]
+    resources: ["gpunodes"]
+    verbs: ["get", "list", "watch", "patch"]
+  # Build pods, standbys and replicas of the models.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "kybernate.gateway.name" . }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "kybernate.gateway.name" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "kybernate.gateway.name" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# Leader election: one gateway serves and acts at a time.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "kybernate.gateway.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "kybernate.gateway.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "kybernate.gateway.name" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "kybernate.gateway.name" . }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "kybernate.gateway.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  # The routing state lives in memory of the leader.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "kybernate.gateway.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "kybernate.gateway.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "kybernate.gateway.name" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: {{ include "kybernate.gateway.image" . }}
+          imagePullPolicy: {{ .Values.gateway.image.pullPolicy }}
+          command: ["/usr/local/bin/kybernate-gateway"]
+          args:
+            - --listen=:8080
+            - --metrics-listen=:9090
+            - --health-listen=:8081
+            - --max-body-bytes={{ int64 .Values.gateway.maxBodyBytes }}
+            - --plan-interval={{ .Values.gateway.planInterval }}
+            - --drain-timeout={{ .Values.gateway.drainTimeout }}
+            - --ready-timeout={{ .Values.gateway.readyTimeout }}
+            - --leader-election-namespace={{ .Release.Namespace }}
+            {{- with .Values.gateway.defaultRamBudget }}
+            - --default-ram-budget={{ . }}
+            {{- end }}
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: metrics, containerPort: 9090 }
+            - { name: health, containerPort: 8081 }
+          readinessProbe:
+            httpGet: { path: /readyz, port: health }
+          livenessProbe:
+            httpGet: { path: /healthz, port: health }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          {{- with .Values.gateway.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kybernate.gateway.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  type: {{ .Values.gateway.service.type }}
+  selector:
+    {{- include "kybernate.gateway.selectorLabels" . | nindent 4 }}
+  ports:
+    - { name: http, port: {{ .Values.gateway.service.port }}, targetPort: http }
+    - { name: metrics, port: 9090, targetPort: metrics }
+{{- end }}

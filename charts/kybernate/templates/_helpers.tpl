@@ -38,3 +38,17 @@ the host when the disk tier or launch jobs need them.
 {{- if and (include "kybernate.leases" $) .shim.install (or .disk.enabled .launchJob) -}}true{{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "kybernate.gateway.name" -}}
+{{- printf "%s-gateway" .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "kybernate.gateway.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "kybernate.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: gateway
+{{- end -}}
+
+{{- define "kybernate.gateway.image" -}}
+{{- printf "%s:%s" .Values.gateway.image.repository (.Values.gateway.image.tag | default .Chart.AppVersion) -}}
+{{- end -}}

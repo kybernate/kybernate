@@ -9,6 +9,7 @@ Kybernate is a Go monorepo. All components that run in the cluster are built fro
 | `api/v1alpha1/` | Go types of the custom resources (group `kybernate.io`) |
 | `cmd/node-agent/` | Entry point of the node agent, which runs as a DaemonSet on every GPU node |
 | `cmd/kybernate-build/` | Job that warms an inference server up and writes it to disk as a reusable image |
+| `cmd/kybernate-gateway/` | Entry point of the gateway: the OpenAI-compatible API and the controller of `Model` |
 | `shim/` | Kybernate's containerd shim, its own Go module: runc with writing containers to disk and restoring them. `shim/cmd/kybernate-launch/` starts the commands of `cuda-checkpoint` jobs |
 | `internal/inventory/` | GPU inventory through NVML: GPUs, VRAM, architecture and links between GPUs |
 | `internal/agent/` | Keeps the `GPUNode` resource of the local node up to date |
@@ -17,6 +18,9 @@ Kybernate is a Go monorepo. All components that run in the cluster are built fro
 | `internal/checkpoint/` | Finds a container's processes and checkpoints their CUDA state through the CUDA driver API, or `cuda-checkpoint` as a fallback |
 | `internal/containerd/` | containerd's task API: writing a container to disk and back through the shim |
 | `internal/workload/` | NRI plugin that injects leased GPUs and launches multi-GPU containers as `cuda-checkpoint` jobs, and the controller of `GPUWorkload`: suspend, resume, migration, the disk tier, images and budgets |
+| `internal/build/` | Warm-up of an inference server and writing its image, for `kybernate-build` and the gateway |
+| `internal/gateway/` | The gateway: router with queues per model, proxy, starts on demand and ending replicas for other models, the controller of `Model` and the planning rounds |
+| `internal/planner/` | The standby planner: standbys and cached images per node by the waiting time they save per byte |
 | `internal/version/` | Build information |
 | `config/crd/bases/` | CRDs generated from the API types |
 | `charts/kybernate/` | Helm chart for all components. The CRDs are copied into `files/crds/` and installed and upgraded through the template `crds.yaml`. |
@@ -27,7 +31,8 @@ Kybernate is a Go monorepo. All components that run in the cluster are built fro
 
 | Component | Image | Status |
 | --- | --- | --- |
-| node agent | `ghcr.io/kybernate/node-agent` | GPU inventory and reservations, device plugin, GPU leases, the warm and the disk tier. The image also carries the containerd shim, `kybernate-launch` and `kybernate-build`; the agent's init container copies the first two to the host. |
+| node agent | `ghcr.io/kybernate/node-agent` | GPU inventory and reservations, device plugin, GPU leases, the warm and the disk tier. The image also carries the containerd shim, `kybernate-launch`, `kybernate-build` and the gateway; the agent's init container copies the first two to the host. |
+| gateway | `ghcr.io/kybernate/node-agent` | OpenAI-compatible API for all models, image builds, standbys, starts on demand, model switching, standby planner |
 
 Further components (proxy, operator) follow the same pattern: an entry point under `cmd/`, an image `ghcr.io/kybernate/<component>` and a switch in the Helm chart.
 
@@ -103,6 +108,7 @@ Kybernate follows [Semantic Versioning](https://semver.org/). All components and
 | `v0.2.0` | GPUs blocked by kubelet allocation, reservations that wait for the release, immediate reaction to changes, CRD upgraded with the chart. Enforcement: the Kybernate device plugin replaces the NVIDIA device plugin and offers `nvidia.com/gpu` without the reserved GPUs, NVLink-aware allocation, admission policy against bypassing it. |
 | `v0.3.0` | GPU leases for pods with the RuntimeClass `kybernate`, `GPUWorkload`, suspend and resume to host memory |
 | `v0.4.0` | The disk tier with Kybernate's containerd shim, images that start new pods and standbys, `kybernate-build`, budgets, launch jobs for tensor-parallel workloads with peer-to-peer access, checkpoints through the CUDA driver API |
+| `v0.5.0` | `Model` and the gateway: OpenAI-compatible API, starts on demand from standbys and images, switching models on a node, the standby planner, images kept in the page cache |
 
 ## Acceptance and end-to-end tests
 

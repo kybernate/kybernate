@@ -2,6 +2,7 @@ package workload
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -437,7 +438,8 @@ func TestSynchronizeDetectsContainersWithoutGPUs(t *testing.T) {
 	e := newEnv(t, "GPU-a")
 	pod := e.pod("model", 1, "")
 	sandbox := &api.PodSandbox{Id: "sb1", Namespace: "ml", Name: "model", Uid: string(pod.UID)}
-	missed := &api.Container{Id: "c1", PodSandboxId: "sb1", Name: "main", State: api.ContainerState_CONTAINER_RUNNING}
+	missed := &api.Container{Id: "c1", PodSandboxId: "sb1", Name: "main", State: api.ContainerState_CONTAINER_RUNNING,
+		Env: []string{EnvGPUCount + "=1"}}
 	if _, err := e.m.Synchronize(context.Background(), []*api.PodSandbox{sandbox}, []*api.Container{missed}); err != nil {
 		t.Fatal(err)
 	}
@@ -456,4 +458,40 @@ func (e *env) handler() string {
 		return "runc"
 	}
 	return DefaultShimHandler
+}
+
+// slowReader fails every read, like an API server that does not answer.
+type slowReader struct{ client.Client }
+
+func (slowReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	return errors.New("the API server timed out")
+}
+
+// The NRI handler reads the pod from the node's cache and does not need the
+// API server.
+func TestCreateContainerReadsThePodFromTheCache(t *testing.T) {
+	e := newEnv(t, "GPU-a")
+	pod := e.pod("model", 1, "")
+	e.m.Pods = e.c
+	e.m.Client = slowReader{e.c}
+	if _, err := e.start(pod, "main", 10); err != nil {
+		t.Fatalf("container not created from the cached pod: %v", err)
+	}
+}
+
+// With the GPU count from the device plugin in its environment, a container
+// gets its GPUs without any call to the API server.
+func TestCreateContainerNeedsNoAPIWithTheCountInTheEnvironment(t *testing.T) {
+	e := newEnv(t, "GPU-a", "GPU-b")
+	e.m.Client = slowReader{e.c}
+	adj, _, err := e.m.CreateContainer(context.Background(),
+		&api.PodSandbox{Namespace: "ml", Name: "model", Uid: "uid-model", RuntimeHandler: e.handler(),
+			Annotations: map[string]string{AnnotationIsolation: "migratable"}},
+		&api.Container{Id: "ctr-model-main", Name: "main", Env: []string{"PATH=/bin", EnvGPUCount + "=2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adj == nil || len(adj.GetCDIDevices()) == 0 {
+		t.Fatalf("no GPUs injected: %+v", adj)
+	}
 }

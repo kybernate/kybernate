@@ -45,6 +45,10 @@ const (
 const (
 	DefaultRuntimeClass = "kybernate"
 	DefaultResourceName = "kybernate.io/gpu"
+	// EnvGPUCount is set by the device plugin of the lease resource to the
+	// number of GPUs a container requested. The NRI handlers read it, so that
+	// they need not ask the API server for the pod.
+	EnvGPUCount = "KYBERNATE_GPU_COUNT"
 )
 
 // Checkpointer suspends and restores processes. checkpoint.Driver and
@@ -65,7 +69,11 @@ type ProcessFinder interface {
 
 // Manager is the NRI plugin and the workload controller of one node.
 type Manager struct {
-	Client   client.Client
+	Client client.Client
+	// Pods, if set, reads the pods of this node from a cache. The handlers
+	// of containerd's NRI must answer within seconds, also while the API
+	// server is slow; Client is asked only for pods not in the cache yet.
+	Pods     client.Reader
 	NodeName string
 	// RuntimeClass selects the pods whose containers get leases.
 	RuntimeClass string
@@ -115,6 +123,7 @@ type Manager struct {
 	refused    map[podKey]refusal // a state change that failed and is not retried
 	suspended  map[podKey]time.Time
 	gpuMemory  map[string]int64 // used memory of every GPU, by UUID
+	cache      imageCache
 	kick       chan struct{}
 }
 

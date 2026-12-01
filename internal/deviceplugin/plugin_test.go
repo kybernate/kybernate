@@ -270,3 +270,11 @@ func TestStateChangesAreReported(t *testing.T) {
 		t.Fatal("OnStateChange was not called")
 	}
 }
+
+func TestAllocateTellsTheCount(t *testing.T) {
+	p := New(nil)
+	p.Strategy, p.CountEnv = StrategyNone, "KYBERNATE_GPU_COUNT"
+	if got := p.containerResponse([]string{"a", "b"}).Envs["KYBERNATE_GPU_COUNT"]; got != "2" {
+		t.Fatalf("count %q", got)
+	}
+}

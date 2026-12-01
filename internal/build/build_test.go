@@ -1,10 +1,11 @@
-package main
+package build
 
 import (
 	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -86,9 +87,9 @@ func TestBuildWarmsUpAndWritesToDisk(t *testing.T) {
 		}
 	}()
 
-	b := &builder{Client: c, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), HTTP: srv.Client(), Poll: 10 * time.Millisecond,
-		opts: options{namespace: "ml", pod: "model", url: srv.URL, inputs: []int{16, 64}, output: 4, requests: 3, concurrency: 2}}
-	if err := b.build(ctx); err != nil {
+	b := &Builder{Client: c, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), HTTP: srv.Client(), Poll: 10 * time.Millisecond}
+	o := Options{Namespace: "ml", Pod: "model", URL: srv.URL, Inputs: []int{16, 64}, Output: 4, Requests: 3, Concurrency: 2}
+	if _, err := b.Build(ctx, o); err != nil {
 		t.Fatal(err)
 	}
 	if chats.Load() != 6 {
@@ -112,9 +113,67 @@ func TestBuildNeedsKeepImage(t *testing.T) {
 		Status:     corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
-	b := &builder{Client: c, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), HTTP: http.DefaultClient, Poll: time.Millisecond,
-		opts: options{namespace: "ml", pod: "model", url: "http://127.0.0.1:1"}}
-	if err := b.build(context.Background()); err == nil {
+	b := &Builder{Client: c, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), HTTP: http.DefaultClient, Poll: time.Millisecond}
+	if _, err := b.Build(context.Background(), Options{Namespace: "ml", Pod: "model", URL: "http://127.0.0.1:1"}); err == nil {
 		t.Fatal("a pod without keep-image must be refused")
+	}
+}
+
+// The warm-up leaves no connection open that the image would keep.
+func TestBuildLeavesNoConnectionOpen(t *testing.T) {
+	var open atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !r.Close {
+			t.Errorf("request %s keeps its connection", r.URL.Path)
+		}
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"m"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		switch s {
+		case http.StateNew:
+			open.Add(1)
+		case http.StateClosed, http.StateHijacked:
+			open.Add(-1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+	b := &Builder{HTTP: srv.Client(), Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Poll: time.Millisecond}
+	ctx := context.Background()
+	model, err := b.model(ctx, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.warmUp(ctx, srv.URL, model, 8, Options{Output: 1, Requests: 4, Concurrency: 2}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = b.inFlight(ctx, srv.URL)
+	b.HTTP.CloseIdleConnections()
+	deadline := time.Now().Add(2 * time.Second)
+	for open.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := open.Load(); n != 0 {
+		t.Fatalf("%d connections still open", n)
+	}
+}
+
+func TestBuildFailsWhenThePodEnds(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = v1alpha1.AddToScheme(scheme)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "model", Annotations: map[string]string{"kybernate.io/keep-image": "true"}},
+		Status: corev1.PodStatus{Phase: corev1.PodFailed}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
+	b := &Builder{Client: c, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), HTTP: http.DefaultClient, Poll: time.Millisecond}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := b.Build(ctx, Options{Namespace: "ml", Pod: "model"}); err == nil || ctx.Err() != nil {
+		t.Fatalf("err %v, ctx %v: want a failure before the timeout", err, ctx.Err())
 	}
 }

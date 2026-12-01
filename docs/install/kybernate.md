@@ -28,10 +28,12 @@ The cluster is set up with one of the [installation guides](README.md). In parti
 | CRD `gpunodes.kybernate.io` | One cluster-wide `GPUNode` per GPU node with the inventory in its status and the reservations in its spec. The chart upgrades it with every release and keeps it on uninstall. |
 | DaemonSet `kybernate-node-agent` | Reads the GPUs of its node through NVML and the GPU allocations through the kubelet, publishes both as `GPUNode`, and offers the GPUs to the kubelet as `nvidia.com/gpu` without the reserved ones |
 | ServiceAccount and ClusterRole for the node agent | Read nodes, watch pods, write `gpunodes`, `gpuworkloads` and their status |
-| ClusterRoles `kybernate-viewer` and `kybernate-editor` | Read `GPUNode` and `GPUWorkload` resources, or also change reservations and suspend or resume workloads. They are added to the built-in roles `view` and `edit`. |
+| ClusterRoles `kybernate-viewer` and `kybernate-editor` | Read `GPUNode`, `GPUWorkload` and `Model` resources, or also change reservations, suspend or resume workloads and manage models. They are added to the built-in roles `view` and `edit`. |
 | ValidatingAdmissionPolicy `<release>-gpu-access` | Rejects pods that bypass the device plugin, see [How reservations are enforced](#4-how-reservations-are-enforced), and checks the requests of Kybernate workloads |
 | CRD `gpuworkloads.kybernate.io` | One `GPUWorkload` per Kybernate pod, to suspend and resume it, see [Run workloads on the Kybernate pool](#5-run-workloads-on-the-kybernate-pool) |
 | RuntimeClass `kybernate` | Pods with it get GPUs of the Kybernate pool. Its handler is containerd's `runc`, or Kybernate's shim with the disk tier. |
+| CRD `models.kybernate.io` | Inference servers that the gateway starts on demand, see [Models and the gateway](#7-models-and-the-gateway) |
+| Deployment and Service `<release>-gateway`, with `gateway.enabled` | The OpenAI-compatible API for all models, which builds their images, keeps their standbys and starts their replicas. Its ClusterRole creates and deletes pods in the namespaces of models. |
 
 The node agent does not request `nvidia.com/gpu`. It sees all GPUs of its node through the RuntimeClass `nvidia` and only has the driver capability `utility`, so it uses no GPU memory and does not block a GPU for other pods.
 
@@ -293,6 +295,8 @@ The pod annotation `kybernate.io/isolation` decides which GPUs a container sees:
 
 A process ignoring `CUDA_VISIBLE_DEVICES` could use every pool GPU in a `migratable` container. Use it only for workloads you trust. The pool GPUs a `migratable` container sees are those of the pool when it was created.
 
+The device plugin of `kybernate.io/gpu` sets `KYBERNATE_GPU_COUNT` in every container to the number of GPUs it requested. The node agent reads it when containerd creates the container, so that it needs no call to the API server there: containerd gives a plugin two seconds, and the API server may be slower while etcd is busy.
+
 ### Limitations
 
 - A workload moves only between GPUs of the same node.
@@ -344,6 +348,9 @@ ghost-limit 134217728
 link-remap
 # Connections between the processes of a container, for example between tensor-parallel ranks.
 tcp-established
+# Connections not yet accepted, for example a health check arriving while the
+# workload is written: drop them instead of failing.
+skip-in-flight
 EOF
 ```
 
@@ -481,6 +488,107 @@ spec:
 - Restarting the shim of a container on disk loses it: upgrade Kybernate while no workload is on disk. Running containers keep the shim they were started with.
 - CRIU must support everything the processes use. Containers with io_uring, for example, cannot be written to disk; disable it in the workload or block it with a seccomp profile.
 - Deleting a pod on disk takes about ten seconds longer than usual.
+
+## 7. Models and the gateway
+
+The gateway serves an OpenAI-compatible API for all models of the cluster and starts their replicas when requests arrive. A model is a `Model` resource with the pod of its inference server. The gateway:
+
+1. builds the model's image: it starts the pod once, warms it up and writes it to disk, as `kybernate-build` does;
+2. keeps standbys of the model in host memory, as many as its planner decides;
+3. answers a request for a model without a ready replica by resuming a standby, or by restoring the image if there is none. When the GPUs are taken, it first drains and ends idle replicas of other models;
+4. ends replicas that had no request for `idleAfter`.
+
+Replicas of a model are stateless: they are ended, not written anywhere, and start again from the same image. Workloads whose state must survive use suspend and resume as described above.
+
+### Enable
+
+The gateway needs the leases and the disk tier of section 6:
+
+```yaml
+gateway:
+  enabled: true
+  # Host memory for standbys and cached images on nodes without
+  # nodeAgent.leases.ramBudget.
+  defaultRamBudget: 200Gi
+```
+
+It runs as a Deployment with one replica in the release namespace, with the Service `<release>-gateway` on port 80. Clients use it like any OpenAI-compatible server: `GET /v1/models` lists the models, `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings` and the other `POST /v1/...` endpoints are forwarded to a replica of the model named in the field `model`, also in multipart requests such as audio transcriptions. Responses are streamed as they come. Prometheus metrics are on port 9090 of the Service, `kybernate_gateway_*`.
+
+### A model
+
+```yaml
+apiVersion: kybernate.io/v1alpha1
+kind: Model
+metadata:
+  name: qwen
+  namespace: ml
+spec:
+  nodeName: gpu-node-1            # the node of the model's image and replicas
+  port: 8000                      # HTTP port of the server
+  servedNames: ["Qwen/Qwen3-8B"]  # more names for the field model
+  maxReplicas: 1
+  maxStandby: 2
+  idleAfter: 5m
+  build:
+    inputTokens: [128, 1024, 4096]
+  template:
+    spec:
+      runtimeClassName: kybernate
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:latest
+          args: ["--model", "Qwen/Qwen3-8B", "--served-model-name", "qwen", "Qwen/Qwen3-8B"]
+          env:
+            - { name: VLLM_HOST_IP, value: 127.0.0.1 }
+            - { name: GLOO_SOCKET_IFNAME, value: lo }
+            - { name: NCCL_SOCKET_IFNAME, value: lo }
+          readinessProbe:
+            httpGet: { path: /health, port: 8000 }
+          resources:
+            limits:
+              kybernate.io/gpu: 1
+```
+
+- The server must serve the model's name and every name in `servedNames`, because the gateway forwards requests unchanged.
+- The gateway serves the names of all models of the cluster. When models in different namespaces have the same name, the oldest model gets the requests for it; the others report the conflict in `status.message` and keep their other names.
+- The gateway adds its labels, the annotations of section 6 and the readiness gate `kybernate.io/gpu-ready` to the pods and pins them to `nodeName`. The pods belong to the model and are deleted with it.
+- The template follows the rules of the disk tier: CRIU must support the server, and its internal sockets must use the loopback interface.
+- `kubectl get models -A` shows the phase, the ready replicas, the standbys and the planned standbys. `status.pods` lists the pods with their roles `Build`, `Standby` and `Replica`, `status.lastActivation` the last start on demand with its source and duration.
+- Changing the template builds a new image. Until it is ready, replicas start from the previous one. The old image stays on the node; delete it by hand.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `maxReplicas` | 1 | Running replicas at most. A replica with `requestsPerReplica` requests in flight starts another one. |
+| `requestsPerReplica` | 8 | Concurrent requests one replica serves well. |
+| `minStandby`, `maxStandby` | 0, 2 | Bounds of the standbys the planner keeps. |
+| `priority` | 1 | Weight of the model in the planner; 0 keeps only `minStandby`. |
+| `idleAfter` | 5m | A replica without requests for this long ends. |
+| `maxQueue` | 100 | Requests that wait for a replica; more get 429. |
+| `queueTimeout` | 10m | How long a request waits for a replica before it gets 503. |
+| `build.disabled` | false | Write the image without a warm-up, for servers without the OpenAI chat API. |
+
+### How a request finds a replica
+
+The gateway sends a request to the ready replica with the fewest requests in flight. Without a ready replica the request waits in the model's queue, and all waiting requests share one start:
+
+1. **GPUs:** if the node has too few free pool GPUs, the gateway ends replicas of other models: idle ones first, the least recently used first. Busy replicas are drained: they get no new request, their running requests and streams finish, and then their pod ends, after `gateway.drainTimeout` at the latest. A model keeps its replica while requests wait for it. Running pods that are not replicas of a model are never ended.
+2. **Start:** a standby resumes on the free GPUs, which takes seconds. Without a standby, a new pod restores the image, faster when the image is in the page cache.
+3. **Further replicas:** when the replicas are busy, more start, one after the other, up to `maxReplicas`. Each node does one start at a time, first replicas before further ones, then builds and standbys, because parallel resumes share the bandwidth of the host memory.
+
+### The standby planner
+
+Every minute the planner decides per node how many standbys each model keeps and which images stay in the page cache. It learns from the requests: their rate, how often a model needs another replica (a demand event), a profile over the hours of the week, how many replicas a model needed in the minute after a start, and the measured start times from standbys, from cached images and from disk. These statistics are in `status.stats` of the model, written at most once a minute, so that they survive a restart of the gateway; single requests are only counted in the metrics.
+
+The value of the k-th standby of a model is the waiting time it saves per hour: the expected demand events, times the share of them that need at least k replicas, times the requests the k-th replica serves in its first minute, times the time a standby saves against the image. The expected demand is the larger of the recent rate and the weekly profile of the coming hour, so that a known morning rush is prepared for before it starts. A cached image saves the difference between disk and page cache for every start that finds no standby. The planner fills the node's host memory budget by value per byte. The budget is `nodeAgent.leases.ramBudget` of the node, less the host memory of other suspended workloads, or `gateway.defaultRamBudget`. A model in frequent demand with large peaks gets several standbys, a rarely used one memory only when the others have what saves them time.
+
+To keep things calm, it changes at most one thing per node and minute, and a standby or cached image gives way to another only when that is worth at least 1.5 times as much per byte and the existing one is ten minutes old. `status.plan` of a model shows the plan and its reason. Used standbys are refilled from the image in the background, one after the other.
+
+### Limitations
+
+- A model runs on one node, the node of its image. Scheduling models across nodes follows in a later phase.
+- The gateway keeps its routing state in memory and runs as one replica. While it restarts, requests fail; waiting requests are lost.
+- The planner estimates the host memory of a standby from the size of the image.
+- Old images of a model are not deleted.
 
 ## Update
 

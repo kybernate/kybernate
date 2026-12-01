@@ -5,16 +5,20 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/fields"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"strings"
 	"syscall"
 	"time"
@@ -102,13 +106,28 @@ func main() {
 	flag.Parse()
 
 	if *installShim != "" {
-		for _, src := range []string{shimPath, launcherPath} {
-			if err := copyShim(src, *installShim); err != nil {
-				fmt.Fprintln(os.Stderr, "installing", filepath.Base(src)+":", err)
-				os.Exit(1)
-			}
-			fmt.Println("installed", filepath.Join(*installShim, filepath.Base(src)))
+		if err := copyShim(shimPath, *installShim, filepath.Base(shimPath)); err != nil {
+			fmt.Fprintln(os.Stderr, "installing the shim:", err)
+			os.Exit(1)
 		}
+		fmt.Println("installed", filepath.Join(*installShim, filepath.Base(shimPath)))
+		// Containers mount kybernate-launch from the host, and images of
+		// them refer to that file. Each version gets a file of its own that
+		// is never replaced, so that an upgrade leaves the images intact.
+		name, err := versionedName(launcherPath)
+		if err == nil {
+			if _, statErr := os.Stat(filepath.Join(*installShim, name)); statErr != nil {
+				err = copyShim(launcherPath, *installShim, name)
+			}
+		}
+		if err == nil {
+			err = copyShim(launcherPath, *installShim, filepath.Base(launcherPath))
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "installing kybernate-launch:", err)
+			os.Exit(1)
+		}
+		fmt.Println("installed", filepath.Join(*installShim, name))
 		return
 	}
 
@@ -146,6 +165,14 @@ func run(log *slog.Logger, o options) error {
 	c, err := client.NewWithWatch(restConfig, client.Options{Scheme: scheme})
 	if err != nil {
 		return fmt.Errorf("creating the Kubernetes client: %w", err)
+	}
+	// The pods of this node, for the NRI handlers, which must not wait for
+	// a slow API server.
+	podCache, err := cache.New(restConfig, cache.Options{Scheme: scheme, ByObject: map[client.Object]cache.ByObject{
+		&corev1.Pod{}: {Field: fields.OneTermEqualSelector("spec.nodeName", nodeName)},
+	}})
+	if err != nil {
+		return fmt.Errorf("creating the pod cache: %w", err)
 	}
 
 	resourceNames := strings.Split(o.gpuResources, ",")
@@ -200,13 +227,14 @@ func run(log *slog.Logger, o options) error {
 		workloads = &workload.Manager{
 			Client:       c,
 			NodeName:     nodeName,
+			Pods:         podCache,
 			RuntimeClass: o.runtimeClass,
 			ResourceName: o.leaseResource,
 			CDIKind:      o.cdiKind,
 			Leases:       leases,
 			Tool:         checkpointer(log, o),
 			LaunchJob:    launchJobPath(o),
-			Launcher:     o.hostLauncher,
+			Launcher:     hostLauncherPath(o.hostLauncher),
 			RAMBudget:    ramBudget,
 			DiskBudget:   diskBudget,
 			Procs:        checkpoint.Procfs{Root: o.procRoot},
@@ -218,6 +246,7 @@ func run(log *slog.Logger, o options) error {
 		slots.ResourceName = o.leaseResource
 		slots.Endpoint = "kybernate-slots.sock"
 		slots.Strategy = deviceplugin.StrategyNone
+		slots.CountEnv = workload.EnvGPUCount
 		slots.Conflicts = nil
 		a.Leases = leases
 		a.Workloads = workloads
@@ -238,6 +267,14 @@ func run(log *slog.Logger, o options) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if _, err := podCache.GetInformer(ctx, &corev1.Pod{}); err != nil {
+		return fmt.Errorf("watching the pods of the node: %w", err)
+	}
+	go func() {
+		if err := podCache.Start(ctx); err != nil {
+			log.Warn("the pod cache stopped", "error", err)
+		}
+	}()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
@@ -322,7 +359,34 @@ const (
 
 // copyShim installs the shim into dir atomically: running shims keep the old
 // file, new containers start the new one.
-func copyShim(src, dir string) error {
+// versionedName is the file name of a binary with the start of its SHA-256.
+func versionedName(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s-%x", filepath.Base(path), h.Sum(nil)[:6]), nil
+}
+
+// hostLauncherPath is the versioned file of kybernate-launch on the host
+// that matches the agent's image, or the given path if it cannot tell.
+func hostLauncherPath(host string) string {
+	if host == "" {
+		return ""
+	}
+	name, err := versionedName(launcherPath)
+	if err != nil {
+		return host
+	}
+	return filepath.Join(filepath.Dir(host), name)
+}
+
+func copyShim(src, dir, name string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -344,5 +408,5 @@ func copyShim(src, dir string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), filepath.Join(dir, filepath.Base(src)))
+	return os.Rename(tmp.Name(), filepath.Join(dir, name))
 }

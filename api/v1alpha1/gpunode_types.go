@@ -11,6 +11,19 @@ type GPUNodeSpec struct {
 	// +optional
 	// +listType=set
 	ReservedGPUs []string `json:"reservedGPUs,omitempty"`
+	// CachedImages lists images on the node's disk whose files the node
+	// agent keeps in the page cache, so that restores read them from memory.
+	// The gateway sets them from the plans of the models.
+	// +optional
+	// +listType=atomic
+	CachedImages []ImageReference `json:"cachedImages,omitempty"`
+}
+
+// ImageReference names an image on a node's disk by the pod it was written
+// from.
+type ImageReference struct {
+	Namespace string `json:"namespace"`
+	Pod       string `json:"pod"`
 }
 
 // GPUState describes who a GPU currently belongs to.
@@ -201,6 +214,9 @@ type DiskImage struct {
 	// Kept images stay after their pod is deleted.
 	// +optional
 	Kept bool `json:"kept,omitempty"`
+	// CachedBytes is the part of the image in the page cache.
+	// +optional
+	CachedBytes int64 `json:"cachedBytes,omitempty"`
 }
 
 // GPUNode describes the GPUs of one Kubernetes node and which of them belong

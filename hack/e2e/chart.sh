@@ -59,6 +59,8 @@ EOF
 check "the RuntimeClass kybernate exists" k get runtimeclass kybernate
 k wait --for=condition=Established crd/gpuworkloads.kybernate.io --timeout=60s >/dev/null
 check "the CRD gpuworkloads is established" k get crd gpuworkloads.kybernate.io
+k wait --for=condition=Established crd/models.kybernate.io --timeout=60s >/dev/null
+check "the CRD models is established" k get crd models.kybernate.io
 check "a GPUNode with a reservation can be created" bash -c "$KUBECTL get gpunode e2e-node -o jsonpath='{.spec.reservedGPUs[0]}' | grep -qx GPU-e2e-0"
 
 echo "--- status fields are stored, not pruned"
@@ -95,6 +97,23 @@ k patch gpunode e2e-node --subresource=status --type merge -p '{"status":{"tiers
   "images":[{"namespace":"e2e","pod":"model","container":"main","sizeBytes":2,"gpuCount":1,"kept":true}]}}' >/dev/null
 check "GPUNode status.tiers and images are stored" bash -c "[[ \$($KUBECTL get gpunode e2e-node -o jsonpath='{.status.tiers.diskBudgetBytes}/{.status.images[0].pod}/{.status.images[0].kept}') == 3/model/true ]]"
 k -n e2e delete gpuworkload e2e-workload >/dev/null
+k apply -f - >/dev/null <<'EOF'
+apiVersion: kybernate.io/v1alpha1
+kind: Model
+metadata: {name: e2e-model, namespace: e2e}
+spec:
+  nodeName: n1
+  template:
+    spec:
+      runtimeClassName: kybernate
+      containers: [{name: server, image: server, resources: {limits: {kybernate.io/gpu: 1}}}]
+EOF
+check "a Model gets its defaults" bash -c "[[ \$($KUBECTL -n e2e get model e2e-model -o jsonpath='{.spec.port}/{.spec.maxReplicas}/{.spec.idleAfter}') == 8000/1/5m ]]"
+k -n e2e patch model e2e-model --subresource=status --type merge -p '{"status":{"phase":"Ready","image":"e2e-model-0123abcd-uid01","plan":{"standby":1,"cacheImage":true}}}' >/dev/null
+check "Model status.image and plan are stored" bash -c "[[ \$($KUBECTL -n e2e get model e2e-model -o jsonpath='{.status.image}/{.status.plan.standby}') == e2e-model-0123abcd-uid01/1 ]]"
+k patch gpunode e2e-node --type merge -p '{"spec":{"cachedImages":[{"namespace":"e2e","pod":"e2e-model-0123abcd-uid01"}]}}' >/dev/null
+check "GPUNode spec.cachedImages is stored" bash -c "$KUBECTL get gpunode e2e-node -o jsonpath='{.spec.cachedImages[0].pod}' | grep -qx e2e-model-0123abcd-uid01"
+k -n e2e delete model e2e-model >/dev/null
 
 echo "--- admission policy"
 # K3s and k3d create these RuntimeClasses themselves when they find the

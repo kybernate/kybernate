@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -78,6 +79,9 @@ func deviceEqual(a, b Device) bool {
 
 // Plugin is a kubelet device plugin for whole GPUs.
 type Plugin struct {
+	// CountEnv, if set, is the environment variable that tells a container
+	// how many devices it got, with StrategyNone.
+	CountEnv     string
 	ResourceName string
 	// Dir is the kubelet's device plugin directory with kubelet.sock.
 	Dir string
@@ -283,7 +287,10 @@ func (p *Plugin) Allocate(_ context.Context, req *pluginapi.AllocateRequest) (*p
 
 func (p *Plugin) containerResponse(ids []string) *pluginapi.ContainerAllocateResponse {
 	if p.Strategy == StrategyNone {
-		return &pluginapi.ContainerAllocateResponse{}
+		if p.CountEnv == "" {
+			return &pluginapi.ContainerAllocateResponse{}
+		}
+		return &pluginapi.ContainerAllocateResponse{Envs: map[string]string{p.CountEnv: strconv.Itoa(len(ids))}}
 	}
 	if p.Strategy == StrategyCDI {
 		out := &pluginapi.ContainerAllocateResponse{Envs: map[string]string{"NVIDIA_VISIBLE_DEVICES": "void"}}

@@ -9,8 +9,10 @@ package checkpoint
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -259,4 +261,61 @@ func (p Procfs) ResidentBytes(pid int) (int64, error) {
 		}
 	}
 	return 0, nil
+}
+
+// ExternalConnections lists the established TCP connections in the network
+// namespace of a process whose remote end is not the loopback interface, as
+// "address:port" of the remote end.
+func (p Procfs) ExternalConnections(pid int) ([]string, error) {
+	root := p.Root
+	if root == "" {
+		root = "/proc"
+	}
+	var out []string
+	for _, f := range []string{"tcp", "tcp6"} {
+		raw, err := os.ReadFile(filepath.Join(root, strconv.Itoa(pid), "net", f))
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, err
+		}
+		for _, line := range strings.Split(string(raw), "\n")[1:] {
+			fields := strings.Fields(line)
+			if len(fields) < 4 || fields[3] != "01" { // ESTABLISHED
+				continue
+			}
+			ip, port, ok := parseProcAddr(fields[2])
+			if !ok || ip.IsLoopback() {
+				continue
+			}
+			out = append(out, net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+		}
+	}
+	return out, nil
+}
+
+// parseProcAddr parses an address of /proc/net/tcp: hexadecimal IP in host
+// byte order per 32-bit word, a colon and the hexadecimal port.
+func parseProcAddr(s string) (net.IP, int, bool) {
+	addr, portHex, ok := strings.Cut(s, ":")
+	if !ok {
+		return nil, 0, false
+	}
+	port, err := strconv.ParseUint(portHex, 16, 16)
+	if err != nil {
+		return nil, 0, false
+	}
+	b, err := hex.DecodeString(addr)
+	if err != nil || (len(b) != 4 && len(b) != 16) {
+		return nil, 0, false
+	}
+	ip := make(net.IP, len(b))
+	for i := 0; i < len(b); i += 4 {
+		ip[i], ip[i+1], ip[i+2], ip[i+3] = b[i+3], b[i+2], b[i+1], b[i]
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	return ip, int(port), true
 }
