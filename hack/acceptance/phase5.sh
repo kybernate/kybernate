@@ -205,5 +205,4 @@ expect "the image of a goes with its pod" 90 no_image a
 
 echo "---"
 echo "$pass passed, $fail failed"
-echo "Delete the kept image of src on $NODE: <imageDir>/$NS/src"
 [[ $fail -eq 0 ]]
