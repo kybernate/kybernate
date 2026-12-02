@@ -43,8 +43,8 @@ func (m *Manager) RunImagePruner(ctx context.Context, interval time.Duration) {
 //
 //   - the namespace of the image is gone, so no pod can restore from it;
 //   - the image was written from a pod of a Model, and that Model is gone;
-//   - the Model is ready with another image, and the image is older than
-//     supersededAge.
+//   - the Model is ready on this node with another image, or no longer runs
+//     on this node, and the image is older than supersededAge.
 //
 // An image stays as long as its source pod exists or a pod on this node
 // restores from it. Images that are not kept go with their pod anyway.
@@ -98,11 +98,20 @@ func (m *Manager) unneeded(ctx context.Context, im *imageMeta) string {
 	if model.UID != o.UID {
 		return "its model is gone"
 	}
-	st := model.Status
-	if st.Phase == v1alpha1.ModelReady && st.Image != "" && st.Image != im.Pod && m.now().Sub(im.Created) >= supersededAge {
-		return "its model uses the image " + st.Image
+	if m.now().Sub(im.Created) < supersededAge || model.Status.Phase == "" {
+		return ""
 	}
-	return ""
+	// Every node has its own image of a model.
+	for _, n := range model.Status.Nodes {
+		if n.Name != m.NodeName {
+			continue
+		}
+		if n.Phase == v1alpha1.ModelReady && n.Image != "" && n.Image != im.Pod {
+			return "its model uses the image " + n.Image + " on this node"
+		}
+		return ""
+	}
+	return "its model no longer runs on this node"
 }
 
 // inUse reports whether the source pod of an image still exists or a pod

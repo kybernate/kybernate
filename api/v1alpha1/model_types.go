@@ -30,6 +30,37 @@ type ModelBuild struct {
 	Disabled bool `json:"disabled,omitempty"`
 }
 
+// ImagePolicy tells on which nodes a model's image is built.
+// +kubebuilder:validation:Enum=OnDemand;Everywhere
+type ImagePolicy string
+
+const (
+	// ImagesOnDemand builds the image on the first node, and on further
+	// nodes when a replica is needed and no node with an image has room.
+	ImagesOnDemand ImagePolicy = "OnDemand"
+	// ImagesEverywhere builds the image on every node of the placement.
+	ImagesEverywhere ImagePolicy = "Everywhere"
+)
+
+// ModelPlacement chooses the nodes a model may run on.
+type ModelPlacement struct {
+	// NodeNames lists the nodes the model may run on.
+	// +optional
+	// +listType=set
+	NodeNames []string `json:"nodeNames,omitempty"`
+	// NodeSelector selects the nodes by their labels.
+	// +optional
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+	// MaxReplicasPerNode limits the replicas on one node; 0 means no limit.
+	// +optional
+	MaxReplicasPerNode int32 `json:"maxReplicasPerNode,omitempty"`
+	// Images tells on which nodes the image is built. Every node builds its
+	// own image: an image fits only the node it was written on.
+	// +kubebuilder:default=OnDemand
+	// +optional
+	Images ImagePolicy `json:"images,omitempty"`
+}
+
 // ModelSpec is the desired state of a model.
 type ModelSpec struct {
 	// ServedNames are the names clients send in the field model of their
@@ -37,14 +68,22 @@ type ModelSpec struct {
 	// +optional
 	// +listType=set
 	ServedNames []string `json:"servedNames,omitempty"`
-	// NodeName is the GPU node the model runs on. Model switching works
-	// within one node; scheduling across nodes follows in a later phase.
-	// +kubebuilder:validation:MinLength=1
-	NodeName string `json:"nodeName"`
+	// NodeName runs the model on this one node. It is short for
+	// placement.nodeNames with one entry.
+	// +optional
+	NodeName string `json:"nodeName,omitempty"`
+	// Placement chooses the nodes the model may run on. Without it and
+	// without NodeName, the model may run on every node whose Kybernate pool
+	// has enough GPUs.
+	// +kubebuilder:default={}
+	// +optional
+	Placement ModelPlacement `json:"placement,omitempty"`
 	// Template is the pod of the inference server. It needs the RuntimeClass
 	// kybernate, requests kybernate.io/gpu and serves an OpenAI-compatible
 	// API on Port. Kybernate adds its labels, annotations and the readiness
-	// gate kybernate.io/gpu-ready, and pins the pod to NodeName.
+	// gate kybernate.io/gpu-ready, and pins each pod to the node it chose.
+	// The tolerations of the template are matched against the taints of the
+	// nodes.
 	Template corev1.PodTemplateSpec `json:"template"`
 	// Port is the HTTP port of the server in the pod.
 	// +kubebuilder:default=8000
@@ -53,7 +92,7 @@ type ModelSpec struct {
 	// Build tells how the server is warmed up before its image is written.
 	// +optional
 	Build ModelBuild `json:"build,omitempty"`
-	// MaxReplicas limits the running replicas of the model.
+	// MaxReplicas limits the running replicas of the model on all nodes.
 	// +kubebuilder:default=1
 	// +kubebuilder:validation:Minimum=1
 	// +optional
@@ -64,15 +103,17 @@ type ModelSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	RequestsPerReplica int32 `json:"requestsPerReplica,omitempty"`
-	// MinStandby is the number of standbys kept in any case.
+	// MinStandby is the number of standbys kept in any case, on all nodes
+	// together.
 	// +optional
 	MinStandby int32 `json:"minStandby,omitempty"`
-	// MaxStandby limits the standbys the planner keeps.
+	// MaxStandby limits the standbys the planner keeps on all nodes
+	// together.
 	// +kubebuilder:default=2
 	// +optional
 	MaxStandby int32 `json:"maxStandby,omitempty"`
 	// Priority weighs the model against others when the planner shares the
-	// host memory of the node. 1 is normal, 0 keeps no standby beyond
+	// host memory of a node. 1 is normal, 0 keeps no standby beyond
 	// MinStandby.
 	// +kubebuilder:default=1
 	// +kubebuilder:validation:Minimum=0
@@ -96,21 +137,26 @@ type ModelSpec struct {
 	QueueTimeout metav1.Duration `json:"queueTimeout,omitempty"`
 }
 
-// ModelPhase is the state of a model.
-// +kubebuilder:validation:Enum=Pending;Building;Ready;Failed
+// ModelPhase is the state of a model, or of its image on one node.
+// +kubebuilder:validation:Enum=Pending;Building;Ready;Failed;Unavailable
 type ModelPhase string
 
 const (
-	// ModelPending means the model has no image yet and no build runs.
+	// ModelPending means there is no image yet and no build runs.
 	ModelPending ModelPhase = "Pending"
 	// ModelBuilding means the build pod starts, warms up or is written to
 	// disk.
 	ModelBuilding ModelPhase = "Building"
 	// ModelReady means the image exists. Replicas start from it on demand.
+	// A model is Ready when one of its nodes is.
 	ModelReady ModelPhase = "Ready"
 	// ModelFailed means the build failed. The message tells why. Changing
 	// the spec starts a new build.
 	ModelFailed ModelPhase = "Failed"
+	// ModelUnavailable means a node of the placement takes no new pods now,
+	// for example because it is cordoned, not ready, or its pool has too few
+	// GPUs. The message tells why.
+	ModelUnavailable ModelPhase = "Unavailable"
 )
 
 // ReplicaRole is what a pod of a model is for.
@@ -131,6 +177,9 @@ const (
 type ModelPod struct {
 	// Name of the pod.
 	Name string `json:"name"`
+	// Node the pod runs on.
+	// +optional
+	Node string `json:"node,omitempty"`
 	// Role of the pod.
 	Role ReplicaRole `json:"role"`
 	// Phase is the phase of the pod's GPUWorkload.
@@ -167,6 +216,9 @@ const (
 type ModelActivation struct {
 	// Time the request arrived that started the replica.
 	Time metav1.Time `json:"time"`
+	// Node the replica started on.
+	// +optional
+	Node string `json:"node,omitempty"`
 	// Source of the replica.
 	Source ActivationSource `json:"source"`
 	// Seconds from the arrival of the request until the replica was ready.
@@ -218,6 +270,10 @@ type ModelStats struct {
 	ImageSeconds string `json:"imageSeconds,omitempty"`
 	// +optional
 	CachedImageSeconds string `json:"cachedImageSeconds,omitempty"`
+	// BuildSeconds is the mean time of a build, from its pod to the written
+	// image. The scheduler weighs a build on a further node with it.
+	// +optional
+	BuildSeconds string `json:"buildSeconds,omitempty"`
 	// StandbyBytes is the host memory one standby uses.
 	// +optional
 	StandbyBytes int64 `json:"standbyBytes,omitempty"`
@@ -226,7 +282,7 @@ type ModelStats struct {
 	UpdateTime *metav1.Time `json:"updateTime,omitempty"`
 }
 
-// ModelPlan is what the planner wants to keep ready for the model.
+// ModelPlan is what the planner wants to keep ready for the model on a node.
 type ModelPlan struct {
 	// Standby is the number of standbys.
 	// +optional
@@ -242,24 +298,52 @@ type ModelPlan struct {
 	Time *metav1.Time `json:"time,omitempty"`
 }
 
-// ModelStatus is the observed state of a model.
-type ModelStatus struct {
-	// Phase of the model.
-	// +optional
-	Phase ModelPhase `json:"phase,omitempty"`
+// ModelNode is the state of a model on one node of its placement.
+type ModelNode struct {
+	// Name of the node.
+	Name string `json:"name"`
+	// Phase of the model's image on the node.
+	Phase ModelPhase `json:"phase"`
 	// Message explains the phase.
 	// +optional
 	Message string `json:"message,omitempty"`
-	// Image is the name of the image the replicas start from, the name of
-	// its build pod.
+	// Image is the name of the image on the node, the name of its build pod.
 	// +optional
 	Image string `json:"image,omitempty"`
 	// TemplateHash identifies the template the image was built from.
 	// +optional
 	TemplateHash string `json:"templateHash,omitempty"`
+	// Replicas is the number of ready replicas on the node.
+	// +optional
+	Replicas int32 `json:"replicas"`
+	// Standbys is the number of standbys on the node ready to resume.
+	// +optional
+	Standbys int32 `json:"standbys"`
+	// Plan is what the planner keeps ready on the node.
+	// +optional
+	Plan ModelPlan `json:"plan,omitempty"`
+}
+
+// ModelStatus is the observed state of a model.
+type ModelStatus struct {
+	// Phase of the model: Ready when one node has an image.
+	// +optional
+	Phase ModelPhase `json:"phase,omitempty"`
+	// Message explains the phase.
+	// +optional
+	Message string `json:"message,omitempty"`
+	// TemplateHash identifies the current template.
+	// +optional
+	TemplateHash string `json:"templateHash,omitempty"`
 	// GPUCount is the number of GPUs a replica needs.
 	// +optional
 	GPUCount int32 `json:"gpuCount,omitempty"`
+	// Nodes is the state of the model on every node of its placement and on
+	// nodes where it still has pods.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	Nodes []ModelNode `json:"nodes,omitempty"`
 	// Replicas is the number of ready replicas.
 	// +optional
 	Replicas int32 `json:"replicas"`
@@ -280,27 +364,24 @@ type ModelStatus struct {
 	// Stats are the learned demand.
 	// +optional
 	Stats ModelStats `json:"stats,omitempty"`
-	// Plan is what the planner keeps ready.
-	// +optional
-	Plan ModelPlan `json:"plan,omitempty"`
 	// ObservedGeneration is the generation of the spec last acted on.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 }
 
 // Model is an inference server that Kybernate starts on demand. The
-// gateway of Kybernate serves an OpenAI-compatible API for all models. A
-// request for a model without a ready replica waits while Kybernate resumes
-// a standby or restores the model's image, if needed after ending idle
-// replicas of other models on the same GPUs.
+// gateway of Kybernate serves an OpenAI-compatible API for all models. Every
+// node of the model's placement builds its own image. A request for a model
+// without a ready replica waits while Kybernate picks a node and resumes a
+// standby there or restores the image, if needed after ending idle replicas
+// of other models on the same GPUs.
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=mdl
-// +kubebuilder:printcolumn:name="Node",type=string,JSONPath=`.spec.nodeName`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Nodes",type=string,JSONPath=`.status.nodes[*].name`
 // +kubebuilder:printcolumn:name="Replicas",type=integer,JSONPath=`.status.replicas`
 // +kubebuilder:printcolumn:name="Standbys",type=integer,JSONPath=`.status.standbys`
-// +kubebuilder:printcolumn:name="Plan",type=integer,JSONPath=`.status.plan.standby`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 type Model struct {
 	metav1.TypeMeta   `json:",inline"`

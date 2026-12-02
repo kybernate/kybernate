@@ -43,7 +43,7 @@ func backend(t *testing.T, seen *atomic.Value) *httptest.Server {
 
 func setup(t *testing.T, addr string, ready bool) (*Router, *httptest.Server) {
 	r := NewRouter()
-	r.SetModel(ModelConfig{Key: keyA, Node: "n1", Names: []string{"a", "alias"}, PerReplica: 4, MaxReplicas: 1, MaxQueue: 2, QueueTimeout: time.Second, HasImage: true},
+	r.SetModel(ModelConfig{Key: keyA, Names: []string{"a", "alias"}, PerReplica: 4, MaxReplicas: 1, MaxQueue: 2, QueueTimeout: time.Second, HasImage: true},
 		[]Endpoint{{Pod: "a-1", Addr: addr, Ready: ready}})
 	srv := httptest.NewServer(&Proxy{Router: r, Log: quiet()})
 	t.Cleanup(srv.Close)
@@ -149,7 +149,7 @@ func TestProxyErrors(t *testing.T) {
 // the replica once it is ready.
 func TestRouterQueuesUntilAReplicaIsReady(t *testing.T) {
 	r := NewRouter()
-	cfg := ModelConfig{Key: keyA, Node: "n1", Names: []string{"a"}, PerReplica: 4, MaxReplicas: 2, MaxQueue: 1, QueueTimeout: 5 * time.Second, HasImage: true}
+	cfg := ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 2, MaxQueue: 1, QueueTimeout: 5 * time.Second, HasImage: true}
 	r.SetModel(cfg, nil)
 	demands := make(chan bool, 10)
 	r.Demand = func(_ types.NamespacedName, first bool) { demands <- first }

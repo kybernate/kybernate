@@ -142,6 +142,7 @@ spec:
             - --plan-interval={{ .Values.gateway.planInterval }}
             - --drain-timeout={{ .Values.gateway.drainTimeout }}
             - --ready-timeout={{ .Values.gateway.readyTimeout }}
+            - --max-builds={{ int .Values.gateway.maxBuilds }}
             - --leader-election-namespace={{ .Release.Namespace }}
             {{- with .Values.gateway.defaultRamBudget }}
             - --default-ram-budget={{ . }}

@@ -17,20 +17,17 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .spec.nodeName
-      name: Node
-      type: string
     - jsonPath: .status.phase
       name: Phase
+      type: string
+    - jsonPath: .status.nodes[*].name
+      name: Nodes
       type: string
     - jsonPath: .status.replicas
       name: Replicas
       type: integer
     - jsonPath: .status.standbys
       name: Standbys
-      type: integer
-    - jsonPath: .status.plan.standby
-      name: Plan
       type: integer
     - jsonPath: .metadata.creationTimestamp
       name: Age
@@ -40,10 +37,11 @@ spec:
       openAPIV3Schema:
         description: |-
           Model is an inference server that Kybernate starts on demand. The
-          gateway of Kybernate serves an OpenAI-compatible API for all models. A
-          request for a model without a ready replica waits while Kybernate resumes
-          a standby or restores the model's image, if needed after ending idle
-          replicas of other models on the same GPUs.
+          gateway of Kybernate serves an OpenAI-compatible API for all models. Every
+          node of the model's placement builds its own image. A request for a model
+          without a ready replica waits while Kybernate picks a node and resumes a
+          standby there or restores the image, if needed after ending idle replicas
+          of other models on the same GPUs.
         properties:
           apiVersion:
             description: |-
@@ -117,25 +115,62 @@ spec:
                 type: integer
               maxReplicas:
                 default: 1
-                description: MaxReplicas limits the running replicas of the model.
+                description: MaxReplicas limits the running replicas of the model
+                  on all nodes.
                 format: int32
                 minimum: 1
                 type: integer
               maxStandby:
                 default: 2
-                description: MaxStandby limits the standbys the planner keeps.
+                description: |-
+                  MaxStandby limits the standbys the planner keeps on all nodes
+                  together.
                 format: int32
                 type: integer
               minStandby:
-                description: MinStandby is the number of standbys kept in any case.
+                description: |-
+                  MinStandby is the number of standbys kept in any case, on all nodes
+                  together.
                 format: int32
                 type: integer
               nodeName:
                 description: |-
-                  NodeName is the GPU node the model runs on. Model switching works
-                  within one node; scheduling across nodes follows in a later phase.
-                minLength: 1
+                  NodeName runs the model on this one node. It is short for
+                  placement.nodeNames with one entry.
                 type: string
+              placement:
+                default: {}
+                description: |-
+                  Placement chooses the nodes the model may run on. Without it and
+                  without NodeName, the model may run on every node whose Kybernate pool
+                  has enough GPUs.
+                properties:
+                  images:
+                    default: OnDemand
+                    description: |-
+                      Images tells on which nodes the image is built. Every node builds its
+                      own image: an image fits only the node it was written on.
+                    enum:
+                    - OnDemand
+                    - Everywhere
+                    type: string
+                  maxReplicasPerNode:
+                    description: MaxReplicasPerNode limits the replicas on one node;
+                      0 means no limit.
+                    format: int32
+                    type: integer
+                  nodeNames:
+                    description: NodeNames lists the nodes the model may run on.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                  nodeSelector:
+                    additionalProperties:
+                      type: string
+                    description: NodeSelector selects the nodes by their labels.
+                    type: object
+                type: object
               port:
                 default: 8000
                 description: Port is the HTTP port of the server in the pod.
@@ -145,7 +180,7 @@ spec:
                 default: 1
                 description: |-
                   Priority weighs the model against others when the planner shares the
-                  host memory of the node. 1 is normal, 0 keeps no standby beyond
+                  host memory of a node. 1 is normal, 0 keeps no standby beyond
                   MinStandby.
                 format: int32
                 minimum: 0
@@ -177,7 +212,9 @@ spec:
                   Template is the pod of the inference server. It needs the RuntimeClass
                   kybernate, requests kybernate.io/gpu and serves an OpenAI-compatible
                   API on Port. Kybernate adds its labels, annotations and the readiness
-                  gate kybernate.io/gpu-ready, and pins the pod to NodeName.
+                  gate kybernate.io/gpu-ready, and pins each pod to the node it chose.
+                  The tolerations of the template are matched against the taints of the
+                  nodes.
                 properties:
                   metadata:
                     description: |-
@@ -8986,7 +9023,6 @@ spec:
                     type: object
                 type: object
             required:
-            - nodeName
             - template
             type: object
           status:
@@ -8996,11 +9032,6 @@ spec:
                 description: GPUCount is the number of GPUs a replica needs.
                 format: int32
                 type: integer
-              image:
-                description: |-
-                  Image is the name of the image the replicas start from, the name of
-                  its build pod.
-                type: string
               lastActivation:
                 description: LastActivation is the last start of a replica on demand.
                 properties:
@@ -9011,6 +9042,9 @@ spec:
                       type: string
                     type: array
                     x-kubernetes-list-type: atomic
+                  node:
+                    description: Node the replica started on.
+                    type: string
                   seconds:
                     description: Seconds from the arrival of the request until the
                       replica was ready.
@@ -9034,38 +9068,88 @@ spec:
               message:
                 description: Message explains the phase.
                 type: string
+              nodes:
+                description: |-
+                  Nodes is the state of the model on every node of its placement and on
+                  nodes where it still has pods.
+                items:
+                  description: ModelNode is the state of a model on one node of its
+                    placement.
+                  properties:
+                    image:
+                      description: Image is the name of the image on the node, the
+                        name of its build pod.
+                      type: string
+                    message:
+                      description: Message explains the phase.
+                      type: string
+                    name:
+                      description: Name of the node.
+                      type: string
+                    phase:
+                      description: Phase of the model's image on the node.
+                      enum:
+                      - Pending
+                      - Building
+                      - Ready
+                      - Failed
+                      - Unavailable
+                      type: string
+                    plan:
+                      description: Plan is what the planner keeps ready on the node.
+                      properties:
+                        cacheImage:
+                          description: CacheImage keeps the image files in the page
+                            cache of the node.
+                          type: boolean
+                        reason:
+                          description: Reason explains the plan.
+                          type: string
+                        standby:
+                          description: Standby is the number of standbys.
+                          format: int32
+                          type: integer
+                        time:
+                          description: Time the plan last changed.
+                          format: date-time
+                          type: string
+                      type: object
+                    replicas:
+                      description: Replicas is the number of ready replicas on the
+                        node.
+                      format: int32
+                      type: integer
+                    standbys:
+                      description: Standbys is the number of standbys on the node
+                        ready to resume.
+                      format: int32
+                      type: integer
+                    templateHash:
+                      description: TemplateHash identifies the template the image
+                        was built from.
+                      type: string
+                  required:
+                  - name
+                  - phase
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               observedGeneration:
                 description: ObservedGeneration is the generation of the spec last
                   acted on.
                 format: int64
                 type: integer
               phase:
-                description: Phase of the model.
+                description: 'Phase of the model: Ready when one node has an image.'
                 enum:
                 - Pending
                 - Building
                 - Ready
                 - Failed
+                - Unavailable
                 type: string
-              plan:
-                description: Plan is what the planner keeps ready.
-                properties:
-                  cacheImage:
-                    description: CacheImage keeps the image files in the page cache
-                      of the node.
-                    type: boolean
-                  reason:
-                    description: Reason explains the plan.
-                    type: string
-                  standby:
-                    description: Standby is the number of standbys.
-                    format: int32
-                    type: integer
-                  time:
-                    description: Time the plan last changed.
-                    format: date-time
-                    type: string
-                type: object
               pods:
                 description: Pods lists the pods of the model.
                 items:
@@ -9084,6 +9168,9 @@ spec:
                       x-kubernetes-list-type: atomic
                     name:
                       description: Name of the pod.
+                      type: string
+                    node:
+                      description: Node the pod runs on.
                       type: string
                     phase:
                       description: Phase is the phase of the pod's GPUWorkload.
@@ -9132,6 +9219,11 @@ spec:
               stats:
                 description: Stats are the learned demand.
                 properties:
+                  buildSeconds:
+                    description: |-
+                      BuildSeconds is the mean time of a build, from its pod to the written
+                      image. The scheduler weighs a build on a further node with it.
+                    type: string
                   cachedImageSeconds:
                     type: string
                   demandRate:
@@ -9193,8 +9285,7 @@ spec:
                     x-kubernetes-list-type: atomic
                 type: object
               templateHash:
-                description: TemplateHash identifies the template the image was built
-                  from.
+                description: TemplateHash identifies the current template.
                 type: string
             type: object
         required:

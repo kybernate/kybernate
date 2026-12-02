@@ -10,7 +10,7 @@ Kybernate is built in phases. Each phase ends with documented, reproducible acce
 | 4 | Node agent: GPU leases and the warm tier | `kybernate` | done, see [acceptance](docs/acceptance/phase-4.md) |
 | 5 | Cold tier, local model snapshot builds and restores into new pods | `kybernate` | done, see [acceptance](docs/acceptance/phase-5.md) |
 | 6 | Single-node model switching from prepared snapshots | `kybernate` | done, see [acceptance](docs/acceptance/phase-6.md) |
-| 7 | Cluster scheduling and concurrent replicas from one generation | `kybernate` | planned |
+| 7 | Cluster scheduling: replicas of a model on several nodes | `kybernate` | in progress |
 | 8 | Full dashboard, model availability at zero replicas and access control | `dashboard`, `kybernate` | planned |
 | 9 | Checkpoint registry, snapshot distribution and migration | `kybernate` | planned |
 | 10 | RKE2 | `kybernate` | planned |
@@ -105,12 +105,13 @@ Without its own GPU allocation, model switching is impossible. A pod that reques
 
 ## Phase 7 – Cluster scheduling
 
-- Operator and custom resources for models and checkpoint policies.
-- Select a node with a compatible GPU set, matching runtime profile and a verified local copy of the requested generation. Snapshots can be staged on the nodes ahead of this phase's tests.
-- Scale out by restoring independent replicas from that generation. When making room for another model, the operator can evict a drained stateless replica or park an instance in the warm tier.
-- Rebalancing as the load shifts between models and nodes.
+- A `Model` runs on several nodes: the nodes named in its placement, those selected by labels, or every node whose pool has enough GPUs.
+- Every node builds its own snapshot of the model. A snapshot restores only on a node with the same GPU chip, CPU features, kernel, driver and runtime; building on each node keeps that out of the way. Snapshots are built ahead of time on every node, or on demand when no node with a snapshot has room.
+- For every further replica, the gateway picks the node with the shortest expected time to a ready replica: a standby there, the snapshot in its page cache or on its disk, the starts already queued, and the replicas of other models that must end. Replicas of a model spread over its nodes.
+- The standby planner counts the standbys of a model on all its nodes together.
+- Rebalancing as the load shifts: new replicas go where they start fastest, idle replicas end and give their GPUs to other models. Cordoned or unready nodes take no new replicas.
 
-**Planned acceptance.** Two replicas restored from the same generation must serve independent requests concurrently on two compatible nodes with separate GPU leases. Terminating one must leave the other serving. Placement skips nodes with an incompatible profile or a missing generation.
+**Planned acceptance.** A model with two nodes in its placement gets one replica on each under load, each restored from its node's own snapshot. Both serve requests concurrently with separate GPU leases. Terminating one leaves the other serving, and a new one starts while the load lasts. A cordoned node takes no new replicas.
 
 ## Phase 8 – Full dashboard and access control
 

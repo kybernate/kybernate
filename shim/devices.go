@@ -78,9 +78,13 @@ type meta struct {
 	GPUCount int      `json:"gpuCount,omitempty"`
 }
 
+// writeMeta writes the meta file of an image into dir. The GPUs come from
+// the node agent's annotation; CUDA_VISIBLE_DEVICES may hold ordinals.
 func writeMeta(spec *specs.Spec, dir string) error {
 	var m meta
-	if spec.Process != nil {
+	if v := spec.Annotations["kybernate.io/visible-gpus"]; v != "" {
+		m.GPUs = strings.Split(v, ",")
+	} else if spec.Process != nil {
 		for _, e := range spec.Process.Env {
 			if v, ok := strings.CutPrefix(e, "CUDA_VISIBLE_DEVICES="); ok && v != "" {
 				m.GPUs = strings.Split(v, ",")

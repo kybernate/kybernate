@@ -9,15 +9,17 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
 	"github.com/kybernate/kybernate/internal/planner"
 )
 
-// Planner runs the standby planner for every node with models, once per
-// Interval. It writes the plan into the status of each Model and the cached
-// images into the GPUNode.
+// Planner runs the standby planner for every node with model images, once
+// per Interval. A model with images on several nodes is planned on each with
+// its share, see planner.Model.Nodes. The planner writes the plan of each
+// node into the status of the Model and the cached images into the GPUNode.
 type Planner struct {
 	Client   client.Client
 	Router   *Router
@@ -73,19 +75,70 @@ func (p *Planner) Round(ctx context.Context, now time.Time) error {
 	byNode := map[string][]*v1alpha1.Model{}
 	for i := range ms.Items {
 		m := &ms.Items[i]
-		if m.DeletionTimestamp == nil && m.Spec.NodeName != "" {
-			byNode[m.Spec.NodeName] = append(byNode[m.Spec.NodeName], m)
+		if m.DeletionTimestamp != nil {
+			continue
+		}
+		for _, n := range imageNodes(m) {
+			byNode[n] = append(byNode[n], m)
 		}
 	}
+	plans := map[types.NamespacedName]map[string]v1alpha1.ModelPlan{}
 	for node, models := range byNode {
-		if err := p.planNode(ctx, node, models, now); err != nil {
+		if err := p.planNode(ctx, node, models, now, plans); err != nil {
 			p.Log.Warn("planning a node failed", "node", node, "error", err)
+		}
+	}
+	for key, byNode := range plans {
+		if err := p.writePlans(ctx, key, byNode); err != nil {
+			p.Log.Warn("writing a plan failed", "model", key.String(), "error", err)
+		}
+	}
+	// Nodes without model images keep nothing in the page cache.
+	gns := &v1alpha1.GPUNodeList{}
+	if err := p.Client.List(ctx, gns); err != nil {
+		return err
+	}
+	for i := range gns.Items {
+		n := &gns.Items[i]
+		if _, ok := byNode[n.Name]; ok || len(n.Spec.CachedImages) == 0 {
+			continue
+		}
+		patch := client.MergeFrom(n.DeepCopy())
+		n.Spec.CachedImages = nil
+		if err := p.Client.Patch(ctx, n, patch); err != nil {
+			p.Log.Warn("clearing the cached images failed", "node", n.Name, "error", err)
 		}
 	}
 	return nil
 }
 
-func (p *Planner) planNode(ctx context.Context, node string, models []*v1alpha1.Model, now time.Time) error {
+// writePlans writes the changed plans of a model's nodes.
+func (p *Planner) writePlans(ctx context.Context, key types.NamespacedName, plans map[string]v1alpha1.ModelPlan) error {
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		m := &v1alpha1.Model{}
+		if err := p.Client.Get(ctx, key, m); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		orig := m.DeepCopy()
+		for node, pl := range plans {
+			if ns := nodeStatus(m, node); ns != nil {
+				ns.Plan = pl
+			}
+		}
+		if equality.Semantic.DeepEqual(orig.Status, m.Status) {
+			return nil
+		}
+		if err := p.Client.Status().Patch(ctx, m, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
+		if p.OnPlan != nil {
+			p.OnPlan(key)
+		}
+		return nil
+	})
+}
+
+func (p *Planner) planNode(ctx context.Context, node string, models []*v1alpha1.Model, now time.Time, out map[types.NamespacedName]map[string]v1alpha1.ModelPlan) error {
 	n := &v1alpha1.GPUNode{}
 	if err := p.Client.Get(ctx, types.NamespacedName{Name: node}, n); err != nil {
 		return err
@@ -101,20 +154,25 @@ func (p *Planner) planNode(ctx context.Context, node string, models []*v1alpha1.
 	var ours int64
 	for _, m := range models {
 		key := client.ObjectKeyFromObject(m)
-		img := images[types.NamespacedName{Namespace: m.Namespace, Name: m.Status.Image}]
+		ns := nodeStatus(m, node)
+		nodes := imageNodes(m)
+		rank := slices.Index(nodes, node)
+		img := images[types.NamespacedName{Namespace: m.Namespace, Name: ns.Image}]
 		pm := planner.Model{
 			Name:       key.String(),
 			Priority:   float64(m.Spec.Priority),
-			MinStandby: int(m.Spec.MinStandby),
-			MaxStandby: int(max(m.Spec.MaxStandby, m.Spec.MinStandby)),
-			HasImage:   m.Status.Phase == v1alpha1.ModelReady && m.Status.Image != "" && img.SizeBytes > 0,
-			Current:    planner.Plan{Standby: int(m.Status.Plan.Standby), Cache: m.Status.Plan.CacheImage, Reason: m.Status.Plan.Reason},
+			MinStandby: int(share(m.Spec.MinStandby, rank, len(nodes))),
+			MaxStandby: int(share(max(m.Spec.MaxStandby, m.Spec.MinStandby), rank, len(nodes))),
+			HasImage:   img.SizeBytes > 0,
+			Nodes:      len(nodes),
+			Rank:       rank,
+			Current:    planner.Plan{Standby: int(ns.Plan.Standby), Cache: ns.Plan.CacheImage, Reason: ns.Plan.Reason},
 		}
-		if m.Status.Plan.Time != nil {
-			pm.Since = m.Status.Plan.Time.Time
+		if ns.Plan.Time != nil {
+			pm.Since = ns.Plan.Time.Time
 		}
 		pm.StandbyBytes, pm.ImageBytes = img.SizeBytes, img.SizeBytes
-		ours += int64(m.Status.Standbys) * img.SizeBytes
+		ours += int64(ns.Standbys) * img.SizeBytes
 		p.Router.withStats(key, func(s *stats) {
 			pm.DemandRate = s.expected(now)
 			for _, c := range s.rampUp {
@@ -136,25 +194,23 @@ func (p *Planner) planNode(ctx context.Context, node string, models []*v1alpha1.
 	var cached []v1alpha1.ImageReference
 	for i, m := range models {
 		pl := plans[i]
-		if pl.Cache && m.Status.Image != "" {
-			cached = append(cached, v1alpha1.ImageReference{Namespace: m.Namespace, Pod: m.Status.Image})
+		ns := nodeStatus(m, node)
+		if pl.Cache {
+			cached = append(cached, v1alpha1.ImageReference{Namespace: m.Namespace, Pod: ns.Image})
 		}
-		next := v1alpha1.ModelPlan{Standby: int32(pl.Standby), CacheImage: pl.Cache, Reason: pl.Reason, Time: m.Status.Plan.Time}
-		if next.Standby != m.Status.Plan.Standby || next.CacheImage != m.Status.Plan.CacheImage || next.Time == nil {
+		next := v1alpha1.ModelPlan{Standby: int32(pl.Standby), CacheImage: pl.Cache, Reason: pl.Reason, Time: ns.Plan.Time}
+		if next.Standby != ns.Plan.Standby || next.CacheImage != ns.Plan.CacheImage || next.Time == nil {
 			next.Time = &metav1.Time{Time: now}
 		}
-		if equality.Semantic.DeepEqual(next, m.Status.Plan) {
+		if equality.Semantic.DeepEqual(next, ns.Plan) {
 			continue
 		}
-		patch := client.MergeFrom(m.DeepCopy())
-		m.Status.Plan = next
-		if err := p.Client.Status().Patch(ctx, m, patch); err != nil {
-			return err
+		key := client.ObjectKeyFromObject(m)
+		if out[key] == nil {
+			out[key] = map[string]v1alpha1.ModelPlan{}
 		}
-		p.Log.Info("plan", "model", m.Namespace+"/"+m.Name, "standby", next.Standby, "cacheImage", next.CacheImage, "reason", next.Reason)
-		if p.OnPlan != nil {
-			p.OnPlan(client.ObjectKeyFromObject(m))
-		}
+		out[key][node] = next
+		p.Log.Info("plan", "model", key.String(), "node", node, "standby", next.Standby, "cacheImage", next.CacheImage, "reason", next.Reason)
 	}
 	slices.SortFunc(cached, func(a, b v1alpha1.ImageReference) int {
 		return compareKeys(types.NamespacedName{Namespace: a.Namespace, Name: a.Pod}, types.NamespacedName{Namespace: b.Namespace, Name: b.Pod})

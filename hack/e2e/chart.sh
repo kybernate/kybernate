@@ -108,9 +108,9 @@ spec:
       runtimeClassName: kybernate
       containers: [{name: server, image: server, resources: {limits: {kybernate.io/gpu: 1}}}]
 EOF
-check "a Model gets its defaults" bash -c "[[ \$($KUBECTL -n e2e get model e2e-model -o jsonpath='{.spec.port}/{.spec.maxReplicas}/{.spec.idleAfter}') == 8000/1/5m ]]"
-k -n e2e patch model e2e-model --subresource=status --type merge -p '{"status":{"phase":"Ready","image":"e2e-model-0123abcd-uid01","plan":{"standby":1,"cacheImage":true}}}' >/dev/null
-check "Model status.image and plan are stored" bash -c "[[ \$($KUBECTL -n e2e get model e2e-model -o jsonpath='{.status.image}/{.status.plan.standby}') == e2e-model-0123abcd-uid01/1 ]]"
+check "a Model gets its defaults" bash -c "[[ \$($KUBECTL -n e2e get model e2e-model -o jsonpath='{.spec.port}/{.spec.maxReplicas}/{.spec.idleAfter}/{.spec.placement.images}') == 8000/1/5m/OnDemand ]]"
+k -n e2e patch model e2e-model --subresource=status --type merge -p '{"status":{"phase":"Ready","nodes":[{"name":"n1","phase":"Ready","image":"e2e-model-0123abcd-uid01","plan":{"standby":1,"cacheImage":true}}]}}' >/dev/null
+check "Model status.nodes with image and plan are stored" bash -c "[[ \$($KUBECTL -n e2e get model e2e-model -o jsonpath='{.status.nodes[0].image}/{.status.nodes[0].plan.standby}') == e2e-model-0123abcd-uid01/1 ]]"
 k patch gpunode e2e-node --type merge -p '{"spec":{"cachedImages":[{"namespace":"e2e","pod":"e2e-model-0123abcd-uid01"}]}}' >/dev/null
 check "GPUNode spec.cachedImages is stored" bash -c "$KUBECTL get gpunode e2e-node -o jsonpath='{.spec.cachedImages[0].pod}' | grep -qx e2e-model-0123abcd-uid01"
 k -n e2e delete model e2e-model >/dev/null

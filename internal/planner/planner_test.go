@@ -149,3 +149,23 @@ func TestDecideDropsUnusedUnitsWhenOldEnough(t *testing.T) {
 		t.Fatalf("unused unit kept: %+v", p[0])
 	}
 }
+
+func TestStandbysCountOnAllNodes(t *testing.T) {
+	m := Model{Name: "m", Priority: 1, MaxStandby: 4, DemandRate: 10, RampUp: []int{5, 5}, RampRequests: 4,
+		StandbySeconds: 5, CachedSeconds: 15, DiskSeconds: 30, HasImage: true}
+	// On one node, the second standby is worth less than the first.
+	if a, b := m.standbyValue(1, false), m.standbyValue(2, false); !(b < a) || b <= 0 {
+		t.Fatalf("one node: %v %v", a, b)
+	}
+	// On the second of two nodes, the first standby is the model's second.
+	m.Nodes, m.Rank = 2, 1
+	one := Model{Name: "m", Priority: 1, MaxStandby: 4, DemandRate: 10, RampUp: []int{5, 5}, RampRequests: 4,
+		StandbySeconds: 5, CachedSeconds: 15, DiskSeconds: 30, HasImage: true}
+	if got, want := m.standbyValue(1, false), one.standbyValue(2, false); got != want {
+		t.Fatalf("rank 1 of 2: %v, want %v", got, want)
+	}
+	// The third standby of the model would need three replicas at once.
+	if got := m.standbyValue(2, false); got != 0 {
+		t.Fatalf("rank 1 of 2, second standby: %v", got)
+	}
+}

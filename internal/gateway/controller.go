@@ -28,9 +28,9 @@ import (
 	"github.com/kybernate/kybernate/internal/build"
 )
 
-// Controller reconciles Models: it builds their images, keeps the planned
-// standbys, ends idle replicas, tells the router about the replicas and
-// writes the status.
+// Controller reconciles Models: it builds an image on every node of a
+// model that needs one, keeps the planned standbys per node, ends idle
+// replicas, tells the router about the replicas and writes the status.
 type Controller struct {
 	Client    client.Client
 	Router    *Router
@@ -44,10 +44,16 @@ type Controller struct {
 
 	ctx    context.Context
 	mu     sync.Mutex
-	builds map[types.NamespacedName]string
-	failed map[types.NamespacedName]*buildFailure
+	builds map[buildKey]string
+	failed map[buildKey]*buildFailure
 	wrote  map[types.NamespacedName]time.Time
 	events chan event.GenericEvent
+}
+
+// buildKey is the build of a model on one node.
+type buildKey struct {
+	model types.NamespacedName
+	node  string
 }
 
 // buildFailure is a failed build of a generation of a model. It is tried
@@ -69,19 +75,15 @@ const failedPodTTL = 10 * time.Minute
 // SetupWithManager registers the controller.
 func (c *Controller) SetupWithManager(ctx context.Context, mgr ctrl.Manager) error {
 	c.ctx = ctx
-	c.builds, c.failed, c.wrote = map[types.NamespacedName]string{}, map[types.NamespacedName]*buildFailure{}, map[types.NamespacedName]time.Time{}
+	c.builds, c.failed, c.wrote = map[buildKey]string{}, map[buildKey]*buildFailure{}, map[types.NamespacedName]time.Time{}
 	c.events = make(chan event.GenericEvent, 256)
 	c.Activator.OnDone = c.Poke
 	c.Router.Demand = func(key types.NamespacedName, first bool) {
-		u, ok := c.Router.Usage(key)
-		if !ok {
-			return
-		}
 		kind := taskMore
 		if first {
 			kind = taskFirst
 		}
-		c.Activator.Enqueue(ctx, u.Node, key, kind)
+		c.Activator.Schedule(ctx, key, kind)
 	}
 	toModel := func(_ context.Context, o client.Object) []reconcile.Request {
 		name := o.GetLabels()[LabelModel]
@@ -97,6 +99,7 @@ func (c *Controller) SetupWithManager(ctx context.Context, mgr ctrl.Manager) err
 		}
 		return toModel(ctx, p)
 	}
+	// Any model may run on any node; GPUNodes change about once a minute.
 	nodeToModels := func(ctx context.Context, o client.Object) []reconcile.Request {
 		ms := &v1alpha1.ModelList{}
 		if err := c.Client.List(ctx, ms); err != nil {
@@ -104,9 +107,7 @@ func (c *Controller) SetupWithManager(ctx context.Context, mgr ctrl.Manager) err
 		}
 		var out []reconcile.Request
 		for _, m := range ms.Items {
-			if m.Spec.NodeName == o.GetName() {
-				out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&m)})
-			}
+			out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&m)})
 		}
 		return out
 	}
@@ -150,24 +151,34 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{}, c.writeStatus(ctx, orig, m)
 	}
 	hash := templateHash(m)
+	m.Status.TemplateHash = hash
 	m.Status.GPUCount = gpuCount(&m.Spec.Template)
 	pods := &corev1.PodList{}
 	if err := c.Client.List(ctx, pods, client.InNamespace(m.Namespace), client.MatchingLabels{LabelModel: m.Name}); err != nil {
 		return reconcile.Result{}, err
 	}
-
-	c.reconcileBuild(ctx, m, hash, pods.Items)
-	hasImage := m.Status.Image != "" && m.Status.Phase == v1alpha1.ModelReady
+	nodes, err := placement(ctx, c.Client, m)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	c.syncNodes(m, nodes, pods.Items)
+	want := c.buildNodes(m, nodes, pods.Items)
+	for i := range m.Status.Nodes {
+		ns := &m.Status.Nodes[i]
+		c.reconcileBuild(ctx, m, hash, ns, unavailable(nodes, ns.Name), want[ns.Name], pods.Items)
+	}
+	summarize(m, nodes)
+	hasImage := len(imageNodes(m)) > 0
 
 	var eps []Endpoint
 	for i := range pods.Items {
 		p := &pods.Items[i]
 		if roleOf(p) == v1alpha1.RoleReplica && !podGone(p) {
-			eps = append(eps, Endpoint{Pod: p.Name, Addr: podAddr(p, port(m)), Ready: podReady(p)})
+			eps = append(eps, Endpoint{Pod: p.Name, Node: p.Spec.NodeName, Addr: podAddr(p, port(m)), Ready: podReady(p)})
 		}
 	}
 	if created := c.Router.SetModel(ModelConfig{
-		Key: key, Created: m.CreationTimestamp.Time, Node: m.Spec.NodeName, Names: servedNames(m),
+		Key: key, Created: m.CreationTimestamp.Time, Names: servedNames(m),
 		PerReplica: int(max(m.Spec.RequestsPerReplica, 1)), MaxReplicas: int(max(m.Spec.MaxReplicas, 1)),
 		MaxQueue: int(m.Spec.MaxQueue), QueueTimeout: m.Spec.QueueTimeout.Duration, IdleAfter: m.Spec.IdleAfter.Duration,
 		HasImage: hasImage,
@@ -184,77 +195,216 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 			if first {
 				kind = taskFirst
 			}
-			c.Activator.Enqueue(c.ctx, m.Spec.NodeName, key, kind)
+			c.Activator.Schedule(c.ctx, key, kind)
 		}
 	}
 	c.fillStatus(ctx, m, pods.Items)
 	if err := c.writeStatus(ctx, orig, m); err != nil {
+		if apierrors.IsConflict(err) {
+			return reconcile.Result{RequeueAfter: time.Second}, nil
+		}
 		return reconcile.Result{}, err
 	}
 	return reconcile.Result{RequeueAfter: 10 * time.Second}, nil
 }
 
-// reconcileBuild starts a build when the model has no image of its current
-// template, and records the image once the build is done.
-func (c *Controller) reconcileBuild(ctx context.Context, m *v1alpha1.Model, hash string, pods []corev1.Pod) {
-	key := client.ObjectKeyFromObject(m)
-	if m.Status.TemplateHash == hash && m.Status.Image != "" {
-		if m.Status.Phase != v1alpha1.ModelReady {
-			m.Status.Phase, m.Status.Message = v1alpha1.ModelReady, ""
+// unavailable is why a node of the placement takes no new pods, "not in the
+// placement" for nodes outside it, or "".
+func unavailable(nodes []placed, node string) string {
+	for _, n := range nodes {
+		if n.Name == node {
+			return n.Unavailable
 		}
-		// Pods of older templates go.
+	}
+	return "the node is no longer in the placement of the model"
+}
+
+// syncNodes keeps an entry in the status for every node of the placement
+// and for every other node that still has pods of the model.
+func (c *Controller) syncNodes(m *v1alpha1.Model, nodes []placed, pods []corev1.Pod) {
+	keep := map[string]bool{}
+	for _, n := range nodes {
+		keep[n.Name] = true
+	}
+	for i := range pods {
+		if !podGone(&pods[i]) && pods[i].Spec.NodeName != "" {
+			keep[pods[i].Spec.NodeName] = true
+		}
+	}
+	m.Status.Nodes = slices.DeleteFunc(m.Status.Nodes, func(ns v1alpha1.ModelNode) bool { return !keep[ns.Name] })
+	for name := range keep {
+		if nodeStatus(m, name) == nil {
+			m.Status.Nodes = append(m.Status.Nodes, v1alpha1.ModelNode{Name: name, Phase: v1alpha1.ModelPending})
+		}
+	}
+	slices.SortFunc(m.Status.Nodes, func(a, b v1alpha1.ModelNode) int { return strings.Compare(a.Name, b.Name) })
+}
+
+// buildNodes are the nodes that should have an image of the current
+// template: with Everywhere all available ones; with OnDemand those that had
+// an image or a build, those the scheduler chose, and one node while no
+// node has an image.
+func (c *Controller) buildNodes(m *v1alpha1.Model, nodes []placed, pods []corev1.Pod) map[string]bool {
+	key := client.ObjectKeyFromObject(m)
+	want := map[string]bool{}
+	some := false
+	for _, n := range nodes {
+		if n.Unavailable != "" {
+			continue
+		}
+		ns := nodeStatus(m, n.Name)
+		switch {
+		case m.Spec.Placement.Images == v1alpha1.ImagesEverywhere,
+			ns != nil && ns.Image != "",
+			c.Activator.BuildWanted(key, n.Name):
+			want[n.Name] = true
+		}
+		for i := range pods {
+			if roleOf(&pods[i]) == v1alpha1.RoleBuild && pods[i].Spec.NodeName == n.Name && !podGone(&pods[i]) {
+				want[n.Name] = true
+			}
+		}
+		some = some || want[n.Name]
+	}
+	if !some {
+		if n := firstBuildNode(nodes); n != "" {
+			want[n] = true
+		}
+	}
+	return want
+}
+
+// firstBuildNode is the available node with the most free pool GPUs.
+func firstBuildNode(nodes []placed) string {
+	best := -1
+	for i, n := range nodes {
+		if n.Unavailable == "" && (best < 0 || n.Free > nodes[best].Free) {
+			best = i
+		}
+	}
+	if best < 0 {
+		return ""
+	}
+	return nodes[best].Name
+}
+
+// summarize sets the phase and message of the model from its nodes.
+func summarize(m *v1alpha1.Model, nodes []placed) {
+	var building, failed *v1alpha1.ModelNode
+	for i := range m.Status.Nodes {
+		ns := &m.Status.Nodes[i]
+		switch ns.Phase {
+		case v1alpha1.ModelReady:
+			if m.Status.Phase != v1alpha1.ModelReady {
+				m.Status.Phase, m.Status.Message = v1alpha1.ModelReady, ""
+			}
+			return
+		case v1alpha1.ModelBuilding:
+			building = ns
+		case v1alpha1.ModelFailed:
+			failed = ns
+		}
+	}
+	switch {
+	case building != nil:
+		m.Status.Phase, m.Status.Message = v1alpha1.ModelBuilding, building.Name+": "+building.Message
+	case failed != nil:
+		m.Status.Phase, m.Status.Message = v1alpha1.ModelFailed, failed.Name+": "+failed.Message
+	case len(nodes) == 0:
+		m.Status.Phase, m.Status.Message = v1alpha1.ModelUnavailable, "no node of the placement has a Kybernate pool with enough GPUs"
+	default:
+		m.Status.Phase, m.Status.Message = v1alpha1.ModelPending, ""
+		var why []string
+		for _, n := range nodes {
+			if n.Unavailable != "" {
+				why = append(why, n.Name+": "+n.Unavailable)
+			}
+		}
+		if len(why) == len(nodes) {
+			m.Status.Phase, m.Status.Message = v1alpha1.ModelUnavailable, strings.Join(why, "; ")
+		}
+	}
+}
+
+// reconcileBuild keeps the image of one node: it records the image once a
+// build is done, starts a build when the node should have an image of the
+// current template, and ends pods of older templates on the node.
+func (c *Controller) reconcileBuild(ctx context.Context, m *v1alpha1.Model, hash string, ns *v1alpha1.ModelNode, why string, want bool, pods []corev1.Pod) {
+	key := client.ObjectKeyFromObject(m)
+	bk := buildKey{key, ns.Name}
+	defer func() {
+		// A node that takes no new pods keeps its image for later.
+		if why != "" && ns.Phase != v1alpha1.ModelBuilding {
+			ns.Phase, ns.Message = v1alpha1.ModelUnavailable, why
+		}
+	}()
+	if ns.Image != "" && ns.TemplateHash == hash {
+		ns.Phase, ns.Message = v1alpha1.ModelReady, ""
+		c.Activator.BuildDone(key, ns.Name)
+		// Pods of older templates on the node go.
 		for i := range pods {
 			p := &pods[i]
-			if p.Labels[LabelTemplateHash] != hash && !podGone(p) && (roleOf(p) != v1alpha1.RoleReplica || !podReady(p)) {
+			if p.Spec.NodeName == ns.Name && p.Labels[LabelTemplateHash] != hash && !podGone(p) && (roleOf(p) != v1alpha1.RoleReplica || !podReady(p)) {
 				_ = c.Client.Delete(ctx, p)
 			}
 		}
 		return
 	}
+	if ns.Image != "" {
+		// Replicas start from the older image until the new one is ready.
+		ns.Phase = v1alpha1.ModelReady
+	}
 	c.mu.Lock()
-	failed := c.failed[key]
-	running := c.builds[key]
+	failed := c.failed[bk]
+	running := c.builds[bk]
 	c.mu.Unlock()
 	if failed != nil && failed.generation == m.Generation && time.Now().Before(failed.retry) {
 		return
 	}
 	// The image may be written although its record in the status was lost,
 	// for example when the API server timed out: take it over.
-	if running == "" && c.adoptImage(ctx, m, hash) {
+	if running == "" && c.adoptImage(ctx, m, hash, ns) {
 		return
 	}
 	var buildPod *corev1.Pod
 	for i := range pods {
 		p := &pods[i]
-		if roleOf(p) == v1alpha1.RoleBuild && p.Labels[LabelTemplateHash] == hash && !podGone(p) {
+		if roleOf(p) == v1alpha1.RoleBuild && p.Spec.NodeName == ns.Name && p.Labels[LabelTemplateHash] == hash && !podGone(p) {
 			buildPod = p
 		}
 	}
-	if m.Status.Image == "" {
-		m.Status.Phase = v1alpha1.ModelBuilding
-	}
 	if buildPod == nil {
-		if m.Status.Image == "" {
-			m.Status.Message = "waiting for GPUs for the build"
+		if !want || why != "" {
+			if ns.Image == "" && ns.Phase != v1alpha1.ModelFailed {
+				ns.Phase, ns.Message = v1alpha1.ModelPending, ""
+			}
+			return
 		}
-		c.Activator.Enqueue(c.ctx, m.Spec.NodeName, key, taskBuild)
+		if ns.Image == "" {
+			ns.Phase, ns.Message = v1alpha1.ModelBuilding, "waiting for GPUs for the build"
+		} else {
+			ns.Message = "waiting for GPUs to build the image of the new template"
+		}
+		c.Activator.Enqueue(c.ctx, ns.Name, key, taskBuild)
 		return
 	}
+	if ns.Image == "" {
+		ns.Phase = v1alpha1.ModelBuilding
+	}
+	ns.Message = "building the image in pod " + buildPod.Name
 	if running == buildPod.Name {
 		return
 	}
 	c.mu.Lock()
-	c.builds[key] = buildPod.Name
+	c.builds[bk] = buildPod.Name
 	c.mu.Unlock()
-	if m.Status.Image == "" {
-		m.Status.Message = "building the image in pod " + buildPod.Name
-	}
-	go c.build(m.DeepCopy(), hash, buildPod.Name)
+	go c.build(m.DeepCopy(), hash, ns.Name, buildPod.Name)
 }
 
-// build runs the warm-up and writes the image of the build pod.
-func (c *Controller) build(m *v1alpha1.Model, hash, pod string) {
+// build runs the warm-up and writes the image of the build pod on a node.
+func (c *Controller) build(m *v1alpha1.Model, hash, node, pod string) {
 	key := client.ObjectKeyFromObject(m)
+	bk := buildKey{key, node}
 	ctx, cancel := context.WithTimeout(c.ctx, 90*time.Minute)
 	defer cancel()
 	b := m.Spec.Build
@@ -269,56 +419,66 @@ func (c *Controller) build(m *v1alpha1.Model, hash, pod string) {
 	if len(o.Inputs) == 0 {
 		o.Inputs = []int{128, 1024, 4096}
 	}
+	start := time.Now()
 	res, err := c.Builder.Build(ctx, o)
 	defer func() {
 		c.mu.Lock()
-		delete(c.builds, key)
+		delete(c.builds, bk)
 		c.mu.Unlock()
 		c.Poke(key)
 	}()
-	cur := &v1alpha1.Model{}
-	if gerr := c.Client.Get(c.ctx, key, cur); gerr != nil {
-		return
-	}
-	patch := client.MergeFrom(cur.DeepCopy())
 	if err != nil {
-		c.Log.Warn("build failed", "model", key.String(), "pod", pod, "error", err)
+		c.Log.Warn("build failed", "model", key.String(), "node", node, "pod", pod, "error", err)
 		c.mu.Lock()
-		f := c.failed[key]
+		f := c.failed[bk]
 		if f == nil || f.generation != m.Generation {
 			f = &buildFailure{generation: m.Generation}
-			c.failed[key] = f
+			c.failed[bk] = f
 		}
 		f.count++
 		f.retry = time.Now().Add(min(buildBackoff<<min(f.count-1, 5), 30*time.Minute))
 		c.mu.Unlock()
-		if cur.Status.Image == "" {
-			cur.Status.Phase = v1alpha1.ModelFailed
-		}
-		cur.Status.Message = "build failed: " + err.Error()
 	} else {
-		c.Log.Info("image built", "model", key.String(), "image", res.Image, "warmUpSeconds", int(res.WarmUp.Seconds()), "parkSeconds", res.ParkSeconds)
-		cur.Status.Image, cur.Status.TemplateHash = pod, hash
-		cur.Status.Phase, cur.Status.Message = v1alpha1.ModelReady, ""
+		c.Log.Info("image built", "model", key.String(), "node", node, "image", res.Image, "warmUpSeconds", int(res.WarmUp.Seconds()), "parkSeconds", res.ParkSeconds)
+		c.Router.withStats(key, func(s *stats) { s.built(time.Since(start).Seconds()) })
 	}
-	if perr := retry.OnError(apiBackoff, transient, func() error {
-		return c.Client.Status().Patch(c.ctx, cur, patch)
-	}); perr != nil {
-		c.Log.Warn("writing the build result failed", "model", key.String(), "error", perr)
+	if perr := retry.OnError(apiBackoff, func(err error) bool { return transient(err) || apierrors.IsConflict(err) }, func() error {
+		cur := &v1alpha1.Model{}
+		if err := c.Client.Get(c.ctx, key, cur); err != nil {
+			return err
+		}
+		orig := cur.DeepCopy()
+		ns := nodeStatus(cur, node)
+		if ns == nil {
+			cur.Status.Nodes = append(cur.Status.Nodes, v1alpha1.ModelNode{Name: node})
+			ns = &cur.Status.Nodes[len(cur.Status.Nodes)-1]
+		}
+		if err != nil {
+			if ns.Image == "" {
+				ns.Phase = v1alpha1.ModelFailed
+			}
+			ns.Message = "build failed: " + err.Error()
+		} else {
+			ns.Image, ns.TemplateHash = pod, hash
+			ns.Phase, ns.Message = v1alpha1.ModelReady, ""
+		}
+		return c.Client.Status().Patch(c.ctx, cur, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}))
+	}); perr != nil && !apierrors.IsNotFound(perr) {
+		c.Log.Warn("writing the build result failed", "model", key.String(), "node", node, "error", perr)
 	}
 	// The image stays; the build pod holds no GPU any more but goes.
 	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: m.Namespace, Name: pod}}
 	_ = c.Client.Delete(c.ctx, p)
 }
 
-// adoptImage records a kept image of the current template on the model's
-// node as the model's image, and reports whether it did.
-func (c *Controller) adoptImage(ctx context.Context, m *v1alpha1.Model, hash string) bool {
+// adoptImage records a kept image of the current template on the node as
+// the node's image, and reports whether it did.
+func (c *Controller) adoptImage(ctx context.Context, m *v1alpha1.Model, hash string, ns *v1alpha1.ModelNode) bool {
 	n := &v1alpha1.GPUNode{}
-	if err := c.Client.Get(ctx, types.NamespacedName{Name: m.Spec.NodeName}, n); err != nil {
+	if err := c.Client.Get(ctx, types.NamespacedName{Name: ns.Name}, n); err != nil {
 		return false
 	}
-	name := buildPodName(m, hash)
+	name := buildPodName(m, hash, ns.Name)
 	for _, img := range n.Status.Images {
 		if img.Namespace != m.Namespace || img.Pod != name || !img.Kept {
 			continue
@@ -328,11 +488,11 @@ func (c *Controller) adoptImage(ctx context.Context, m *v1alpha1.Model, hash str
 		if err := c.Client.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: name}, p); err == nil && !podGone(p) {
 			return false
 		}
-		c.Log.Info("taking over the image of the current template", "model", m.Namespace+"/"+m.Name, "image", name)
-		m.Status.Image, m.Status.TemplateHash = name, hash
-		m.Status.Phase, m.Status.Message = v1alpha1.ModelReady, ""
+		c.Log.Info("taking over the image of the current template", "model", m.Namespace+"/"+m.Name, "node", ns.Name, "image", name)
+		ns.Image, ns.TemplateHash = name, hash
+		ns.Phase, ns.Message = v1alpha1.ModelReady, ""
 		c.mu.Lock()
-		delete(c.failed, client.ObjectKeyFromObject(m))
+		delete(c.failed, buildKey{client.ObjectKeyFromObject(m), ns.Name})
 		c.mu.Unlock()
 		return true
 	}
@@ -378,13 +538,14 @@ func (c *Controller) resumeStrandedReplicas(ctx context.Context, m *v1alpha1.Mod
 // waiting for it.
 var stuckReplica = 5 * time.Minute
 
-// reconcileStandbys asks for more standbys or deletes extra ones.
+// reconcileStandbys asks for more standbys or deletes extra ones, on every
+// node.
 func (c *Controller) reconcileStandbys(ctx context.Context, m *v1alpha1.Model, pods []corev1.Pod) {
-	var standbys []*corev1.Pod
+	standbys := map[string][]*corev1.Pod{}
 	for i := range pods {
 		p := &pods[i]
-		if roleOf(p) == v1alpha1.RoleStandby && !podGone(p) && p.Labels[LabelTemplateHash] == m.Status.TemplateHash {
-			standbys = append(standbys, p)
+		if roleOf(p) == v1alpha1.RoleStandby && !podGone(p) {
+			standbys[p.Spec.NodeName] = append(standbys[p.Spec.NodeName], p)
 		}
 		// Pods that ended are cleaned up after a while, so that their logs
 		// can be read.
@@ -393,22 +554,30 @@ func (c *Controller) reconcileStandbys(ctx context.Context, m *v1alpha1.Model, p
 			_ = c.Client.Delete(ctx, p)
 		}
 	}
-	want := int(wantStandby(m))
-	switch {
-	case len(standbys) < want:
-		c.Activator.Enqueue(c.ctx, m.Spec.NodeName, client.ObjectKeyFromObject(m), taskStandby)
-	case len(standbys) > want:
-		// The newest go first, but only standbys older than a minute: the
-		// cache may still show a standby that just became a replica.
-		sort.Slice(standbys, func(i, j int) bool {
-			return standbys[j].CreationTimestamp.Before(&standbys[i].CreationTimestamp)
-		})
-		for _, p := range standbys[:len(standbys)-want] {
-			if time.Since(p.CreationTimestamp.Time) < time.Minute {
-				continue
+	for _, ns := range m.Status.Nodes {
+		var have []*corev1.Pod
+		for _, p := range standbys[ns.Name] {
+			if p.Labels[LabelTemplateHash] == ns.TemplateHash {
+				have = append(have, p)
 			}
-			c.Log.Info("deleting a standby beyond the plan", "model", m.Namespace+"/"+m.Name, "pod", p.Name)
-			_ = c.Client.Delete(ctx, p)
+		}
+		want := int(wantStandby(m, ns.Name))
+		switch {
+		case len(have) < want:
+			c.Activator.Enqueue(c.ctx, ns.Name, client.ObjectKeyFromObject(m), taskStandby)
+		case len(have) > want:
+			// The newest go first, but only standbys older than a minute: the
+			// cache may still show a standby that just became a replica.
+			sort.Slice(have, func(i, j int) bool {
+				return have[j].CreationTimestamp.Before(&have[i].CreationTimestamp)
+			})
+			for _, p := range have[:len(have)-want] {
+				if time.Since(p.CreationTimestamp.Time) < time.Minute {
+					continue
+				}
+				c.Log.Info("deleting a standby beyond the plan", "model", m.Namespace+"/"+m.Name, "node", ns.Name, "pod", p.Name)
+				_ = c.Client.Delete(ctx, p)
+			}
 		}
 	}
 }
@@ -444,12 +613,15 @@ func (c *Controller) fillStatus(ctx context.Context, m *v1alpha1.Model, pods []c
 	}
 	m.Status.Pods = nil
 	m.Status.Replicas, m.Status.Standbys, m.Status.Queued = 0, 0, int32(u.Queued)
+	for i := range m.Status.Nodes {
+		m.Status.Nodes[i].Replicas, m.Status.Nodes[i].Standbys = 0, 0
+	}
 	for i := range pods {
 		p := &pods[i]
 		if p.DeletionTimestamp != nil {
 			continue
 		}
-		mp := v1alpha1.ModelPod{Name: p.Name, Role: roleOf(p), Ready: podReady(p), Draining: draining[p.Name]}
+		mp := v1alpha1.ModelPod{Name: p.Name, Node: p.Spec.NodeName, Role: roleOf(p), Ready: podReady(p), Draining: draining[p.Name]}
 		w := &v1alpha1.GPUWorkload{}
 		if err := c.Client.Get(ctx, client.ObjectKeyFromObject(p), w); err == nil {
 			mp.Phase = w.Status.Phase
@@ -457,11 +629,18 @@ func (c *Controller) fillStatus(ctx context.Context, m *v1alpha1.Model, pods []c
 				mp.GPUs = append(mp.GPUs, ct.LeasedGPUs...)
 			}
 		}
+		ns := nodeStatus(m, mp.Node)
 		switch {
 		case mp.Role == v1alpha1.RoleReplica && mp.Ready:
 			m.Status.Replicas++
+			if ns != nil {
+				ns.Replicas++
+			}
 		case mp.Role == v1alpha1.RoleStandby && mp.Phase == v1alpha1.PhaseSuspended:
 			m.Status.Standbys++
+			if ns != nil {
+				ns.Standbys++
+			}
 		}
 		m.Status.Pods = append(m.Status.Pods, mp)
 	}
@@ -502,14 +681,23 @@ func (c *Controller) fillStatus(ctx context.Context, m *v1alpha1.Model, pods []c
 	if m.Status.Phase == v1alpha1.ModelReady {
 		m.Status.Message = strings.Join(msgs, "; ")
 	}
+	if m.Status.Phase == v1alpha1.ModelReady && m.Status.Replicas == 0 && u.Queued > 0 && len(imageNodes(m)) > 0 {
+		if c.Activator.NoRoom(client.ObjectKeyFromObject(m)) {
+			msgs = append(msgs, "no node of the model has room for a replica now")
+			m.Status.Message = strings.Join(msgs, "; ")
+		}
+	}
 	m.Status.ObservedGeneration = m.Generation
 }
 
+// writeStatus writes the status if it changed. The lists of the status are
+// written whole, so the write fails on a conflict instead of undoing what a
+// build or the planner wrote meanwhile.
 func (c *Controller) writeStatus(ctx context.Context, orig, m *v1alpha1.Model) error {
 	if equality.Semantic.DeepEqual(orig.Status, m.Status) {
 		return nil
 	}
-	return client.IgnoreNotFound(c.Client.Status().Patch(ctx, m, client.MergeFrom(orig)))
+	return client.IgnoreNotFound(c.Client.Status().Patch(ctx, m, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})))
 }
 
 // Handler returns the HTTP handler of the proxy.
