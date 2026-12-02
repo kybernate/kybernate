@@ -148,7 +148,7 @@ flowchart LR
 
 Because a frozen model generation can be resumed more than once, Kybernate can also:
 
-- **scale out** a busy model onto every free GPU pair of every node,
+- **scale out** a busy model onto every free, compatible GPU set of every node,
 - **make room** when another model is requested,
 - **rebalance** models between nodes as the load shifts.
 

@@ -109,6 +109,7 @@ Kybernate follows [Semantic Versioning](https://semver.org/). All components and
 | `v0.3.0` | GPU leases for pods with the RuntimeClass `kybernate`, `GPUWorkload`, suspend and resume to host memory |
 | `v0.4.0` | The disk tier with Kybernate's containerd shim, images that start new pods and standbys, `kybernate-build`, budgets, launch jobs for tensor-parallel workloads with peer-to-peer access, checkpoints through the CUDA driver API |
 | `v0.5.0` | `Model` and the gateway: OpenAI-compatible API, starts on demand from standbys and images, switching models on a node, the standby planner, images kept in the page cache |
+| `v0.6.0` | Kept images deleted once nothing needs them, budgets as a share of the host memory or disk, capacity and image owners in `GPUNode.status` |
 
 ## Acceptance and end-to-end tests
 
