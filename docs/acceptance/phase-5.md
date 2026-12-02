@@ -19,7 +19,7 @@ Pass the `kubectl` command in `KUBECTL` if it is not `kubectl`, for example `KUB
 | T05 | A pod restored from the image of another pod, with `kybernate.io/standby`, stays `Suspended` without a GPU and is not ready. While another pod holds a GPU, it resumes on a free GPU and continues the counter of the original pod correctly. |
 | T06 | An image with `kybernate.io/keep-image` stays after its pod is deleted. The image of a pod without it is deleted with the pod. |
 
-The script leaves the kept image of T05 on the node; it prints its path.
+The kept image of T05 stays on the node until the script deletes its namespace; then the node agent deletes it, see [Kept images](../install/kybernate.md#kept-images).
 
 ## Build and restore a model
 

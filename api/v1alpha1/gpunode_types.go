@@ -197,6 +197,19 @@ type TierUsage struct {
 	// DiskBudgetBytes limits DiskUsedBytes; 0 means no limit.
 	// +optional
 	DiskBudgetBytes int64 `json:"diskBudgetBytes,omitempty"`
+	// RAMTotalBytes is the host memory of the node.
+	// +optional
+	RAMTotalBytes int64 `json:"ramTotalBytes,omitempty"`
+	// RAMAvailableBytes is the host memory available for new allocations,
+	// MemAvailable of the kernel.
+	// +optional
+	RAMAvailableBytes int64 `json:"ramAvailableBytes,omitempty"`
+	// DiskCapacityBytes is the size of the file system of the images.
+	// +optional
+	DiskCapacityBytes int64 `json:"diskCapacityBytes,omitempty"`
+	// DiskAvailableBytes is the free space on that file system.
+	// +optional
+	DiskAvailableBytes int64 `json:"diskAvailableBytes,omitempty"`
 }
 
 // DiskImage is the image of one container on the node's disk. A pod with the
@@ -217,6 +230,21 @@ type DiskImage struct {
 	// CachedBytes is the part of the image in the page cache.
 	// +optional
 	CachedBytes int64 `json:"cachedBytes,omitempty"`
+	// Owner is the controller of the pod the image was written from, for
+	// example the Model that built it. The node agent deletes a kept image
+	// once its owner no longer needs it.
+	// +optional
+	Owner *ImageOwner `json:"owner,omitempty"`
+	// CreationTime is when the image was written.
+	// +optional
+	CreationTime *metav1.Time `json:"creationTime,omitempty"`
+}
+
+// ImageOwner names the controller of the pod an image was written from.
+type ImageOwner struct {
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
 }
 
 // GPUNode describes the GPUs of one Kubernetes node and which of them belong

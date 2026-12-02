@@ -331,6 +331,10 @@ spec:
                     container:
                       description: Container of that pod.
                       type: string
+                    creationTime:
+                      description: CreationTime is when the image was written.
+                      format: date-time
+                      type: string
                     gpuCount:
                       description: GPUCount is the number of GPUs the image needs.
                       format: int32
@@ -342,6 +346,23 @@ spec:
                       description: Namespace and Pod of the workload the image was
                         written from.
                       type: string
+                    owner:
+                      description: |-
+                        Owner is the controller of the pod the image was written from, for
+                        example the Model that built it. The node agent deletes a kept image
+                        once its owner no longer needs it.
+                      properties:
+                        apiVersion:
+                          type: string
+                        kind:
+                          type: string
+                        name:
+                          type: string
+                      required:
+                      - apiVersion
+                      - kind
+                      - name
+                      type: object
                     pod:
                       type: string
                     sizeBytes:
@@ -382,17 +403,37 @@ spec:
                   Tiers reports how much host memory suspended workloads and how much
                   disk the images use, with the budgets of the node.
                 properties:
+                  diskAvailableBytes:
+                    description: DiskAvailableBytes is the free space on that file
+                      system.
+                    format: int64
+                    type: integer
                   diskBudgetBytes:
                     description: DiskBudgetBytes limits DiskUsedBytes; 0 means no
                       limit.
+                    format: int64
+                    type: integer
+                  diskCapacityBytes:
+                    description: DiskCapacityBytes is the size of the file system
+                      of the images.
                     format: int64
                     type: integer
                   diskUsedBytes:
                     description: DiskUsedBytes is the size of all images.
                     format: int64
                     type: integer
+                  ramAvailableBytes:
+                    description: |-
+                      RAMAvailableBytes is the host memory available for new allocations,
+                      MemAvailable of the kernel.
+                    format: int64
+                    type: integer
                   ramBudgetBytes:
                     description: RAMBudgetBytes limits RAMUsedBytes; 0 means no limit.
+                    format: int64
+                    type: integer
+                  ramTotalBytes:
+                    description: RAMTotalBytes is the host memory of the node.
                     format: int64
                     type: integer
                   ramUsedBytes:

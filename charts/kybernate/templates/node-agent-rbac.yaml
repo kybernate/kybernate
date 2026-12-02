@@ -38,6 +38,13 @@ rules:
   - apiGroups: ["kybernate.io"]
     resources: ["gpuworkloads/status"]
     verbs: ["get", "update", "patch"]
+  # Kept images stay until their namespace or their Model is gone.
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]
+  - apiGroups: ["kybernate.io"]
+    resources: ["models"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

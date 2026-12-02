@@ -19,6 +19,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -97,8 +98,8 @@ func main() {
 	flag.StringVar(&o.containerdSocket, "containerd-socket", "", "containerd's socket; enables the disk tier together with --image-dir. The RuntimeClass must use Kybernate's containerd shim")
 	flag.StringVar(&o.shimHandler, "shim-handler", workload.DefaultShimHandler, "containerd runtime handler of Kybernate's shim; only containers of pods with it can go to disk")
 	flag.StringVar(&o.imageDir, "image-dir", "/var/lib/kybernate/images", "directory of the images on the node's disk, the same path on the host and in the agent's container")
-	flag.StringVar(&o.ramBudget, "ram-budget", "", "limit for the host memory of suspended workloads, for example 200Gi; empty means no limit")
-	flag.StringVar(&o.diskBudget, "disk-budget", "", "limit for the size of all images on disk, for example 1Ti; empty means no limit")
+	flag.StringVar(&o.ramBudget, "ram-budget", "", "limit for the host memory of suspended workloads, for example 200Gi or 50% of the host memory; empty means no limit")
+	flag.StringVar(&o.diskBudget, "disk-budget", "", "limit for the size of all images on disk, for example 1Ti or 80% of the file system of --image-dir; empty means no limit")
 	flag.DurationVar(&o.checkpointTimeout, "checkpoint-timeout", checkpoint.DefaultTimeout, "how long one checkpoint step of a process may take before it fails")
 	flag.StringVar(&o.procRoot, "proc", "/proc", "proc file system of the host; the agent needs the host's PID namespace")
 	showVersion := flag.Bool("version", false, "print the version and exit")
@@ -214,11 +215,18 @@ func run(log *slog.Logger, o options) error {
 		if plugin == nil {
 			return errors.New("--leases needs --device-plugin")
 		}
-		ramBudget, err := parseBytes(o.ramBudget)
+		memInfo := filepath.Join(o.procRoot, "meminfo")
+		ramBudget, err := parseBudget(o.ramBudget, func() (int64, error) {
+			total, _, err := workload.HostMemory(memInfo)
+			return total, err
+		})
 		if err != nil {
 			return fmt.Errorf("--ram-budget: %w", err)
 		}
-		diskBudget, err := parseBytes(o.diskBudget)
+		diskBudget, err := parseBudget(o.diskBudget, func() (int64, error) {
+			capacity, _, err := workload.DiskSpace(o.imageDir)
+			return capacity, err
+		})
 		if err != nil {
 			return fmt.Errorf("--disk-budget: %w", err)
 		}
@@ -237,6 +245,7 @@ func run(log *slog.Logger, o options) error {
 			Launcher:     hostLauncherPath(o.hostLauncher),
 			RAMBudget:    ramBudget,
 			DiskBudget:   diskBudget,
+			MemInfo:      memInfo,
 			Procs:        checkpoint.Procfs{Root: o.procRoot},
 			Log:          log,
 			OnChange:     a.Trigger,
@@ -297,6 +306,9 @@ func run(log *slog.Logger, o options) error {
 		go func() { errs <- slots.Run(ctx) }()
 		go func() { errs <- workloads.RunNRI(ctx, o.nriSocket) }()
 		go func() { errs <- workloads.Run(ctx) }()
+		if workloads.ImageDir != "" {
+			go workloads.RunImagePruner(ctx, workload.PruneInterval)
+		}
 	}
 
 	log.Info("node agent started", "version", version.Version, "commit", version.Commit, "node", nodeName,
@@ -338,10 +350,22 @@ func launchJobPath(o options) string {
 	return o.hostCudaCheckpoint
 }
 
-// parseBytes parses a Kubernetes quantity such as 200Gi; empty means 0.
-func parseBytes(s string) (int64, error) {
+// parseBudget parses a budget: a Kubernetes quantity such as 200Gi, or a
+// percentage such as 50% of the total that total reports. Empty means 0.
+func parseBudget(s string, total func() (int64, error)) (int64, error) {
 	if s == "" {
 		return 0, nil
+	}
+	if pct, ok := strings.CutSuffix(s, "%"); ok {
+		p, err := strconv.ParseFloat(pct, 64)
+		if err != nil || p <= 0 || p > 100 {
+			return 0, fmt.Errorf("%q is not a percentage between 0 and 100", s)
+		}
+		t, err := total()
+		if err != nil {
+			return 0, err
+		}
+		return int64(float64(t) * p / 100), nil
 	}
 	q, err := resource.ParseQuantity(s)
 	if err != nil {

@@ -15,6 +15,7 @@ import (
 
 	"github.com/containerd/nri/pkg/api"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
@@ -72,6 +73,8 @@ type imageMeta struct {
 	// LaunchJob reports that the container was launched through
 	// cuda-checkpoint, which a restored container must mount as well.
 	LaunchJob bool `json:"launchJob,omitempty"`
+	// Owner is the controller of the pod, see pruneImages.
+	Owner *metav1.OwnerReference `json:"owner,omitempty"`
 }
 
 var namePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
@@ -184,6 +187,9 @@ func (m *Manager) park(ctx context.Context, key podKey, cs []*container, w *v1al
 			Namespace: key.Namespace, Pod: key.Name, PodUID: c.PodUID, Container: c.Name, GPUCount: c.Count,
 			Visible: slices.Clone(c.Visible), Physical: slices.Clone(c.Physical),
 			Keep: pod.Annotations[AnnotationKeepImage] == "true", Created: m.now().UTC(), LaunchJob: c.Job,
+		}
+		if owner := metav1.GetControllerOf(pod); owner != nil {
+			meta.Owner = &metav1.OwnerReference{APIVersion: owner.APIVersion, Kind: owner.Kind, Name: owner.Name, UID: owner.UID}
 		}
 		m.mu.Unlock()
 		if err := m.Parker.Park(ctx, c.ID, dir); err != nil {
@@ -338,10 +344,18 @@ func (m *Manager) Images() []v1alpha1.DiskImage {
 		if err != nil {
 			continue
 		}
-		out = append(out, v1alpha1.DiskImage{
+		img := v1alpha1.DiskImage{
 			Namespace: meta.Namespace, Pod: meta.Pod, Container: meta.Container,
 			SizeBytes: dirSize(dir), GPUCount: int32(meta.GPUCount), Kept: meta.Keep, CachedBytes: m.cachedBytes(dir),
-		})
+		}
+		if meta.Owner != nil {
+			img.Owner = &v1alpha1.ImageOwner{APIVersion: meta.Owner.APIVersion, Kind: meta.Owner.Kind, Name: meta.Owner.Name}
+		}
+		if !meta.Created.IsZero() {
+			t := metav1.NewTime(meta.Created)
+			img.CreationTime = &t
+		}
+		out = append(out, img)
 	}
 	return out
 }
@@ -551,6 +565,10 @@ func (m *Manager) gpuMemoryOf(cs []*container) int64 {
 // Tiers reports the use of the warm and the disk tier.
 func (m *Manager) Tiers() (v1alpha1.TierUsage, []v1alpha1.DiskImage) {
 	usage := v1alpha1.TierUsage{RAMUsedBytes: m.SuspendedMemory(), RAMBudgetBytes: m.RAMBudget, DiskBudgetBytes: m.DiskBudget}
+	var sp tierSpace
+	m.space(&sp)
+	usage.RAMTotalBytes, usage.RAMAvailableBytes = sp.ramTotal, sp.ramAvailable
+	usage.DiskCapacityBytes, usage.DiskAvailableBytes = sp.diskCapacity, sp.diskAvailable
 	images := m.Images()
 	for _, img := range images {
 		usage.DiskUsedBytes += img.SizeBytes
