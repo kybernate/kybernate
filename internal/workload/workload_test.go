@@ -194,7 +194,9 @@ func TestCreateContainerLeasesGPUs(t *testing.T) {
 	if got := cdiDevices(adj); !slices.Equal(got, []string{"nvidia.com/gpu=GPU-a"}) {
 		t.Fatalf("CDI devices = %v", got)
 	}
-	if envOf(adj, "CUDA_VISIBLE_DEVICES") != "GPU-a" || envOf(adj, "NVIDIA_VISIBLE_DEVICES") != "void" {
+	// A strict container names its GPUs by ordinal, so that its image holds
+	// no UUID of this node.
+	if envOf(adj, "CUDA_VISIBLE_DEVICES") != "0" || envOf(adj, "NVIDIA_VISIBLE_DEVICES") != "void" {
 		t.Fatalf("env = %+v", adj.GetEnv())
 	}
 	if adj.GetAnnotations()[AnnotationVisibleGPUs] != "GPU-a" {

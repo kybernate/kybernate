@@ -31,3 +31,20 @@ func TestWriteMeta(t *testing.T) {
 		t.Fatalf("meta = %+v", m)
 	}
 }
+
+func TestWriteMetaPrefersTheAnnotation(t *testing.T) {
+	dir := t.TempDir()
+	spec := &specs.Spec{
+		Process:     &specs.Process{Env: []string{"CUDA_VISIBLE_DEVICES=0,1"}},
+		Annotations: map[string]string{"kybernate.io/visible-gpus": "GPU-a,GPU-b"},
+	}
+	if err := writeMeta(spec, dir); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, metaFile))
+	var m meta
+	_ = json.Unmarshal(b, &m)
+	if !slices.Equal(m.GPUs, []string{"GPU-a", "GPU-b"}) {
+		t.Fatalf("meta = %+v", m)
+	}
+}

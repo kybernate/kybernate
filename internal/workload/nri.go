@@ -255,7 +255,7 @@ func (m *Manager) CreateContainer(ctx context.Context, sandbox *api.PodSandbox, 
 	for _, g := range c.Visible {
 		adj.AddCDIDevice(&api.CDIDevice{Name: m.cdiKind() + "=" + g})
 	}
-	adj.AddEnv("CUDA_VISIBLE_DEVICES", strings.Join(c.Visible, ","))
+	adj.AddEnv("CUDA_VISIBLE_DEVICES", visibleDevices(c))
 	// Without the NVIDIA runtime the variable has no effect. With it, "void"
 	// keeps images that set it to "all" from seeing further GPUs.
 	adj.AddEnv("NVIDIA_VISIBLE_DEVICES", "void")
@@ -397,4 +397,20 @@ func (m *Manager) requestOf(sandbox *api.PodSandbox, ctr *api.Container) (*corev
 		return pod, n, isolation, nil
 	}
 	return nil, 0, "", nil
+}
+
+// visibleDevices is CUDA_VISIBLE_DEVICES of a container. A strict container
+// sees only its own GPUs, so ordinals name them: an image of it then holds
+// no UUID of this node and continues on GPUs of another node. A migratable
+// container sees the whole pool, its leased GPUs first, which only UUIDs
+// can express.
+func visibleDevices(c *container) string {
+	if c.Isolation != v1alpha1.IsolationStrict {
+		return strings.Join(c.Visible, ",")
+	}
+	ords := make([]string, len(c.Visible))
+	for i := range c.Visible {
+		ords[i] = strconv.Itoa(i)
+	}
+	return strings.Join(ords, ",")
 }
