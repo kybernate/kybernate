@@ -44,14 +44,13 @@ func gpuCount(t *corev1.PodTemplateSpec) int32 {
 	return int32(n)
 }
 
-// templateHash identifies what an image depends on: the template, the node
-// and the port.
+// templateHash identifies what an image depends on: the template and the
+// port. Every node builds its own image of it.
 func templateHash(m *v1alpha1.Model) string {
 	b, _ := json.Marshal(struct {
 		T corev1.PodTemplateSpec
-		N string
 		P int32
-	}{m.Spec.Template, m.Spec.NodeName, port(m)})
+	}{m.Spec.Template, port(m)})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])[:10]
 }
@@ -74,15 +73,17 @@ func servedNames(m *v1alpha1.Model) []string {
 	return out
 }
 
-// buildPodName is the name of the build pod and thus of the image. It
-// contains the model's UID, so that a later model of the same name and
-// template never takes the image of an earlier one.
-func buildPodName(m *v1alpha1.Model, hash string) string {
+// buildPodName is the name of the build pod on a node and thus of the
+// node's image. It contains the model's UID, so that a later model of the
+// same name and template never takes the image of an earlier one, and a
+// short hash of the node, because pod names are unique in the namespace.
+func buildPodName(m *v1alpha1.Model, hash, node string) string {
 	uid := strings.ReplaceAll(string(m.UID), "-", "")
 	if len(uid) > 5 {
 		uid = uid[:5]
 	}
-	return truncate(m.Name, 46) + "-" + hash[:8] + "-" + uid
+	n := sha256.Sum256([]byte(node))
+	return truncate(m.Name, 40) + "-" + hash[:8] + "-" + uid + "-" + hex.EncodeToString(n[:])[:5]
 }
 
 func truncate(s string, n int) string {
@@ -92,9 +93,9 @@ func truncate(s string, n int) string {
 	return strings.TrimRight(s[:n], "-.")
 }
 
-// newPod is a pod of the model in the given role. image is the image to
-// restore from, empty for the build pod.
-func newPod(m *v1alpha1.Model, role v1alpha1.ReplicaRole, hash, image string) *corev1.Pod {
+// newPod is a pod of the model in the given role on a node. image is the
+// image to restore from, empty for the build pod.
+func newPod(m *v1alpha1.Model, role v1alpha1.ReplicaRole, hash, image, node string) *corev1.Pod {
 	t := m.Spec.Template.DeepCopy()
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -118,7 +119,7 @@ func newPod(m *v1alpha1.Model, role v1alpha1.ReplicaRole, hash, image string) *c
 	pod.Labels[LabelTemplateHash] = hash
 	switch role {
 	case v1alpha1.RoleBuild:
-		pod.Name = buildPodName(m, hash)
+		pod.Name = buildPodName(m, hash, node)
 		pod.Annotations[annotationKeepImage] = "true"
 	case v1alpha1.RoleStandby:
 		pod.Name = truncate(m.Name, 56) + "-" + rand.String(5)
@@ -128,7 +129,7 @@ func newPod(m *v1alpha1.Model, role v1alpha1.ReplicaRole, hash, image string) *c
 		pod.Name = truncate(m.Name, 56) + "-" + rand.String(5)
 		pod.Annotations[annotationRestoreFrom] = image
 	}
-	pod.Spec.NodeName = m.Spec.NodeName
+	pod.Spec.NodeName = node
 	pod.Spec.NodeSelector = nil
 	pod.Spec.Affinity = nil
 	pod.Spec.RestartPolicy = corev1.RestartPolicyNever
@@ -190,9 +191,6 @@ func validate(m *v1alpha1.Model) error {
 	}
 	if rc := m.Spec.Template.Spec.RuntimeClassName; rc == nil || *rc == "" {
 		return fmt.Errorf("the template needs the RuntimeClass of Kybernate")
-	}
-	if m.Spec.NodeName == "" {
-		return fmt.Errorf("spec.nodeName is empty")
 	}
 	return nil
 }

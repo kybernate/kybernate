@@ -34,12 +34,20 @@ func testModel(name string, gpus int64) *v1alpha1.Model {
 		},
 	}
 	hash := templateHash(m)
-	m.Status = v1alpha1.ModelStatus{Phase: v1alpha1.ModelReady, Image: buildPodName(m, hash), TemplateHash: hash}
+	m.Status = v1alpha1.ModelStatus{Phase: v1alpha1.ModelReady, TemplateHash: hash, Nodes: []v1alpha1.ModelNode{
+		{Name: "n1", Phase: v1alpha1.ModelReady, Image: buildPodName(m, hash, "n1"), TemplateHash: hash},
+	}}
 	return m
 }
 
+// imageOf is the image of the model on n1.
+func imageOf(m *v1alpha1.Model) string {
+	img, _ := readyOn(m, "n1")
+	return img
+}
+
 func podOf(m *v1alpha1.Model, name string, role v1alpha1.ReplicaRole, ready bool) *corev1.Pod {
-	p := newPod(m, role, m.Status.TemplateHash, m.Status.Image)
+	p := newPod(m, role, m.Status.TemplateHash, imageOf(m), "n1")
 	p.Name = name
 	p.Status.Phase = corev1.PodRunning
 	p.Status.PodIP = "10.0.0.1"
@@ -59,10 +67,17 @@ func workloadOf(name string, phase v1alpha1.WorkloadPhase, leased ...string) *v1
 	}
 }
 
+// readyNode is a ready node with slots of Kybernate's GPU resource.
+func readyNode(name string) *corev1.Node {
+	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{ResourceName: *resource.NewQuantity(16, resource.DecimalSI)},
+			Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		}}
+}
+
 func newClient(t *testing.T, objs ...client.Object) client.Client {
-	// The node with slots of Kybernate's GPU resource.
-	objs = append(objs, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"},
-		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{ResourceName: *resource.NewQuantity(16, resource.DecimalSI)}}})
+	objs = append(objs, readyNode("n1"))
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)
 	_ = v1alpha1.AddToScheme(scheme)
@@ -123,9 +138,9 @@ func TestActivationEndsAnIdleReplicaAndResumesAStandby(t *testing.T) {
 	go simulate(ctx, c)
 
 	r := NewRouter()
-	r.SetModel(ModelConfig{Key: keyA, Node: "n1", Names: []string{"a"}, PerReplica: 4, MaxReplicas: 1, QueueTimeout: 10 * time.Second, HasImage: true}, nil)
+	r.SetModel(ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 1, QueueTimeout: 10 * time.Second, HasImage: true}, nil)
 	keyB := types.NamespacedName{Namespace: "ml", Name: "b"}
-	r.SetModel(ModelConfig{Key: keyB, Node: "n1", Names: []string{"b"}, PerReplica: 4, MaxReplicas: 1, HasImage: true}, []Endpoint{{Pod: "b-1", Addr: "x:1", Ready: true}})
+	r.SetModel(ModelConfig{Key: keyB, Names: []string{"b"}, PerReplica: 4, MaxReplicas: 1, HasImage: true}, []Endpoint{{Pod: "b-1", Node: "n1", Addr: "x:1", Ready: true}})
 	go func() { _, _ = r.Acquire(ctx, keyA) }()
 	for need, _ := r.NeedsReplica(keyA); !need; need, _ = r.NeedsReplica(keyA) {
 		time.Sleep(time.Millisecond)
@@ -160,7 +175,7 @@ func TestActivationRestoresFromTheImage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r := NewRouter()
-	r.SetModel(ModelConfig{Key: keyA, Node: "n1", Names: []string{"a"}, PerReplica: 4, MaxReplicas: 1, QueueTimeout: 10 * time.Second, HasImage: true}, nil)
+	r.SetModel(ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 1, QueueTimeout: 10 * time.Second, HasImage: true}, nil)
 	go func() { _, _ = r.Acquire(ctx, keyA) }()
 	for need, _ := r.NeedsReplica(keyA); !need; need, _ = r.NeedsReplica(keyA) {
 		time.Sleep(time.Millisecond)
@@ -172,7 +187,7 @@ func TestActivationRestoresFromTheImage(t *testing.T) {
 			_ = c.List(ctx, pods)
 			for i := range pods.Items {
 				p := &pods.Items[i]
-				if p.Annotations[annotationRestoreFrom] == a.Status.Image && p.Status.Phase == "" {
+				if p.Annotations[annotationRestoreFrom] == imageOf(a) && p.Status.Phase == "" {
 					p.Status.Phase = corev1.PodRunning
 					p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 					_ = c.Status().Update(ctx, p)
@@ -210,8 +225,8 @@ func TestMakeRoomPrefersIdleReplicas(t *testing.T) {
 		podOf(d, "d-1", v1alpha1.RoleReplica, true), workloadOf("d-1", v1alpha1.PhaseRunning, "GPU-1"))
 	r := NewRouter()
 	keyB, keyD := types.NamespacedName{Namespace: "ml", Name: "b"}, types.NamespacedName{Namespace: "ml", Name: "d"}
-	r.SetModel(ModelConfig{Key: keyB, Node: "n1", Names: []string{"b"}, PerReplica: 4, MaxReplicas: 1}, []Endpoint{{Pod: "b-1", Addr: "x:1", Ready: true}})
-	r.SetModel(ModelConfig{Key: keyD, Node: "n1", Names: []string{"d"}, PerReplica: 4, MaxReplicas: 1}, []Endpoint{{Pod: "d-1", Addr: "x:2", Ready: true}})
+	r.SetModel(ModelConfig{Key: keyB, Names: []string{"b"}, PerReplica: 4, MaxReplicas: 1}, []Endpoint{{Pod: "b-1", Node: "n1", Addr: "x:1", Ready: true}})
+	r.SetModel(ModelConfig{Key: keyD, Names: []string{"d"}, PerReplica: 4, MaxReplicas: 1}, []Endpoint{{Pod: "d-1", Node: "n1", Addr: "x:2", Ready: true}})
 	ctx := context.Background()
 	busy, _ := r.Acquire(ctx, keyB)
 	defer busy.Done()
@@ -229,11 +244,11 @@ func TestMakeRoomPrefersIdleReplicas(t *testing.T) {
 func TestNewPodRoles(t *testing.T) {
 	m := testModel("a", 2)
 	m.Spec.Template.Spec.NodeSelector = map[string]string{"x": "y"}
-	b := newPod(m, v1alpha1.RoleBuild, "0123456789", "")
-	if b.Name != "a-01234567-auid" || b.Annotations[annotationKeepImage] != "true" || b.Annotations[annotationRestoreFrom] != "" || b.Spec.NodeName != "n1" || b.Spec.NodeSelector != nil {
+	b := newPod(m, v1alpha1.RoleBuild, "0123456789", "", "n1")
+	if !strings.HasPrefix(b.Name, "a-01234567-auid-") || b.Annotations[annotationKeepImage] != "true" || b.Annotations[annotationRestoreFrom] != "" || b.Spec.NodeName != "n1" || b.Spec.NodeSelector != nil {
 		t.Fatalf("build pod %+v", b.ObjectMeta)
 	}
-	s := newPod(m, v1alpha1.RoleStandby, "0123456789", "a-01234567-auid")
+	s := newPod(m, v1alpha1.RoleStandby, "0123456789", "a-01234567-auid", "n1")
 	if s.Annotations[annotationStandby] != "true" || s.Annotations[annotationRestoreFrom] != "a-01234567-auid" || len(s.Spec.ReadinessGates) != 1 {
 		t.Fatalf("standby pod %+v %+v", s.ObjectMeta, s.Spec.ReadinessGates)
 	}
@@ -242,6 +257,14 @@ func TestNewPodRoles(t *testing.T) {
 	}
 	if templateHash(m) == templateHash(testModel("a", 1)) {
 		t.Fatal("the hash ignores the template")
+	}
+	other := testModel("a", 2)
+	other.Spec.NodeName = "n2"
+	if templateHash(testModel("a", 2)) != templateHash(other) {
+		t.Fatal("the hash depends on the node")
+	}
+	if buildPodName(m, "0123456789", "n1") == buildPodName(m, "0123456789", "n2") {
+		t.Fatal("build pods of two nodes have the same name")
 	}
 }
 
@@ -291,19 +314,20 @@ func TestControllerAdoptsAWrittenImage(t *testing.T) {
 	hash := m.Status.TemplateHash
 	m.Status = v1alpha1.ModelStatus{}
 	node := &v1alpha1.GPUNode{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Status: v1alpha1.GPUNodeStatus{
-		Images: []v1alpha1.DiskImage{{Namespace: "ml", Pod: buildPodName(m, hash), Container: "vllm", SizeBytes: 1, Kept: true}},
+		Images: []v1alpha1.DiskImage{{Namespace: "ml", Pod: buildPodName(m, hash, "n1"), Container: "vllm", SizeBytes: 1, Kept: true}},
 	}}
-	c := &Controller{Client: newClient(t, m, node), Log: quiet(), failed: map[types.NamespacedName]*buildFailure{}}
-	if !c.adoptImage(context.Background(), m, hash) {
+	c := &Controller{Client: newClient(t, m, node), Log: quiet(), failed: map[buildKey]*buildFailure{}}
+	ns := &v1alpha1.ModelNode{Name: "n1"}
+	if !c.adoptImage(context.Background(), m, hash, ns) {
 		t.Fatal("the written image was not taken over")
 	}
-	if m.Status.Image != buildPodName(m, hash) || m.Status.Phase != v1alpha1.ModelReady {
-		t.Fatalf("status %+v", m.Status)
+	if ns.Image != buildPodName(m, hash, "n1") || ns.Phase != v1alpha1.ModelReady || ns.TemplateHash != hash {
+		t.Fatalf("node status %+v", ns)
 	}
 	// An image of another template is not taken.
 	m2 := testModel("a", 2)
 	m2.Status = v1alpha1.ModelStatus{}
-	if c.adoptImage(context.Background(), m2, templateHash(m2)) {
+	if c.adoptImage(context.Background(), m2, templateHash(m2), &v1alpha1.ModelNode{Name: "n1"}) {
 		t.Fatal("an image of another template was taken over")
 	}
 }
@@ -313,11 +337,11 @@ func TestBuildPodNamesDifferPerModel(t *testing.T) {
 	a, b := testModel("llm", 1), testModel("llm", 1)
 	b.UID = "other-uid"
 	h := templateHash(a)
-	if buildPodName(a, h) == buildPodName(b, h) {
-		t.Fatalf("both models build %s", buildPodName(a, h))
+	if buildPodName(a, h, "n1") == buildPodName(b, h, "n1") {
+		t.Fatalf("both models build %s", buildPodName(a, h, "n1"))
 	}
 	long := testModel(strings.Repeat("x", 63), 1)
-	if n := buildPodName(long, h); len(n) > 63 {
+	if n := buildPodName(long, h, "n1"); len(n) > 63 {
 		t.Fatalf("name %q longer than 63", n)
 	}
 }
@@ -347,8 +371,8 @@ func TestWantStandby(t *testing.T) {
 		{plan: 0, min: 1, max: 0, want: 1},
 		{plan: 1, min: 0, max: 2, want: 1},
 	} {
-		m.Status.Plan.Standby, m.Spec.MinStandby, m.Spec.MaxStandby = c.plan, c.min, c.max
-		if got := wantStandby(m); got != c.want {
+		m.Status.Nodes[0].Plan.Standby, m.Spec.MinStandby, m.Spec.MaxStandby = c.plan, c.min, c.max
+		if got := wantStandby(m, "n1"); got != c.want {
 			t.Errorf("plan %d min %d max %d: %d, want %d", c.plan, c.min, c.max, got, c.want)
 		}
 	}

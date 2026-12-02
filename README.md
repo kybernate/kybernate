@@ -169,11 +169,10 @@ For contributors: [Development](docs/development.md) covers the repository layou
 ## Known limits
 
 - Kybernate checkpoints quiescent inference servers. The gateway drains a replica before it ends it for another model and waits for an idle server before it writes an image; a suspend set through a `GPUWorkload` does not wait for running requests.
-- A checkpoint resumes only on GPUs of the same chip type with enough VRAM, and on a node with a matching runtime profile: kernel, NVIDIA driver, CRIU and runc.
+- A checkpoint resumes only on GPUs of the same chip with enough VRAM, on a CPU with the same features, and on a node with a matching runtime profile: kernel, NVIDIA driver, CRIU and runc. That is why every node builds its own images of a model.
 - Tensor parallelism across nodes (NCCL over InfiniBand/RoCE) cannot be checkpointed, because CRIU does not support RDMA resources. Replicas on different nodes are not affected.
 - Containers must not use active `io_uring` mappings, CRIU cannot dump them.
-- Images live on the disk of the node that wrote them. Distributing them between nodes comes with the checkpoint registry.
-- A model runs on the one node of its image. Scheduling models across nodes comes with cluster scheduling.
+- Images live on the disk of the node that wrote them and are not copied between nodes.
 
 ## Roadmap
 

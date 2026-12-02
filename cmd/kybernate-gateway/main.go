@@ -46,6 +46,7 @@ func main() {
 		leaderElection                 bool
 		leaderNamespace                string
 		debug                          bool
+		maxBuilds                      int
 	)
 	flag.StringVar(&listen, "listen", ":8080", "address of the OpenAI-compatible API")
 	flag.StringVar(&metricsAddr, "metrics-listen", ":9090", "address of the Prometheus metrics")
@@ -55,6 +56,7 @@ func main() {
 	flag.DurationVar(&planInterval, "plan-interval", time.Minute, "interval of the standby planner")
 	flag.DurationVar(&drainTimeout, "drain-timeout", 10*time.Minute, "how long a replica may finish its requests before it ends for another model")
 	flag.DurationVar(&readyTimeout, "ready-timeout", 15*time.Minute, "how long a replica may take to become ready")
+	flag.IntVar(&maxBuilds, "max-builds", 2, "builds of model images that run at the same time in the cluster; 0 means no limit")
 	flag.BoolVar(&leaderElection, "leader-elect", true, "run only one active gateway at a time")
 	flag.StringVar(&leaderNamespace, "leader-election-namespace", "", "namespace of the leader election lease (default: the gateway's)")
 	flag.BoolVar(&debug, "debug", false, "log debug messages")
@@ -76,7 +78,7 @@ func main() {
 	if err := run(log, options{
 		listen: listen, metrics: metricsAddr, probe: probeAddr, maxBody: maxBody, budget: budget, budgetPercent: budgetPercent,
 		planInterval: planInterval, drainTimeout: drainTimeout, readyTimeout: readyTimeout,
-		leaderElection: leaderElection, leaderNamespace: leaderNamespace,
+		leaderElection: leaderElection, leaderNamespace: leaderNamespace, maxBuilds: maxBuilds,
 	}); err != nil {
 		log.Error("the gateway failed", "error", err)
 		os.Exit(1)
@@ -91,6 +93,7 @@ type options struct {
 	readyTimeout               time.Duration
 	leaderElection             bool
 	leaderNamespace            string
+	maxBuilds                  int
 }
 
 func run(log *slog.Logger, o options) error {
@@ -132,7 +135,7 @@ func run(log *slog.Logger, o options) error {
 	router := gateway.NewRouter()
 	act := &gateway.Activator{
 		Client: mgr.GetClient(), Router: router, Log: log.With("component", "activator"), Metrics: metrics,
-		DrainTimeout: o.drainTimeout, ReadyTimeout: o.readyTimeout,
+		DrainTimeout: o.drainTimeout, ReadyTimeout: o.readyTimeout, MaxBuilds: o.maxBuilds,
 	}
 	ctl := &gateway.Controller{
 		Client: mgr.GetClient(), Router: router, Activator: act, Log: log.With("component", "controller"),

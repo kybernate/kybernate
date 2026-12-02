@@ -167,6 +167,9 @@ gateway:
   drainTimeout: 10m
   # How long a replica may take to become ready.
   readyTimeout: 15m
+  # Builds of model images that run at the same time in the cluster, so that
+  # downloads and disks are not all busy at once; 0 means no limit.
+  maxBuilds: 2
   nodeSelector: {}
   tolerations: []
   resources:

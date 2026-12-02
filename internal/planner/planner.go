@@ -1,5 +1,6 @@
 // Package planner decides how many standbys of each model a node keeps in
-// host memory and which model images it keeps in the page cache.
+// host memory and which model images it keeps in the page cache. A model on
+// several nodes is planned on each of them with its share, see Model.Nodes.
 //
 // A standby resumes onto GPUs in seconds. Without one, a replica is restored
 // from the image, faster when the image files are in the page cache than
@@ -57,6 +58,12 @@ type Model struct {
 	// HasImage reports that the model has an image; without one nothing can
 	// be planned.
 	HasImage bool
+	// Nodes is the number of nodes with an image of the model, and Rank the
+	// place of this node among them, from 0. The standbys of a model count
+	// on all its nodes: the k-th standby of this node is the
+	// ((k-1)·Nodes+Rank+1)-th of the model, and the node gets its share of
+	// the restores from the image. 0 means one node.
+	Nodes, Rank int
 	// Current is the plan in effect and Since when it last changed.
 	Current Plan
 	Since   time.Time
@@ -144,6 +151,12 @@ func (m *Model) fallback(cache bool) float64 {
 	return m.DiskSeconds
 }
 
+func (m *Model) nodes() int { return max(m.Nodes, 1) }
+
+// global is the place of the k-th standby of this node among all standbys
+// of the model.
+func (m *Model) global(k int) int { return (k-1)*m.nodes() + m.Rank + 1 }
+
 // standbyValue is the value of the k-th standby, given whether the image is
 // cached.
 func (m *Model) standbyValue(k int, cache bool) float64 {
@@ -151,21 +164,24 @@ func (m *Model) standbyValue(k int, cache bool) float64 {
 	if saved <= 0 {
 		return 0
 	}
-	return m.DemandRate * m.atLeast(k) * m.served(k) * saved * m.Priority
+	g := m.global(k)
+	return m.DemandRate * m.atLeast(g) * m.served(g) * saved * m.Priority
 }
 
-// cacheValue is the value of the cached image when the model has the given
-// standbys: every replica beyond them restores from the image.
+// cacheValue is the value of the cached image when the node has the given
+// standbys: every replica beyond the standbys of all nodes restores from an
+// image, and this node takes its share of them.
 func (m *Model) cacheValue(standby int) float64 {
 	saved := m.DiskSeconds - m.CachedSeconds
 	if saved <= 0 {
 		return 0
 	}
 	v := 0.0
-	for k := standby + 1; k <= max(standby+1, len(m.RampUp)); k++ {
+	from := standby*m.nodes() + 1
+	for k := from; k <= max(from, len(m.RampUp)); k++ {
 		v += m.atLeast(k) * m.served(k)
 	}
-	return m.DemandRate * v * saved * m.Priority
+	return m.DemandRate * v * saved * m.Priority / float64(m.nodes())
 }
 
 // state is a plan of all models with its cost.

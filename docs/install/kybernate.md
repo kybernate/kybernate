@@ -505,12 +505,13 @@ spec:
 
 The gateway serves an OpenAI-compatible API for all models of the cluster and starts their replicas when requests arrive. A model is a `Model` resource with the pod of its inference server. The gateway:
 
-1. builds the model's image: it starts the pod once, warms it up and writes it to disk, as `kybernate-build` does;
-2. keeps standbys of the model in host memory, as many as its planner decides;
-3. answers a request for a model without a ready replica by resuming a standby, or by restoring the image if there is none. When the GPUs are taken, it first drains and ends idle replicas of other models;
-4. ends replicas that had no request for `idleAfter`.
+1. builds the model's image on each node that needs one: it starts the pod once on that node, warms it up and writes it to the node's disk, as `kybernate-build` does. Every node builds its own image, because an image restores only on the node it was written on;
+2. keeps standbys of the model in host memory, as many as its planner decides, spread over the nodes with an image;
+3. answers a request for a model without a ready replica by choosing a node, then resuming a standby there, or restoring the node's image if there is none. When the GPUs of that node are taken, it first drains and ends idle replicas of other models;
+4. starts further replicas on the same or other nodes while the replicas are busy, up to `maxReplicas`;
+5. ends replicas that had no request for `idleAfter`.
 
-Replicas of a model are stateless: they are ended, not written anywhere, and start again from the same image. Workloads whose state must survive use suspend and resume as described above.
+Replicas of a model are stateless: they are ended, not written anywhere, and start again from an image. Workloads whose state must survive use suspend and resume as described above.
 
 ### Enable
 
@@ -536,10 +537,12 @@ metadata:
   name: qwen
   namespace: ml
 spec:
-  nodeName: gpu-node-1            # the node of the model's image and replicas
+  placement:
+    nodeNames: [gpu-node-1, gpu-node-2]   # or nodeSelector, or nodeName for one node
+    images: OnDemand              # or Everywhere
   port: 8000                      # HTTP port of the server
   servedNames: ["Qwen/Qwen3-8B"]  # more names for the field model
-  maxReplicas: 1
+  maxReplicas: 2
   maxStandby: 2
   idleAfter: 5m
   build:
@@ -564,41 +567,53 @@ spec:
 
 - The server must serve the model's name and every name in `servedNames`, because the gateway forwards requests unchanged.
 - The gateway serves the names of all models of the cluster. When models in different namespaces have the same name, the oldest model gets the requests for it; the others report the conflict in `status.message` and keep their other names.
-- The gateway adds its labels, the annotations of section 6 and the readiness gate `kybernate.io/gpu-ready` to the pods and pins them to `nodeName`. The pods belong to the model and are deleted with it.
+- The gateway adds its labels, the annotations of section 6 and the readiness gate `kybernate.io/gpu-ready` to the pods and pins each pod to the node it chose. `nodeSelector` and `affinity` of the template are dropped; use `placement`. The pods belong to the model and are deleted with it.
 - The template follows the rules of the disk tier: CRIU must support the server, and its internal sockets must use the loopback interface.
-- `kubectl get models -A` shows the phase, the ready replicas, the standbys and the planned standbys. `status.pods` lists the pods with their roles `Build`, `Standby` and `Replica`, `status.lastActivation` the last start on demand with its source and duration.
-- Changing the template builds a new image. Until it is ready, replicas start from the previous one. The old image stays on the node; delete it by hand.
+- `kubectl get models -A` shows the phase, the nodes, the ready replicas and the standbys. `status.nodes` has an entry per node with the phase of its image, the image, its replicas, standbys and plan. `status.pods` lists the pods with their node and their roles `Build`, `Standby` and `Replica`, `status.lastActivation` the last start on demand with its node, source and duration.
+- Changing the template builds a new image on every node that has one. Until a node's new image is ready, replicas there start from its previous one. The node agent deletes the old image, see [Kept images](#kept-images).
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `maxReplicas` | 1 | Running replicas at most. A replica with `requestsPerReplica` requests in flight starts another one. |
+| `nodeName` | | Short for `placement.nodeNames` with one node. |
+| `placement.nodeNames`, `placement.nodeSelector` | all nodes | The nodes the model may run on. Without both and without `nodeName`, every node whose Kybernate pool has enough GPUs for a replica. |
+| `placement.images` | OnDemand | `OnDemand` builds on one node first and on another node only when a replica is needed and no node with an image has room. `Everywhere` builds on every node of the placement ahead of time. |
+| `placement.maxReplicasPerNode` | 0 | Replicas on one node at most; 0 means no limit. |
+| `maxReplicas` | 1 | Running replicas at most, on all nodes together. A replica with `requestsPerReplica` requests in flight starts another one. |
 | `requestsPerReplica` | 8 | Concurrent requests one replica serves well. |
-| `minStandby`, `maxStandby` | 0, 2 | Bounds of the standbys the planner keeps. |
+| `minStandby`, `maxStandby` | 0, 2 | Bounds of the standbys the planner keeps, on all nodes together. |
 | `priority` | 1 | Weight of the model in the planner; 0 keeps only `minStandby`. |
 | `idleAfter` | 5m | A replica without requests for this long ends. |
 | `maxQueue` | 100 | Requests that wait for a replica; more get 429. |
 | `queueTimeout` | 10m | How long a request waits for a replica before it gets 503. |
 | `build.disabled` | false | Write the image without a warm-up, for servers without the OpenAI chat API. |
 
+### Nodes and images
+
+A node of the placement takes new pods of the model unless it is cordoned, not ready, has fewer pool GPUs than a replica needs, offers no Kybernate leases, or has a `NoSchedule` or `NoExecute` taint that the template does not tolerate. `status.nodes` then shows the node as `Unavailable` with the reason; its image stays for later, and its running replicas end as usual when idle.
+
+Every node builds its own image of the model. An image holds the processes of the server with their memory, their GPU state and the mounts of the container; it restores only on a node with the same GPU chip, the same CPU features, the same kernel, driver and runtime, and the same host paths. Building on each node keeps those questions out of the way. The price is a build per node: with `images: OnDemand`, the first node builds when the model is created, a further one when no node with an image has room for a replica; with `images: Everywhere`, all available nodes build ahead of time. `gateway.maxBuilds` limits the builds that run at the same time in the cluster, so that downloads of the weights and the disks are not all busy at once; `status.stats.buildSeconds` is the mean time of a build.
+
 ### How a request finds a replica
 
-The gateway sends a request to the ready replica with the fewest requests in flight. Without a ready replica the request waits in the model's queue, and all waiting requests share one start:
+The gateway sends a request to the ready replica with the fewest requests in flight, on any node. Without a ready replica the request waits in the model's queue, and all waiting requests share one start:
 
-1. **GPUs:** if the node has too few free pool GPUs, the gateway ends replicas of other models: idle ones first, the least recently used first. Busy replicas are drained: they get no new request, their running requests and streams finish, and then their pod ends, after `gateway.drainTimeout` at the latest. A model keeps its replica while requests wait for it. Running pods that are not replicas of a model are never ended.
-2. **Start:** a standby resumes on the free GPUs, which takes seconds. Without a standby, a new pod restores the image, faster when the image is in the page cache.
-3. **Further replicas:** when the replicas are busy, more start, one after the other, up to `maxReplicas`. Each node does one start at a time, first replicas before further ones, then builds and standbys, because parallel resumes share the bandwidth of the host memory.
+1. **Node:** the gateway estimates for each node with an image the time to a ready replica: from a standby on that node, from the image in its page cache or from disk, plus the starts already queued on the node, plus a few seconds for every replica of another model that must end. Nodes within ten percent of the fastest count as equal; of those, the one with fewer replicas of the model wins, so that a model spreads over its nodes. A node where a start failed is left out for a while. If no node with an image has room, the gateway builds the image on another node of the placement.
+2. **GPUs:** if the chosen node has too few free pool GPUs, the gateway ends replicas of other models: idle ones first, the least recently used first. Busy replicas are drained: they get no new request, their running requests and streams finish, and then their pod ends, after `gateway.drainTimeout` at the latest. A model keeps its replica while requests wait for it. Running pods that are not replicas of a model are never ended.
+3. **Start:** a standby resumes on the free GPUs, which takes seconds. Without a standby, a new pod restores the node's image, faster when the image is in the page cache.
+4. **Further replicas:** when the replicas are busy, more start, one after the other, up to `maxReplicas`, each on the node chosen as above. Each node does one start at a time, first replicas before further ones, then builds and standbys, because parallel resumes share the bandwidth of the host memory; different nodes start in parallel.
 
 ### The standby planner
 
-Every minute the planner decides per node how many standbys each model keeps and which images stay in the page cache. It learns from the requests: their rate, how often a model needs another replica (a demand event), a profile over the hours of the week, how many replicas a model needed in the minute after a start, and the measured start times from standbys, from cached images and from disk. These statistics are in `status.stats` of the model, written at most once a minute, so that they survive a restart of the gateway; single requests are only counted in the metrics.
+Every minute the planner decides per node how many standbys each model keeps and which images stay in the page cache. A model with images on several nodes counts its standbys on all of them together: the first standby on the first node, the second on the second node, and so on, each valued as that standby of the model; `minStandby` and `maxStandby` are shared out over the nodes the same way. It learns from the requests: their rate, how often a model needs another replica (a demand event), a profile over the hours of the week, how many replicas a model needed in the minute after a start, and the measured start times from standbys, from cached images and from disk. These statistics are in `status.stats` of the model, written at most once a minute, so that they survive a restart of the gateway; single requests are only counted in the metrics.
 
 The value of the k-th standby of a model is the waiting time it saves per hour: the expected demand events, times the share of them that need at least k replicas, times the requests the k-th replica serves in its first minute, times the time a standby saves against the image. The expected demand is the larger of the recent rate and the weekly profile of the coming hour, so that a known morning rush is prepared for before it starts. A cached image saves the difference between disk and page cache for every start that finds no standby. The planner fills the node's host memory budget by value per byte. The budget is `nodeAgent.leases.ramBudget` of the node, less the host memory of other suspended workloads, or `gateway.defaultRamBudget`, as a share of the node's host memory if given in percent. A model in frequent demand with large peaks gets several standbys, a rarely used one memory only when the others have what saves them time.
 
-To keep things calm, it changes at most one thing per node and minute, and a standby or cached image gives way to another only when that is worth at least 1.5 times as much per byte and the existing one is ten minutes old. `status.plan` of a model shows the plan and its reason. Used standbys are refilled from the image in the background, one after the other.
+To keep things calm, it changes at most one thing per node and minute, and a standby or cached image gives way to another only when that is worth at least 1.5 times as much per byte and the existing one is ten minutes old. `status.nodes[].plan` of a model shows the plan per node and its reason. Used standbys are refilled from the image in the background, one after the other.
 
 ### Limitations
 
-- A model runs on one node, the node of its image. Scheduling models across nodes follows in a later phase.
+- Images are not copied between nodes; each node builds its own. A replica on a node without an image waits for that node's build.
+- The start times in `status.stats` are means over all nodes of a model. On nodes of very different speed the choice of the node is less precise.
 - The gateway keeps its routing state in memory and runs as one replica. While it restarts, requests fail; waiting requests are lost.
 - The planner estimates the host memory of a standby from the size of the image.
 - The node agent deletes the images of deleted models and older templates, see [Kept images](#kept-images).

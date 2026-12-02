@@ -174,8 +174,8 @@ answers() { ask "$1" | grep -q "\"$1 pid .* memory ok\""; }
 echo "--- T01 the gateway builds an image of each model"
 expect "model a has its image" 900 bash -c "[[ \$($KUBECTL -n $NS get model $A -o jsonpath='{.status.phase}') == Ready ]]"
 expect "model b has its image" 900 bash -c "[[ \$($KUBECTL -n $NS get model $B -o jsonpath='{.status.phase}') == Ready ]]"
-IMG_A=$(jp -n "$NS" model "$A" -o jsonpath='{.status.image}')
-IMG_B=$(jp -n "$NS" model "$B" -o jsonpath='{.status.image}')
+IMG_A=$(jp -n "$NS" model "$A" -o jsonpath='{.status.nodes[0].image}')
+IMG_B=$(jp -n "$NS" model "$B" -o jsonpath='{.status.nodes[0].image}')
 expect "both images are on the node and the build pods are gone" 120 bash -c "
 	imgs=\$($KUBECTL get gpunode $NODE -o jsonpath='{range .status.images[?(@.namespace==\"$NS\")]}{.pod} {end}')
 	[[ \$imgs == *$IMG_A* && \$imgs == *$IMG_B* ]] &&

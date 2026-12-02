@@ -18,13 +18,16 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
+	"github.com/kybernate/kybernate/internal/scheduler"
 )
 
-// Activator starts replicas on demand. Every node has one worker that does
-// one thing after the other: the first replica of a model with waiting
-// requests comes first, then further replicas of busy models, then builds,
-// then refilling standbys. Doing one at a time keeps each resume fast,
-// because parallel resumes share the bandwidth of host memory.
+// Activator starts replicas on demand. Schedule picks the node for a
+// replica, see package scheduler. Every node has one worker that does one
+// thing after the other: the first replica of a model with waiting requests
+// comes first, then further replicas of busy models, then builds, then
+// refilling standbys. Doing one at a time keeps each resume fast, because
+// parallel resumes share the bandwidth of host memory; the workers of
+// different nodes run in parallel.
 type Activator struct {
 	Client client.Client
 	Router *Router
@@ -39,15 +42,22 @@ type Activator struct {
 	// ReadyTimeout is how long a replica may take to become ready, 15
 	// minutes by default.
 	ReadyTimeout time.Duration
+	// MaxBuilds limits the builds that run at the same time in the cluster;
+	// 0 means no limit.
+	MaxBuilds int
 	// OnDone is called after every task, so that the controller looks at the
 	// model again.
 	OnDone func(key types.NamespacedName)
 
-	mu       sync.Mutex
-	starting map[string]bool // pods whose start runs, namespace/name
-	nodes    map[string]*nodeQueue
-	pending  map[taskKey]bool
-	failures map[taskKey]*failure
+	mu         sync.Mutex
+	starting   map[string]bool // pods whose start runs, namespace/name
+	nodes      map[string]*nodeQueue
+	pending    map[taskKey]bool
+	failures   map[taskKey]*failure
+	active     map[types.NamespacedName]bool // models whose replica starts
+	scheduling map[types.NamespacedName]bool
+	noRoom     map[types.NamespacedName]bool
+	wantBuilds map[buildKey]bool
 }
 
 // failure is the backoff of a model after failed tasks.
@@ -147,22 +157,27 @@ func (k taskKind) String() string {
 type taskKey struct {
 	model types.NamespacedName
 	kind  taskKind
+	node  string
 }
+
+func (k taskKind) activation() bool { return k == taskFirst || k == taskMore }
 
 type nodeQueue struct {
-	wake  chan struct{}
-	tasks []taskKey
+	wake    chan struct{}
+	tasks   []taskKey
+	running *taskKey
 }
 
-// Enqueue asks for work on the model's node. Duplicate requests are merged.
+// Enqueue asks for work on a node. Duplicate requests are merged; a start of
+// a model waits on one node only.
 func (a *Activator) Enqueue(ctx context.Context, node string, key types.NamespacedName, kind taskKind) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.nodes == nil {
 		a.nodes, a.pending = map[string]*nodeQueue{}, map[taskKey]bool{}
 	}
-	tk := taskKey{key, kind}
-	if a.pending[tk] {
+	tk := taskKey{key, kind, node}
+	if a.pending[tk] || (kind.activation() && a.pendingStart(key, kind)) {
 		return
 	}
 	q, ok := a.nodes[node]
@@ -179,9 +194,42 @@ func (a *Activator) Enqueue(ctx context.Context, node string, key types.Namespac
 	}
 }
 
+// pendingStart reports whether a start of the kind waits on any node.
+// Callers hold a.mu.
+func (a *Activator) pendingStart(key types.NamespacedName, kind taskKind) bool {
+	for tk := range a.pending {
+		if tk.model == key && tk.kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// queued is the number of starts and builds that wait on the node's worker
+// or run there.
+func (a *Activator) queued(node string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	q := a.nodes[node]
+	if q == nil {
+		return 0
+	}
+	n := 0
+	for _, t := range q.tasks {
+		if t.kind <= taskBuild {
+			n++
+		}
+	}
+	if q.running != nil && q.running.kind <= taskBuild {
+		n++
+	}
+	return n
+}
+
 func (a *Activator) next(q *nodeQueue) (taskKey, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	q.running = nil
 	if len(q.tasks) == 0 {
 		return taskKey{}, false
 	}
@@ -194,6 +242,7 @@ func (a *Activator) next(q *nodeQueue) (taskKey, bool) {
 	t := q.tasks[best]
 	q.tasks = slices.Delete(q.tasks, best, best+1)
 	delete(a.pending, t)
+	q.running = &t
 	return t, true
 }
 
@@ -239,6 +288,178 @@ func (a *Activator) work(ctx context.Context, node string, q *nodeQueue) {
 	}
 }
 
+// Schedule picks the node for a replica of the model and queues the start
+// there, or marks a node for a build when no node with an image has room.
+// It does nothing while a start of the model waits or runs.
+func (a *Activator) Schedule(ctx context.Context, key types.NamespacedName, kind taskKind) {
+	a.mu.Lock()
+	if a.scheduling == nil {
+		a.scheduling = map[types.NamespacedName]bool{}
+	}
+	if a.scheduling[key] || a.active[key] || a.pendingStart(key, taskFirst) || a.pendingStart(key, taskMore) {
+		a.mu.Unlock()
+		return
+	}
+	a.scheduling[key] = true
+	a.mu.Unlock()
+	go func() {
+		defer func() {
+			a.mu.Lock()
+			delete(a.scheduling, key)
+			a.mu.Unlock()
+		}()
+		if need, _ := a.Router.NeedsReplica(key); !need {
+			return
+		}
+		choices, err := a.place(ctx, key, kind)
+		if err != nil {
+			if ctx.Err() == nil && !apierrors.IsNotFound(err) {
+				a.Log.Warn("placing a replica failed", "model", key.String(), "error", err)
+			}
+			return
+		}
+		a.mu.Lock()
+		if a.noRoom == nil {
+			a.noRoom = map[types.NamespacedName]bool{}
+		}
+		a.noRoom[key] = len(choices) == 0
+		a.mu.Unlock()
+		if len(choices) == 0 {
+			return
+		}
+		c := choices[0]
+		if c.Action == scheduler.Build {
+			a.Log.Info("building the image on another node, no node with an image has room", "model", key.String(), "node", c.Node)
+			a.mu.Lock()
+			if a.wantBuilds == nil {
+				a.wantBuilds = map[buildKey]bool{}
+			}
+			a.wantBuilds[buildKey{key, c.Node}] = true
+			a.mu.Unlock()
+			if a.OnDone != nil {
+				a.OnDone(key)
+			}
+			return
+		}
+		a.Enqueue(ctx, c.Node, key, kind)
+	}()
+}
+
+// NoRoom reports that the last placement of the model found no node with
+// room for a replica.
+func (a *Activator) NoRoom(key types.NamespacedName) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.noRoom[key]
+}
+
+// BuildWanted reports that the scheduler chose the node for a build of the
+// model.
+func (a *Activator) BuildWanted(key types.NamespacedName, node string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.wantBuilds[buildKey{key, node}]
+}
+
+// BuildDone forgets the build the scheduler asked for on the node.
+func (a *Activator) BuildDone(key types.NamespacedName, node string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.wantBuilds, buildKey{key, node})
+}
+
+// place collects what the scheduler needs to know about the nodes of the
+// model and returns its choices.
+func (a *Activator) place(ctx context.Context, key types.NamespacedName, kind taskKind) ([]scheduler.Choice, error) {
+	m, pods, err := a.modelPods(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	nodes, err := placement(ctx, a.Client, m)
+	if err != nil {
+		return nil, err
+	}
+	ws := &v1alpha1.GPUWorkloadList{}
+	if err := a.Client.List(ctx, ws, client.InNamespace(m.Namespace)); err != nil {
+		return nil, err
+	}
+	suspended := map[string]bool{}
+	for _, w := range ws.Items {
+		suspended[w.Name] = w.Status.Phase == v1alpha1.PhaseSuspended
+	}
+	hash := templateHash(m)
+	building := map[string]bool{}
+	replicas := map[string]int{}
+	standby := map[string]bool{}
+	for i := range pods {
+		p := &pods[i]
+		if podGone(p) {
+			continue
+		}
+		switch roleOf(p) {
+		case v1alpha1.RoleBuild:
+			building[p.Spec.NodeName] = p.Labels[LabelTemplateHash] == hash || building[p.Spec.NodeName]
+		case v1alpha1.RoleReplica:
+			replicas[p.Spec.NodeName]++
+		case v1alpha1.RoleStandby:
+			if ns := nodeStatus(m, p.Spec.NodeName); ns != nil && p.Labels[LabelTemplateHash] == ns.TemplateHash && suspended[p.Name] {
+				standby[p.Spec.NodeName] = true
+			}
+		}
+	}
+	count := int(gpuCount(&m.Spec.Template))
+	first := kind == taskFirst
+	in := scheduler.Input{GPUs: count, AllowBuild: m.Spec.Placement.Images != v1alpha1.ImagesEverywhere && len(building) == 0}
+	a.Router.withStats(key, func(s *stats) {
+		in.Times.Standby, in.Times.Cache, in.Times.Disk = s.times()
+		in.Times.Build = s.build
+	})
+	for _, n := range nodes {
+		if n.Unavailable != "" {
+			continue
+		}
+		img, ready := readyOn(m, n.Name)
+		free, err := a.freeGPUs(ctx, n.Name)
+		if err != nil {
+			continue
+		}
+		sn := scheduler.Node{
+			Name: n.Name, Ready: ready, Building: building[n.Name], Standby: standby[n.Name],
+			Queued: a.queued(n.Name), FreeGPUs: free,
+			Replicas: replicas[n.Name], MaxReplicas: int(m.Spec.Placement.MaxReplicasPerNode),
+			BackingOff: a.backingOff(taskKey{key, kind, n.Name}),
+		}
+		if ready && !sn.Standby {
+			sn.Cached = a.imageCached(ctx, n.Name, m.Namespace, img)
+		}
+		if free < count {
+			vs, err := a.victims(ctx, n.Name, key, first)
+			if err == nil {
+				got := free
+				for _, v := range vs {
+					if got >= count {
+						break
+					}
+					got += v.gpus
+					sn.FreeableGPUs += v.gpus
+					sn.EvictSeconds += evictSeconds(v)
+				}
+			}
+		}
+		in.Nodes = append(in.Nodes, sn)
+	}
+	return scheduler.Place(in), nil
+}
+
+// evictSeconds is the cost of ending a replica for another model: a few
+// seconds for an idle one, more for one that must finish its requests.
+func evictSeconds(v victim) float64 {
+	if v.inflight > 0 {
+		return 30
+	}
+	return 3
+}
+
 var (
 	errNothingToDo = errors.New("nothing to do")
 	// errPodDeleted means the pod of a task was deleted, by the controller
@@ -266,34 +487,56 @@ func (a *Activator) modelPods(ctx context.Context, key types.NamespacedName) (*v
 	return m, pods.Items, nil
 }
 
-// activate starts a replica of the model: from a standby if there is one,
-// otherwise from the image. For the first replica it ends idle replicas of
-// other models if their GPUs are needed.
+// activate starts a replica of the model on the node: from a standby if
+// there is one, otherwise from the node's image. For the first replica it
+// ends idle replicas of other models if their GPUs are needed.
 func (a *Activator) activate(ctx context.Context, node string, key types.NamespacedName, first bool) error {
 	need, none := a.Router.NeedsReplica(key)
 	if !need || none != first {
 		return errNothingToDo
 	}
+	a.mu.Lock()
+	if a.active == nil {
+		a.active = map[types.NamespacedName]bool{}
+	}
+	if a.active[key] {
+		a.mu.Unlock()
+		return errNothingToDo
+	}
+	a.active[key] = true
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		delete(a.active, key)
+		a.mu.Unlock()
+	}()
 	m, pods, err := a.modelPods(ctx, key)
 	if err != nil {
 		return err
 	}
-	if m.Status.Image == "" || m.Status.Phase != v1alpha1.ModelReady {
+	image, ok := readyOn(m, node)
+	if !ok {
 		return errNothingToDo // the build comes first; waiting requests are woken by the image
 	}
-	starting := 0
-	replicas := 0
+	hash := nodeStatus(m, node).TemplateHash
+	starting, replicas, here := 0, 0, 0
 	for i := range pods {
 		p := &pods[i]
 		if podGone(p) || roleOf(p) != v1alpha1.RoleReplica {
 			continue
 		}
 		replicas++
+		if p.Spec.NodeName == node {
+			here++
+		}
 		if !podReady(p) {
 			starting++
 		}
 	}
 	if starting > 0 || replicas >= int(max(m.Spec.MaxReplicas, 1)) {
+		return errNothingToDo
+	}
+	if lim := int(m.Spec.Placement.MaxReplicasPerNode); lim > 0 && here >= lim {
 		return errNothingToDo
 	}
 	start := time.Now()
@@ -308,7 +551,7 @@ func (a *Activator) activate(ctx context.Context, node string, key types.Namespa
 	var standby *corev1.Pod
 	for i := range pods {
 		p := &pods[i]
-		if roleOf(p) != v1alpha1.RoleStandby || podGone(p) || p.Labels[LabelTemplateHash] != m.Status.TemplateHash {
+		if roleOf(p) != v1alpha1.RoleStandby || podGone(p) || p.Spec.NodeName != node || p.Labels[LabelTemplateHash] != hash {
 			continue
 		}
 		w := &v1alpha1.GPUWorkload{}
@@ -335,29 +578,29 @@ func (a *Activator) activate(ctx context.Context, node string, key types.Namespa
 		}
 	} else {
 		source = v1alpha1.SourceImage
-		cached = a.imageCached(ctx, node, m)
+		cached = a.imageCached(ctx, node, m.Namespace, image)
 		// Ended replicas count against the node's slots until their pods
 		// are gone; the kubelet would reject the new pod before.
 		if err := a.waitSlots(ctx, node, int64(count)); err != nil {
 			return err
 		}
-		pod = newPod(m, v1alpha1.RoleReplica, m.Status.TemplateHash, m.Status.Image)
+		pod = newPod(m, v1alpha1.RoleReplica, hash, image, node)
 		if err := retry.OnError(apiBackoff, transient, func() error { return a.Client.Create(ctx, pod) }); err != nil && !apierrors.IsAlreadyExists(err) {
 			return fmt.Errorf("creating a replica from the image: %w", err)
 		}
 	}
-	a.Log.Info("starting a replica", "model", key.String(), "pod", pod.Name, "source", source, "first", first, "evicted", evicted)
+	a.Log.Info("starting a replica", "model", key.String(), "node", node, "pod", pod.Name, "source", source, "first", first, "evicted", evicted)
 	a.markStarting(pod, true)
 	defer a.markStarting(pod, false)
 	if err := a.waitReady(ctx, client.ObjectKeyFromObject(pod)); err != nil {
 		return fmt.Errorf("replica %s: %w", pod.Name, err)
 	}
 	d := time.Since(start)
-	a.Log.Info("replica ready", "model", key.String(), "pod", pod.Name, "source", source, "seconds", d.Seconds())
+	a.Log.Info("replica ready", "model", key.String(), "node", node, "pod", pod.Name, "source", source, "seconds", d.Seconds())
 	a.Metrics.observeActivation(key.String(), string(source), d)
 	a.Router.withStats(key, func(s *stats) { s.activated(source, cached, d.Seconds()) })
 	return a.recordActivation(ctx, key, v1alpha1.ModelActivation{
-		Time: metav1.NewTime(start), Source: source, Seconds: formatFloat(d.Seconds()), Evicted: evicted,
+		Time: metav1.NewTime(start), Node: node, Source: source, Seconds: formatFloat(d.Seconds()), Evicted: evicted,
 	})
 }
 
@@ -485,21 +728,14 @@ type victim struct {
 	lastUsed time.Time
 }
 
-// makeRoom ends replicas of other models until count GPUs are free or will
-// be once the ended ones are gone. Only idle replicas, or for a first
-// replica also busy ones of models without waiting requests, are ended,
-// idle and long unused ones first. It returns the ended pods.
-func (a *Activator) makeRoom(ctx context.Context, node string, key types.NamespacedName, count int, first bool) ([]string, error) {
-	free, err := a.freeGPUs(ctx, node)
-	if err != nil {
-		return nil, err
-	}
-	if free >= count {
-		return nil, nil
-	}
+// victims are the running replicas of other models on the node that may
+// end for this model, those to end first first. Only idle replicas, or for a
+// first replica also busy ones of models without waiting requests, are
+// victims, idle and long unused ones first.
+func (a *Activator) victims(ctx context.Context, node string, key types.NamespacedName, first bool) ([]victim, error) {
 	var victims []victim
 	for _, u := range a.Router.AllUsage() {
-		if u.Key == key || u.Node != node {
+		if u.Key == key {
 			continue
 		}
 		replicas := 0
@@ -509,7 +745,7 @@ func (a *Activator) makeRoom(ctx context.Context, node string, key types.Namespa
 			}
 		}
 		for _, p := range u.Pods {
-			if !p.Ready || p.Draining {
+			if p.Node != node || !p.Ready || p.Draining {
 				continue
 			}
 			// A model keeps its last replica while requests wait for it.
@@ -545,6 +781,23 @@ func (a *Activator) makeRoom(ctx context.Context, node string, key types.Namespa
 		}
 		return x.lastUsed.Compare(y.lastUsed)
 	})
+	return victims, nil
+}
+
+// makeRoom ends replicas of other models on the node until count GPUs are
+// free or will be once the ended ones are gone. It returns the ended pods.
+func (a *Activator) makeRoom(ctx context.Context, node string, key types.NamespacedName, count int, first bool) ([]string, error) {
+	free, err := a.freeGPUs(ctx, node)
+	if err != nil {
+		return nil, err
+	}
+	if free >= count {
+		return nil, nil
+	}
+	victims, err := a.victims(ctx, node, key, first)
+	if err != nil {
+		return nil, err
+	}
 	var chosen []victim
 	for _, v := range victims {
 		if free >= count {
@@ -554,7 +807,7 @@ func (a *Activator) makeRoom(ctx context.Context, node string, key types.Namespa
 		free += v.gpus
 	}
 	if free < count {
-		return nil, fmt.Errorf("%d GPUs needed, %d free or held by replicas that can end", count, free)
+		return nil, fmt.Errorf("%d GPUs needed on node %s, %d free or held by replicas that can end", count, node, free)
 	}
 	var ended []string
 	for _, v := range chosen {
@@ -563,7 +816,7 @@ func (a *Activator) makeRoom(ctx context.Context, node string, key types.Namespa
 		}
 		ended = append(ended, v.model.Namespace+"/"+v.pod)
 		a.Metrics.observeEviction(v.model.String())
-		a.Log.Info("ended a replica for another model", "pod", v.model.Namespace+"/"+v.pod, "for", key.String())
+		a.Log.Info("ended a replica for another model", "node", node, "pod", v.model.Namespace+"/"+v.pod, "for", key.String())
 	}
 	return ended, nil
 }
@@ -591,38 +844,40 @@ func (a *Activator) end(ctx context.Context, model types.NamespacedName, pod str
 	return nil
 }
 
-// imageCached reports whether most of the model's image is in the page
-// cache of the node.
-func (a *Activator) imageCached(ctx context.Context, node string, m *v1alpha1.Model) bool {
+// imageCached reports whether most of an image is in the page cache of the
+// node.
+func (a *Activator) imageCached(ctx context.Context, node, namespace, image string) bool {
 	n := &v1alpha1.GPUNode{}
 	if err := a.Client.Get(ctx, types.NamespacedName{Name: node}, n); err != nil {
 		return false
 	}
 	for _, img := range n.Status.Images {
-		if img.Namespace == m.Namespace && img.Pod == m.Status.Image && img.SizeBytes > 0 {
+		if img.Namespace == namespace && img.Pod == image && img.SizeBytes > 0 {
 			return float64(img.CachedBytes) >= 0.9*float64(img.SizeBytes)
 		}
 	}
 	return false
 }
 
-// addStandby restores one more standby of the model from its image, when
-// the plan wants more than there are and none is being restored on the node.
+// addStandby restores one more standby of the model on the node from the
+// node's image, when the plan wants more than there are and none is being
+// restored on the node.
 func (a *Activator) addStandby(ctx context.Context, node string, key types.NamespacedName) error {
 	m, pods, err := a.modelPods(ctx, key)
 	if err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if m.Status.Phase != v1alpha1.ModelReady || m.Status.Image == "" {
+	image, ok := readyOn(m, node)
+	if !ok {
 		return errNothingToDo
 	}
 	have := 0
 	for i := range pods {
-		if roleOf(&pods[i]) == v1alpha1.RoleStandby && !podGone(&pods[i]) {
+		if roleOf(&pods[i]) == v1alpha1.RoleStandby && !podGone(&pods[i]) && pods[i].Spec.NodeName == node {
 			have++
 		}
 	}
-	if have >= int(wantStandby(m)) {
+	if have >= int(wantStandby(m, node)) {
 		return errNothingToDo
 	}
 	if busy, err := a.restoring(ctx, node); err != nil || busy {
@@ -634,22 +889,14 @@ func (a *Activator) addStandby(ctx context.Context, node string, key types.Names
 		}
 		return err
 	}
-	pod := newPod(m, v1alpha1.RoleStandby, m.Status.TemplateHash, m.Status.Image)
+	pod := newPod(m, v1alpha1.RoleStandby, nodeStatus(m, node).TemplateHash, image, node)
 	if err := a.Client.Create(ctx, pod); err != nil {
 		return fmt.Errorf("creating a standby: %w", err)
 	}
-	a.Log.Info("restoring a standby", "model", key.String(), "pod", pod.Name)
+	a.Log.Info("restoring a standby", "model", key.String(), "node", node, "pod", pod.Name)
 	// The worker does not wait for the restore: restoring() keeps the next
 	// standby of the node back until this one is suspended.
 	return nil
-}
-
-// wantStandby is the number of standbys the model should have.
-func wantStandby(m *v1alpha1.Model) int32 {
-	// maxStandby defaults to 2 in the CRD; an explicit 0 keeps none beyond
-	// minStandby.
-	n := max(m.Status.Plan.Standby, m.Spec.MinStandby)
-	return min(n, max(m.Spec.MaxStandby, m.Spec.MinStandby))
 }
 
 // restoring reports whether a workload on the node is being read from disk.
@@ -726,18 +973,35 @@ func (a *Activator) slotsFree(ctx context.Context, node string, n int64) (bool, 
 	return q.Value()-used >= n, nil
 }
 
-// freeForBuild makes room for the build pod of the model and creates it.
+// freeForBuild makes room for the build pod of the model on the node and
+// creates it, unless MaxBuilds builds run already.
 func (a *Activator) freeForBuild(ctx context.Context, node string, key types.NamespacedName) error {
 	m, pods, err := a.modelPods(ctx, key)
 	if err != nil {
 		return client.IgnoreNotFound(err)
 	}
 	hash := templateHash(m)
-	if m.Status.TemplateHash == hash && m.Status.Image != "" {
+	if ns := nodeStatus(m, node); ns != nil && ns.Image != "" && ns.TemplateHash == hash {
 		return errNothingToDo
 	}
 	for i := range pods {
-		if roleOf(&pods[i]) == v1alpha1.RoleBuild && pods[i].Labels[LabelTemplateHash] == hash && !podGone(&pods[i]) {
+		if roleOf(&pods[i]) == v1alpha1.RoleBuild && pods[i].Spec.NodeName == node && pods[i].Labels[LabelTemplateHash] == hash && !podGone(&pods[i]) {
+			return errNothingToDo
+		}
+	}
+	if a.MaxBuilds > 0 {
+		builds := &corev1.PodList{}
+		if err := a.Client.List(ctx, builds, client.MatchingLabels{LabelRole: string(v1alpha1.RoleBuild)}); err != nil {
+			return err
+		}
+		running := 0
+		for i := range builds.Items {
+			if !podGone(&builds.Items[i]) {
+				running++
+			}
+		}
+		if running >= a.MaxBuilds {
+			// The controller asks again.
 			return errNothingToDo
 		}
 	}
@@ -747,11 +1011,11 @@ func (a *Activator) freeForBuild(ctx context.Context, node string, key types.Nam
 	if err := a.waitSlots(ctx, node, int64(gpuCount(&m.Spec.Template))); err != nil {
 		return err
 	}
-	pod := newPod(m, v1alpha1.RoleBuild, hash, "")
+	pod := newPod(m, v1alpha1.RoleBuild, hash, "", node)
 	if err := a.Client.Create(ctx, pod); err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("creating the build pod: %w", err)
 	}
-	a.Log.Info("building the image", "model", key.String(), "pod", pod.Name)
+	a.Log.Info("building the image", "model", key.String(), "node", node, "pod", pod.Name)
 	return a.waitLeased(ctx, client.ObjectKeyFromObject(pod), int(gpuCount(&m.Spec.Template)))
 }
 

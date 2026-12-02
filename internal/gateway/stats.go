@@ -75,6 +75,7 @@ type stats struct {
 	rampRequests           float64
 	open                   *ramp
 	standby, image, cached float64
+	build                  float64
 	standbyBytes           int64
 	dirty                  bool
 }
@@ -173,6 +174,13 @@ func (s *stats) activated(source v1alpha1.ActivationSource, cached bool, seconds
 	s.dirty = true
 }
 
+// built records the time a build took, from the start of its pod to the
+// written image.
+func (s *stats) built(seconds float64) {
+	s.build = mean(s.build, seconds)
+	s.dirty = true
+}
+
 // expected is the expected number of demand events in the next hour: the
 // larger of the recent rate and the weekly profile of the coming hour, so
 // that a known rush is prepared for before it starts.
@@ -243,6 +251,9 @@ func (s *stats) export(now time.Time) v1alpha1.ModelStats {
 	if s.cached > 0 {
 		out.CachedImageSeconds = formatFloat(s.cached)
 	}
+	if s.build > 0 {
+		out.BuildSeconds = formatFloat(s.build)
+	}
 	s.dirty = false
 	return out
 }
@@ -265,6 +276,7 @@ func (s *stats) load(in v1alpha1.ModelStats, now time.Time) {
 	s.standby = parseFloat(in.StandbySeconds)
 	s.image = parseFloat(in.ImageSeconds)
 	s.cached = parseFloat(in.CachedImageSeconds)
+	s.build = parseFloat(in.BuildSeconds)
 	s.standbyBytes = in.StandbyBytes
 	s.hour = now.UTC().Truncate(time.Hour)
 }

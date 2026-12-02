@@ -46,12 +46,17 @@ func keptImage(t *testing.T, e *env, name, owner string, age time.Duration) stri
 	return dir
 }
 
+// model creates a ready model with the image on this node, gpu-01, and
+// another one on gpu-02.
 func (e *env) model(name, image string) {
 	e.t.Helper()
 	// The fake client has no status subresource for models; Create keeps
 	// the status.
 	m := &v1alpha1.Model{ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: name, UID: types.UID("uid-model-" + name)},
-		Status: v1alpha1.ModelStatus{Phase: v1alpha1.ModelReady, Image: image}}
+		Status: v1alpha1.ModelStatus{Phase: v1alpha1.ModelReady, Nodes: []v1alpha1.ModelNode{
+			{Name: "gpu-01", Phase: v1alpha1.ModelReady, Image: image},
+			{Name: "gpu-02", Phase: v1alpha1.ModelReady, Image: image + "-other"},
+		}}}
 	if err := e.c.Create(context.Background(), m); err != nil {
 		e.t.Fatal(err)
 	}
@@ -103,6 +108,24 @@ func TestPruneFollowsTheModel(t *testing.T) {
 	}
 	if exists(orphan) {
 		t.Fatal("the image of a gone model stayed")
+	}
+}
+
+func TestPruneDeletesImagesOfNodesTheModelLeft(t *testing.T) {
+	e := pruneEnv(t)
+	m := &v1alpha1.Model{ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "llm", UID: "uid-model-llm"},
+		Status: v1alpha1.ModelStatus{Phase: v1alpha1.ModelReady, Nodes: []v1alpha1.ModelNode{{Name: "gpu-02", Phase: v1alpha1.ModelReady, Image: "llm-2"}}}}
+	if err := e.c.Create(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	old := keptImage(t, e, "llm-1", "llm", time.Hour)
+	young := keptImage(t, e, "llm-3", "llm", time.Minute)
+	e.m.PruneImages(context.Background())
+	if exists(old) {
+		t.Fatal("the image of a node the model left stayed")
+	}
+	if !exists(young) {
+		t.Fatal("a young image was deleted")
 	}
 }
 

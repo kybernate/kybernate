@@ -23,6 +23,7 @@ var (
 // endpoint is one pod of a model that can serve requests.
 type endpoint struct {
 	pod      string
+	node     string
 	addr     string // host:port
 	ready    bool
 	draining bool
@@ -34,7 +35,6 @@ type endpoint struct {
 type route struct {
 	key          types.NamespacedName
 	created      time.Time
-	node         string
 	names        []string
 	conflicts    []string
 	perReplica   int
@@ -75,7 +75,6 @@ type ModelConfig struct {
 	// Created orders models that serve the same name: the older one keeps
 	// it.
 	Created      time.Time
-	Node         string
 	Names        []string
 	PerReplica   int
 	MaxReplicas  int
@@ -88,6 +87,7 @@ type ModelConfig struct {
 // Endpoint is a pod of a model as the controller sees it.
 type Endpoint struct {
 	Pod   string
+	Node  string
 	Addr  string
 	Ready bool
 }
@@ -108,7 +108,7 @@ func (r *Router) SetModel(c ModelConfig, eps []Endpoint) (created bool) {
 		}
 	}
 	gotImage := c.HasImage && !rt.hasImage
-	rt.created, rt.node, rt.names, rt.conflicts = c.Created, c.Node, nil, nil
+	rt.created, rt.names, rt.conflicts = c.Created, nil, nil
 	rt.perReplica, rt.maxReplicas, rt.maxQueue = max(c.PerReplica, 1), max(c.MaxReplicas, 1), c.MaxQueue
 	rt.queueTimeout, rt.idleAfter, rt.hasImage = c.QueueTimeout, c.IdleAfter, c.HasImage
 	for _, n := range c.Names {
@@ -139,7 +139,7 @@ func (r *Router) SetModel(c ModelConfig, eps []Endpoint) (created bool) {
 			becameReady = true
 			cur.lastUsed = r.now()
 		}
-		cur.addr, cur.ready = e.Addr, e.Ready
+		cur.addr, cur.ready, cur.node = e.Addr, e.Ready, e.Node
 	}
 	for p, e := range rt.endpoints {
 		if !seen[p] && e.inflight == 0 {
@@ -377,6 +377,7 @@ func (r *Router) Undrain(key types.NamespacedName, pod string) {
 // Usage is the routing view of one pod.
 type Usage struct {
 	Pod      string
+	Node     string
 	Ready    bool
 	Draining bool
 	Inflight int
@@ -386,7 +387,6 @@ type Usage struct {
 // ModelUsage is the routing view of a model.
 type ModelUsage struct {
 	Key    types.NamespacedName
-	Node   string
 	Queued int
 	Pods   []Usage
 }
@@ -414,9 +414,9 @@ func (r *Router) AllUsage() []ModelUsage {
 }
 
 func (rt *route) usage() ModelUsage {
-	u := ModelUsage{Key: rt.key, Node: rt.node, Queued: rt.queued}
+	u := ModelUsage{Key: rt.key, Queued: rt.queued}
 	for _, e := range rt.endpoints {
-		u.Pods = append(u.Pods, Usage{Pod: e.pod, Ready: e.ready, Draining: e.draining, Inflight: e.inflight, LastUsed: e.lastUsed})
+		u.Pods = append(u.Pods, Usage{Pod: e.pod, Node: e.node, Ready: e.ready, Draining: e.draining, Inflight: e.inflight, LastUsed: e.lastUsed})
 	}
 	slices.SortFunc(u.Pods, func(a, b Usage) int {
 		if a.Pod < b.Pod {
