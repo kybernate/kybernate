@@ -315,22 +315,34 @@ expect "build-on was handled" 60 action_done "$B" "$second" build-on
 expect "$second builds and gets an image of b" 900 ready_on "$B" "$second"
 expect "$second reports a start from its image" 180 bash -c "$(declare -f k jp readiness); KUBECTL='$KUBECTL' NS='$NS'; s=\$(readiness $B $second source); [[ \$s == Disk || \$s == Cache || \$s == Standby ]]"
 
-# --- T07 Start times per node -------------------------------------------------------
+# --- T07 Start times per node ----------------------------------------------------
 echo "--- T07 start times per node"
-wake_on() { # wake_on <model> <value>: wake and wait for the replica
+start_node() { jp -n "$NS" model "$1" -o jsonpath='{.status.lastActivation.node}'; }
+start_value_is() { [[ $(start_node "$1") != "" && $(jp -n "$NS" model "$1" -o jsonpath='{.status.lastActivation.time}') != "$2" ]]; }
+# start_times_on <model> <node>: the node has a measured start time of its own.
+start_times_on() {
+	[[ -n $(jp -n "$NS" model "$1" -o jsonpath="{.status.stats.nodes[?(@.name==\"$2\")].standbySeconds}{.status.stats.nodes[?(@.name==\"$2\")].cachedImageSeconds}{.status.stats.nodes[?(@.name==\"$2\")].imageSeconds}") ]]
+}
+wake_on() { # wake_on <model> <value>: wake it and wait until a replica runs and the start is recorded
+	local before
+	before=$(jp -n "$NS" model "$1" -o jsonpath='{.status.lastActivation.time}')
 	act "$1" wake "$2"
 	expect "woke $1 ($2)" 60 action_done "$1" "$2" wake
 	expect "a replica of $1 runs" 300 running "$1" 1
+	expect "the start of $1 is recorded with its node" 60 start_value_is "$1" "$before"
 }
-wake_on "$B" t07a
-check "b answers" answers "$B"
-act "$B" end-idle t07b
-expect "the replica of b ended" 120 none_running "$B"
-k cordon "$(jp -n "$NS" model "$B" -o jsonpath="{.status.lastActivation.node}")" >/dev/null
-wake_on "$B" t07c
-k uncordon "$N1" >/dev/null 2>&1; k uncordon "$N2" >/dev/null 2>&1
-both_stats() { [[ $(node_stats "$1") == *"$N1"* && $(node_stats "$1") == *"$N2"* ]]; }
-expect "status.stats.nodes has start times of both nodes" 180 both_stats "$B"
+end_all() { act "$1" end-idle "$2"; expect "the replicas of $1 ended" 120 none_running "$1"; }
+end_all "$B" t07a
+wake_on "$B" t07b
+FIRST=$(start_node "$B")
+end_all "$B" t07c
+k cordon "$FIRST" >/dev/null
+wake_on "$B" t07d
+SECOND=$(start_node "$B")
+k uncordon "$FIRST" >/dev/null
+check "the second start ran on the other node ($FIRST, then $SECOND)" test "$FIRST" != "$SECOND"
+expect "status.stats.nodes has a start time for $FIRST" 180 start_times_on "$B" "$FIRST"
+expect "status.stats.nodes has a start time for $SECOND" 180 start_times_on "$B" "$SECOND"
 
 echo
 echo "$pass passed, $fail failed"
