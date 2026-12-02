@@ -10,8 +10,8 @@ Kybernate is built in phases. Each phase ends with documented, reproducible acce
 | 4 | Node agent: GPU leases and the warm tier | `kybernate` | done, see [acceptance](docs/acceptance/phase-4.md) |
 | 5 | Cold tier, local model snapshot builds and restores into new pods | `kybernate` | done, see [acceptance](docs/acceptance/phase-5.md) |
 | 6 | Single-node model switching from prepared snapshots | `kybernate` | done, see [acceptance](docs/acceptance/phase-6.md) |
-| 7 | Cluster scheduling: replicas of a model on several nodes | `kybernate` | in progress |
-| 8 | Full dashboard, model availability at zero replicas and access control | `dashboard`, `kybernate` | planned |
+| 7 | Cluster scheduling: replicas of a model on several nodes | `kybernate` | done in `v0.7.0`, see [acceptance](docs/acceptance/phase-7.md) |
+| 8 | Full dashboard, model readiness at zero replicas, actions and access control | `dashboard`, `kybernate` | in progress |
 | 9 | Checkpoint registry, snapshot distribution and migration | `kybernate` | planned |
 | 10 | RKE2 | `kybernate` | planned |
 | 11 | Kubernetes vanilla (kubeadm) | `kybernate` | planned |
@@ -115,15 +115,17 @@ Without its own GPU allocation, model switching is impossible. A pod that reques
 
 ## Phase 8 – Full dashboard and access control
 
-- Models with their temperature (hot, warm, cold), replica placement and queue lengths.
-- Actions: hibernate, resume, add and remove replicas.
+- A model view in the dashboard: every model with its temperature (hot, warm, cold), its nodes, replicas, standbys, queue and statistics, also at zero replicas.
+- **Readiness per node:** the gateway writes for every node how the next replica would start there (from a standby, the page cache, disk or a build) and how long it would take, or why it cannot start there.
+- **Actions through the Kubernetes API:** wake a model, end a replica, end idle replicas, build a snapshot on a node, and `minReplicas` for replicas that always run. They are annotations and fields of the `Model`, so RBAC and the audit log of the API server apply.
+- Start times per node, for the display and the choice of the node.
 - Ready-made ClusterRoles for viewing, editing and administration. Cluster-admin rights are only needed for installation.
 - **Further sign-in methods**, in addition to the bearer token:
   - **OIDC:** sign-in through the cluster's identity provider, for example Keycloak or Dex. The API server must trust the same provider. The dashboard then forwards the user's ID token.
   - **Authenticating proxy:** an upstream proxy such as oauth2-proxy signs the user in, and the dashboard acts for them through Kubernetes impersonation.
 - Read-only display of resources managed by GitOps tools.
 
-**Planned acceptance.** Scale a model to zero. Its released snapshot generation must remain visible alongside the active replica count. Show which nodes match the profile, hold a verified local copy and currently have a free GPU set. Request the model and verify that the dashboard shows the new replica on its assigned node.
+**Planned acceptance.** Scale a model with snapshots on two nodes to zero. The dashboard keeps showing it with the readiness of every node. Wake it through the dashboard and verify that the replica starts on the node shown as fastest. A viewer cannot trigger actions, an editor can.
 
 ## Phase 9 – Checkpoint registry and migration
 

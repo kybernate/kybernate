@@ -28,7 +28,7 @@ The cluster is set up with one of the [installation guides](README.md). In parti
 | CRD `gpunodes.kybernate.io` | One cluster-wide `GPUNode` per GPU node with the inventory in its status and the reservations in its spec. The chart upgrades it with every release and keeps it on uninstall. |
 | DaemonSet `kybernate-node-agent` | Reads the GPUs of its node through NVML and the GPU allocations through the kubelet, publishes both as `GPUNode`, and offers the GPUs to the kubelet as `nvidia.com/gpu` without the reserved ones |
 | ServiceAccount and ClusterRole for the node agent | Read nodes, watch pods, write `gpunodes`, `gpuworkloads` and their status |
-| ClusterRoles `kybernate-viewer` and `kybernate-editor` | Read `GPUNode`, `GPUWorkload` and `Model` resources, or also change reservations, suspend or resume workloads and manage models. They are added to the built-in roles `view` and `edit`. |
+| ClusterRoles `kybernate-viewer`, `kybernate-editor` and `kybernate-admin` | Read `GPUNode`, `GPUWorkload` and `Model` resources; or also change reservations, suspend or resume workloads, manage models and trigger their actions; or also delete GPUNodes and workloads and read the RuntimeClass and the admission policy. They are added to the built-in roles `view`, `edit` and `admin`. |
 | ValidatingAdmissionPolicy `<release>-gpu-access` | Rejects pods that bypass the device plugin, see [How reservations are enforced](#4-how-reservations-are-enforced), and checks the requests of Kybernate workloads |
 | CRD `gpuworkloads.kybernate.io` | One `GPUWorkload` per Kybernate pod, to suspend and resume it, see [Run workloads on the Kybernate pool](#5-run-workloads-on-the-kybernate-pool) |
 | RuntimeClass `kybernate` | Pods with it get GPUs of the Kybernate pool. Its handler is containerd's `runc`, or Kybernate's shim with the disk tier. |
@@ -578,6 +578,7 @@ spec:
 | `placement.nodeNames`, `placement.nodeSelector` | all nodes | The nodes the model may run on. Without both and without `nodeName`, every node whose Kybernate pool has enough GPUs for a replica. |
 | `placement.images` | OnDemand | `OnDemand` builds on one node first and on another node only when a replica is needed and no node with an image has room. `Everywhere` builds on every node of the placement ahead of time. |
 | `placement.maxReplicasPerNode` | 0 | Replicas on one node at most; 0 means no limit. |
+| `minReplicas` | 0 | Replicas that run in any case, also without requests. `idleAfter` ends replicas only down to it. |
 | `maxReplicas` | 1 | Running replicas at most, on all nodes together. A replica with `requestsPerReplica` requests in flight starts another one. |
 | `requestsPerReplica` | 8 | Concurrent requests one replica serves well. |
 | `minStandby`, `maxStandby` | 0, 2 | Bounds of the standbys the planner keeps, on all nodes together. |
@@ -601,6 +602,41 @@ The gateway sends a request to the ready replica with the fewest requests in fli
 2. **GPUs:** if the chosen node has too few free pool GPUs, the gateway ends replicas of other models: idle ones first, the least recently used first. Busy replicas are drained: they get no new request, their running requests and streams finish, and then their pod ends, after `gateway.drainTimeout` at the latest. A model keeps its replica while requests wait for it. Running pods that are not replicas of a model are never ended.
 3. **Start:** a standby resumes on the free GPUs, which takes seconds. Without a standby, a new pod restores the node's image, faster when the image is in the page cache.
 4. **Further replicas:** when the replicas are busy, more start, one after the other, up to `maxReplicas`, each on the node chosen as above. Each node does one start at a time, first replicas before further ones, then builds and standbys, because parallel resumes share the bandwidth of the host memory; different nodes start in parallel.
+
+### Readiness of the nodes
+
+`status.nodes[].readiness` tells for every node how the next replica of the model would start there right now, the same estimate the gateway uses to pick a node:
+
+| `source` | Meaning |
+| --- | --- |
+| `Standby` | A standby waits on the node. |
+| `Cache` | The node's image is in its page cache. |
+| `Disk` | The node's image is on its disk only. |
+| `Build` | The node has no image yet; a replica there waits for a build. |
+| `Building` | The node's image is being built. |
+| `NoRoom` | The GPUs of the node are taken by replicas that cannot end now. |
+| `Limit` | The node runs `placement.maxReplicasPerNode` replicas of the model. |
+| `Unavailable` | The node takes no new pods of the model; `reason` tells why. |
+
+`seconds` is the expected time to a ready replica, `freeGPUs` the free pool GPUs of the node, and `evict` the replicas of other models that would end for it. The planner writes it every minute, and right after a replica of the model started. The times come from `status.stats.nodes`, the measured start times per node; a node without measurements takes the means of the model.
+
+### Actions
+
+Annotations on a `Model` ask the gateway for an action. Whoever may patch the model, for example with the role `kybernate-editor`, may set them; the dashboard does the same. The gateway carries the action out, removes the annotation and writes the result to `status.lastAction`.
+
+| Annotation | Action |
+| --- | --- |
+| `kybernate.io/wake: "<anything>"` | Start a replica on the node that is ready fastest, unless one runs or starts. It ends after `idleAfter` like any other. |
+| `kybernate.io/end-replica: "<pod>"` | Drain and end this replica now. Refused if it would leave fewer than `minReplicas`. |
+| `kybernate.io/end-idle: "<anything>"` | End every replica without requests in flight now, down to `minReplicas`. |
+| `kybernate.io/build-on: "<node>"` | Build the image on this node of the placement, also with `images: OnDemand`. |
+
+```bash
+kubectl -n ml annotate model qwen kybernate.io/wake="$(date -u +%FT%TZ)"
+kubectl -n ml get model qwen -o jsonpath='{.status.lastAction}'
+```
+
+To keep a model off its GPUs, set `minReplicas: 0` and end the idle replicas with `kybernate.io/end-idle`. GitOps tools that compare annotations should ignore `kybernate.io/*` annotations of models, for example with `ignoreDifferences` in Argo CD.
 
 ### The standby planner
 

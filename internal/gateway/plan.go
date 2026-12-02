@@ -35,6 +35,10 @@ type Planner struct {
 	DefaultBudgetPercent float64
 	// OnPlan is called for models whose plan changed.
 	OnPlan func(key types.NamespacedName)
+	// Readiness, if set, estimates how the next replica of a model would
+	// start on each of its nodes. The planner writes it into the status
+	// every round.
+	Readiness func(ctx context.Context, m *v1alpha1.Model) (map[string]v1alpha1.NodeReadiness, error)
 
 	lastChange map[string]time.Time
 }
@@ -88,8 +92,21 @@ func (p *Planner) Round(ctx context.Context, now time.Time) error {
 			p.Log.Warn("planning a node failed", "node", node, "error", err)
 		}
 	}
-	for key, byNode := range plans {
-		if err := p.writePlans(ctx, key, byNode); err != nil {
+	for i := range ms.Items {
+		m := &ms.Items[i]
+		if m.DeletionTimestamp != nil {
+			continue
+		}
+		key := client.ObjectKeyFromObject(m)
+		var ready map[string]v1alpha1.NodeReadiness
+		if p.Readiness != nil {
+			r, err := p.Readiness(ctx, m)
+			if err != nil {
+				p.Log.Warn("estimating the readiness failed", "model", key.String(), "error", err)
+			}
+			ready = r
+		}
+		if err := p.writePlans(ctx, key, plans[key], ready); err != nil {
 			p.Log.Warn("writing a plan failed", "model", key.String(), "error", err)
 		}
 	}
@@ -112,8 +129,31 @@ func (p *Planner) Round(ctx context.Context, now time.Time) error {
 	return nil
 }
 
-// writePlans writes the changed plans of a model's nodes.
-func (p *Planner) writePlans(ctx context.Context, key types.NamespacedName, plans map[string]v1alpha1.ModelPlan) error {
+// RefreshReadiness writes the readiness of a model at once, for example
+// after one of its replicas started.
+func (p *Planner) RefreshReadiness(ctx context.Context, key types.NamespacedName) {
+	if p.Readiness == nil {
+		return
+	}
+	m := &v1alpha1.Model{}
+	if err := p.Client.Get(ctx, key, m); err != nil {
+		return
+	}
+	r, err := p.Readiness(ctx, m)
+	if err != nil {
+		return
+	}
+	if err := p.writePlans(ctx, key, nil, r); err != nil {
+		p.Log.Debug("writing the readiness failed", "model", key.String(), "error", err)
+	}
+}
+
+// writePlans writes the changed plans of a model's nodes and their
+// readiness, if any.
+func (p *Planner) writePlans(ctx context.Context, key types.NamespacedName, plans map[string]v1alpha1.ModelPlan, ready map[string]v1alpha1.NodeReadiness) error {
+	if len(plans) == 0 && ready == nil {
+		return nil
+	}
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		m := &v1alpha1.Model{}
 		if err := p.Client.Get(ctx, key, m); err != nil {
@@ -125,13 +165,23 @@ func (p *Planner) writePlans(ctx context.Context, key types.NamespacedName, plan
 				ns.Plan = pl
 			}
 		}
+		if ready != nil {
+			for i := range m.Status.Nodes {
+				ns := &m.Status.Nodes[i]
+				if r, ok := ready[ns.Name]; ok {
+					ns.Readiness = &r
+				} else {
+					ns.Readiness = nil
+				}
+			}
+		}
 		if equality.Semantic.DeepEqual(orig.Status, m.Status) {
 			return nil
 		}
 		if err := p.Client.Status().Patch(ctx, m, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
-		if p.OnPlan != nil {
+		if p.OnPlan != nil && len(plans) > 0 {
 			p.OnPlan(key)
 		}
 		return nil
@@ -179,7 +229,7 @@ func (p *Planner) planNode(ctx context.Context, node string, models []*v1alpha1.
 				pm.RampUp = append(pm.RampUp, int(c))
 			}
 			pm.RampRequests = s.rampRequests
-			pm.StandbySeconds, pm.CachedSeconds, pm.DiskSeconds = s.times()
+			pm.StandbySeconds, pm.CachedSeconds, pm.DiskSeconds, _ = s.timesOn(node)
 			if img.SizeBytes > 0 {
 				s.standbyBytes = img.SizeBytes
 			}

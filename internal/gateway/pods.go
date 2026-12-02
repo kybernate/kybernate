@@ -192,5 +192,8 @@ func validate(m *v1alpha1.Model) error {
 	if rc := m.Spec.Template.Spec.RuntimeClassName; rc == nil || *rc == "" {
 		return fmt.Errorf("the template needs the RuntimeClass of Kybernate")
 	}
+	if m.Spec.MinReplicas > max(m.Spec.MaxReplicas, 1) {
+		return fmt.Errorf("minReplicas %d is above maxReplicas %d", m.Spec.MinReplicas, max(m.Spec.MaxReplicas, 1))
+	}
 	return nil
 }

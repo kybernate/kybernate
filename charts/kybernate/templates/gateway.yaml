@@ -19,9 +19,10 @@ metadata:
     {{- include "kybernate.labels" . | nindent 4 }}
     app.kubernetes.io/component: gateway
 rules:
+  # The gateway removes the annotations of the actions it carried out.
   - apiGroups: ["kybernate.io"]
     resources: ["models"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["get", "list", "watch", "patch"]
   - apiGroups: ["kybernate.io"]
     resources: ["models/status"]
     verbs: ["get", "update", "patch"]

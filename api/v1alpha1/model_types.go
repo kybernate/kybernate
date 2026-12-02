@@ -92,6 +92,11 @@ type ModelSpec struct {
 	// Build tells how the server is warmed up before its image is written.
 	// +optional
 	Build ModelBuild `json:"build,omitempty"`
+	// MinReplicas is the number of replicas that run in any case, also
+	// without requests. Idle replicas end only down to it.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MinReplicas int32 `json:"minReplicas,omitempty"`
 	// MaxReplicas limits the running replicas of the model on all nodes.
 	// +kubebuilder:default=1
 	// +kubebuilder:validation:Minimum=1
@@ -274,6 +279,13 @@ type ModelStats struct {
 	// image. The scheduler weighs a build on a further node with it.
 	// +optional
 	BuildSeconds string `json:"buildSeconds,omitempty"`
+	// Nodes are the start times per node, for at most 16 nodes. The times
+	// above are the means over all nodes; the scheduler uses a node's own
+	// times where it has them.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	Nodes []ModelNodeStats `json:"nodes,omitempty"`
 	// StandbyBytes is the host memory one standby uses.
 	// +optional
 	StandbyBytes int64 `json:"standbyBytes,omitempty"`
@@ -322,6 +334,98 @@ type ModelNode struct {
 	// Plan is what the planner keeps ready on the node.
 	// +optional
 	Plan ModelPlan `json:"plan,omitempty"`
+	// Readiness tells how the next replica would start on the node now.
+	// +optional
+	Readiness *NodeReadiness `json:"readiness,omitempty"`
+}
+
+// ReadinessSource is how a replica would start on a node.
+// +kubebuilder:validation:Enum=Standby;Cache;Disk;Build;Building;NoRoom;Limit;Unavailable
+type ReadinessSource string
+
+const (
+	// ReadyFromStandby resumes a standby on the node.
+	ReadyFromStandby ReadinessSource = "Standby"
+	// ReadyFromCache restores the node's image from the page cache.
+	ReadyFromCache ReadinessSource = "Cache"
+	// ReadyFromDisk restores the node's image from disk.
+	ReadyFromDisk ReadinessSource = "Disk"
+	// ReadyAfterBuild builds the image on the node first.
+	ReadyAfterBuild ReadinessSource = "Build"
+	// ReadyBuilding means the node's image is being built.
+	ReadyBuilding ReadinessSource = "Building"
+	// ReadyNoRoom means the node's GPUs are taken and no replica can end.
+	ReadyNoRoom ReadinessSource = "NoRoom"
+	// ReadyLimit means the node runs maxReplicasPerNode replicas.
+	ReadyLimit ReadinessSource = "Limit"
+	// ReadyUnavailable means the node takes no new pods of the model.
+	ReadyUnavailable ReadinessSource = "Unavailable"
+)
+
+// NodeReadiness is how the next replica of a model would start on a node.
+type NodeReadiness struct {
+	// Source of the start.
+	Source ReadinessSource `json:"source"`
+	// Seconds is the expected time to a ready replica, for the sources that
+	// can start one.
+	// +optional
+	Seconds string `json:"seconds,omitempty"`
+	// FreeGPUs is the number of pool GPUs of the node nobody holds.
+	// +optional
+	FreeGPUs int32 `json:"freeGPUs"`
+	// Evict lists the replicas of other models that would end for the start.
+	// +optional
+	// +listType=atomic
+	Evict []string `json:"evict,omitempty"`
+	// Reason explains the sources that cannot start a replica now.
+	// +optional
+	Reason string `json:"reason,omitempty"`
+}
+
+// ModelNodeStats are the measured start times of a model on one node.
+type ModelNodeStats struct {
+	// Name of the node.
+	Name string `json:"name"`
+	// +optional
+	StandbySeconds string `json:"standbySeconds,omitempty"`
+	// +optional
+	CachedImageSeconds string `json:"cachedImageSeconds,omitempty"`
+	// +optional
+	ImageSeconds string `json:"imageSeconds,omitempty"`
+	// +optional
+	BuildSeconds string `json:"buildSeconds,omitempty"`
+}
+
+// ActionKind is an action asked for through an annotation of the Model.
+// +kubebuilder:validation:Enum=Wake;EndReplica;EndIdle;Build
+type ActionKind string
+
+const (
+	// ActionWake starts a replica if none runs: kybernate.io/wake.
+	ActionWake ActionKind = "Wake"
+	// ActionEndReplica drains and ends one replica: kybernate.io/end-replica.
+	ActionEndReplica ActionKind = "EndReplica"
+	// ActionEndIdle ends the idle replicas down to minReplicas:
+	// kybernate.io/end-idle.
+	ActionEndIdle ActionKind = "EndIdle"
+	// ActionBuild builds the image on a node: kybernate.io/build-on.
+	ActionBuild ActionKind = "Build"
+)
+
+// ModelAction is an action the gateway carried out or refused.
+type ModelAction struct {
+	// Kind of the action.
+	Kind ActionKind `json:"kind"`
+	// Value of the annotation.
+	// +optional
+	Value string `json:"value,omitempty"`
+	// Time the gateway handled it.
+	Time metav1.Time `json:"time"`
+	// Succeeded reports whether the gateway carried the action out.
+	Succeeded bool `json:"succeeded"`
+	// Message tells what happened.
+	// +optional
+	Message string `json:"message,omitempty"`
 }
 
 // ModelStatus is the observed state of a model.
@@ -361,6 +465,9 @@ type ModelStatus struct {
 	// LastActivation is the last start of a replica on demand.
 	// +optional
 	LastActivation *ModelActivation `json:"lastActivation,omitempty"`
+	// LastAction is the last action asked for through an annotation.
+	// +optional
+	LastAction *ModelAction `json:"lastAction,omitempty"`
 	// Stats are the learned demand.
 	// +optional
 	Stats ModelStats `json:"stats,omitempty"`

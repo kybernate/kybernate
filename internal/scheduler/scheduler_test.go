@@ -83,3 +83,35 @@ func TestDefaultTimes(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+func TestEvaluate(t *testing.T) {
+	times := Times{Standby: 5, Cache: 14, Disk: 26, Build: 200}
+	in := Input{GPUs: 1, Times: times, Nodes: []Node{
+		{Name: "standby", Ready: true, Standby: true, FreeGPUs: 1},
+		{Name: "evict", Ready: true, FreeableGPUs: 1, EvictSeconds: 3},
+		{Name: "full", Ready: true},
+		{Name: "limit", Ready: true, FreeGPUs: 1, Replicas: 1, MaxReplicas: 1},
+		{Name: "building", Building: true, FreeGPUs: 1},
+		{Name: "new", FreeGPUs: 1},
+		{Name: "cordoned", Unavailable: "the node is cordoned", Ready: true, FreeGPUs: 1},
+		{Name: "fast", Ready: true, FreeGPUs: 1, Times: Times{Disk: 9}},
+	}}
+	want := map[string]struct {
+		a         Action
+		seconds   float64
+		startable bool
+	}{
+		"standby": {FromStandby, 5, true}, "evict": {FromDisk, 29, true}, "full": {NoRoom, 0, false},
+		"limit": {Limit, 0, false}, "building": {Building, 0, false}, "new": {Build, 226, false},
+		"cordoned": {Unavailable, 0, false}, "fast": {FromDisk, 9, true},
+	}
+	for _, e := range Evaluate(in) {
+		w := want[e.Node]
+		if e.Action != w.a || e.Seconds != w.seconds || e.Startable != w.startable {
+			t.Errorf("%s: %+v, want %+v", e.Node, e, w)
+		}
+		if !e.Startable && e.Reason == "" {
+			t.Errorf("%s: no reason", e.Node)
+		}
+	}
+}

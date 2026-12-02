@@ -19,7 +19,7 @@ import (
 	"slices"
 )
 
-// Action is how a replica starts on a node.
+// Action is how a replica starts on a node, or why it cannot start there.
 type Action string
 
 const (
@@ -31,6 +31,14 @@ const (
 	FromDisk Action = "Disk"
 	// Build builds the image on the node first.
 	Build Action = "Build"
+	// Building means the node's image is being built.
+	Building Action = "Building"
+	// NoRoom means the GPUs of the node are taken and nothing can end.
+	NoRoom Action = "NoRoom"
+	// Limit means the node runs MaxReplicas replicas of the model.
+	Limit Action = "Limit"
+	// Unavailable means the node takes no new pods of the model.
+	Unavailable Action = "Unavailable"
 )
 
 // Times are the seconds to a ready replica from each source.
@@ -58,9 +66,29 @@ func (t Times) orDefault() Times {
 	return t
 }
 
+// or fills the times t lacks from d.
+func (t Times) or(d Times) Times {
+	if t.Standby <= 0 {
+		t.Standby = d.Standby
+	}
+	if t.Cache <= 0 {
+		t.Cache = d.Cache
+	}
+	if t.Disk <= 0 {
+		t.Disk = d.Disk
+	}
+	if t.Build <= 0 {
+		t.Build = d.Build
+	}
+	return t
+}
+
 // Node is what the scheduler knows about one node of the placement.
 type Node struct {
 	Name string
+	// Unavailable tells why the node takes no new pods of the model, or is
+	// empty.
+	Unavailable string
 	// Ready reports that the node has an image of the current template.
 	Ready bool
 	// Building reports that a build runs on the node.
@@ -81,6 +109,9 @@ type Node struct {
 	Replicas, MaxReplicas int
 	// BackingOff excludes the node after a failed start.
 	BackingOff bool
+	// Times are the node's own start times; zero values take those of the
+	// input.
+	Times Times
 }
 
 // Choice is a node and how a replica would start there.
@@ -88,6 +119,23 @@ type Choice struct {
 	Node    string
 	Action  Action
 	Seconds float64
+}
+
+// Estimate is how a replica would start on a node, or why it cannot.
+type Estimate struct {
+	Node   string
+	Action Action
+	// Seconds is the expected time to a ready replica, 0 if none can start.
+	Seconds float64
+	// Evict tells whether replicas of other models must end.
+	Evict bool
+	// Reason explains an action that cannot start a replica.
+	Reason string
+	// Startable reports that a replica can start on the node now.
+	Startable bool
+
+	replicas   int
+	backingOff bool
 }
 
 // Input is a model's request for a replica.
@@ -101,40 +149,62 @@ type Input struct {
 	AllowBuild bool
 }
 
-// Place returns the possible starts, the best first. It is empty when no
-// node can take a replica now.
-func Place(in Input) []Choice {
-	t := in.Times.orDefault()
-	type cand struct {
-		Choice
-		replicas int
-	}
-	var ready, build []cand
+// Evaluate estimates for every node, in the order of the input, how a
+// replica would start there.
+func Evaluate(in Input) []Estimate {
+	out := make([]Estimate, 0, len(in.Nodes))
 	for _, n := range in.Nodes {
-		if n.BackingOff || (n.MaxReplicas > 0 && n.Replicas >= n.MaxReplicas) {
-			continue
-		}
-		room := 0.0
+		t := n.Times.or(in.Times).orDefault()
+		e := Estimate{Node: n.Name, replicas: n.Replicas, backingOff: n.BackingOff}
+		room, fits := 0.0, true
 		switch {
 		case n.FreeGPUs >= in.GPUs:
 		case n.FreeGPUs+n.FreeableGPUs >= in.GPUs:
-			room = n.EvictSeconds
+			room, e.Evict = n.EvictSeconds, true
 		default:
-			continue
+			fits = false
 		}
 		wait := float64(n.Queued) * t.Disk
 		switch {
-		case n.Ready:
-			c := cand{Choice{Node: n.Name, Action: FromDisk, Seconds: t.Disk}, n.Replicas}
-			if n.Standby {
-				c.Action, c.Seconds = FromStandby, t.Standby
-			} else if n.Cached {
-				c.Action, c.Seconds = FromCache, t.Cache
+		case n.Unavailable != "":
+			e.Action, e.Reason = Unavailable, n.Unavailable
+		case !n.Ready && n.Building:
+			e.Action, e.Reason = Building, "the image of the node is being built"
+		case n.MaxReplicas > 0 && n.Replicas >= n.MaxReplicas:
+			e.Action, e.Reason = Limit, "the node runs the most replicas of the model it may"
+		case !fits:
+			e.Action = NoRoom
+			e.Reason = "the GPUs of the node are taken by replicas that cannot end now"
+		case !n.Ready:
+			e.Action, e.Seconds = Build, t.Build+t.Disk+wait+room
+			e.Startable = in.AllowBuild
+			if !in.AllowBuild {
+				e.Reason = "the node has no image yet"
 			}
-			c.Seconds += wait + room
-			ready = append(ready, c)
-		case !n.Building && in.AllowBuild:
-			build = append(build, cand{Choice{Node: n.Name, Action: Build, Seconds: t.Build + t.Disk + wait + room}, n.Replicas})
+		case n.Standby:
+			e.Action, e.Seconds, e.Startable = FromStandby, t.Standby+wait+room, true
+		case n.Cached:
+			e.Action, e.Seconds, e.Startable = FromCache, t.Cache+wait+room, true
+		default:
+			e.Action, e.Seconds, e.Startable = FromDisk, t.Disk+wait+room, true
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// Place returns the possible starts, the best first. It is empty when no
+// node can take a replica now.
+func Place(in Input) []Choice {
+	var ready, build []Estimate
+	for _, e := range Evaluate(in) {
+		if !e.Startable || e.backingOff {
+			continue
+		}
+		if e.Action == Build {
+			build = append(build, e)
+		} else {
+			ready = append(ready, e)
 		}
 	}
 	// A build only when no node with an image can take the replica.
@@ -145,7 +215,7 @@ func Place(in Input) []Choice {
 	if len(cands) == 0 {
 		return nil
 	}
-	slices.SortStableFunc(cands, func(a, b cand) int {
+	slices.SortStableFunc(cands, func(a, b Estimate) int {
 		return cmp.Or(cmp.Compare(a.Seconds, b.Seconds), cmp.Compare(a.Node, b.Node))
 	})
 	// Among the nodes within ten percent of the best, the one with the
@@ -160,10 +230,10 @@ func Place(in Input) []Choice {
 		}
 	}
 	out := make([]Choice, 0, len(cands))
-	out = append(out, cands[best].Choice)
+	out = append(out, Choice{Node: cands[best].Node, Action: cands[best].Action, Seconds: cands[best].Seconds})
 	for i, c := range cands {
 		if i != best {
-			out = append(out, c.Choice)
+			out = append(out, Choice{Node: c.Node, Action: c.Action, Seconds: c.Seconds})
 		}
 	}
 	return out

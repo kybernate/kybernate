@@ -185,11 +185,16 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}, eps); created {
 		c.Router.withStats(key, func(s *stats) { s.load(m.Status.Stats, time.Now()) })
 	}
+	// An action changes the model; the status follows in the next round.
+	if c.handleAction(ctx, m, pods.Items, nodes) {
+		return reconcile.Result{RequeueAfter: 100 * time.Millisecond}, nil
+	}
 
 	if hasImage {
 		c.resumeStrandedReplicas(ctx, m, pods.Items)
 		c.reconcileStandbys(ctx, m, pods.Items)
-		c.endIdle(ctx, m, pods.Items)
+		c.endIdle(ctx, m, false)
+		c.keepMinReplicas(m, pods.Items)
 		if need, first := c.Router.NeedsReplica(key); need {
 			kind := taskMore
 			if first {
@@ -440,7 +445,7 @@ func (c *Controller) build(m *v1alpha1.Model, hash, node, pod string) {
 		c.mu.Unlock()
 	} else {
 		c.Log.Info("image built", "model", key.String(), "node", node, "image", res.Image, "warmUpSeconds", int(res.WarmUp.Seconds()), "parkSeconds", res.ParkSeconds)
-		c.Router.withStats(key, func(s *stats) { s.built(time.Since(start).Seconds()) })
+		c.Router.withStats(key, func(s *stats) { s.built(node, time.Since(start).Seconds()) })
 	}
 	if perr := retry.OnError(apiBackoff, func(err error) bool { return transient(err) || apierrors.IsConflict(err) }, func() error {
 		cur := &v1alpha1.Model{}
@@ -582,23 +587,63 @@ func (c *Controller) reconcileStandbys(ctx context.Context, m *v1alpha1.Model, p
 	}
 }
 
-// endIdle ends replicas without requests for IdleAfter.
-func (c *Controller) endIdle(ctx context.Context, m *v1alpha1.Model, pods []corev1.Pod) {
+// endIdle ends replicas without requests for IdleAfter, or all idle ones
+// when now is set, down to MinReplicas. It returns the ended pods.
+func (c *Controller) endIdle(ctx context.Context, m *v1alpha1.Model, now bool) []string {
 	idle := m.Spec.IdleAfter.Duration
 	if idle <= 0 {
 		idle = 5 * time.Minute
 	}
 	u, ok := c.Router.Usage(client.ObjectKeyFromObject(m))
 	if !ok || u.Queued > 0 {
+		return nil
+	}
+	serving := 0
+	for _, p := range u.Pods {
+		if p.Ready && !p.Draining {
+			serving++
+		}
+	}
+	// The least recently used go first.
+	pods := slices.Clone(u.Pods)
+	slices.SortFunc(pods, func(a, b Usage) int { return a.LastUsed.Compare(b.LastUsed) })
+	var ended []string
+	for _, p := range pods {
+		if serving <= int(m.Spec.MinReplicas) {
+			break
+		}
+		if !p.Ready || p.Draining || p.Inflight > 0 || (!now && time.Since(p.LastUsed) <= idle) {
+			continue
+		}
+		c.Log.Info("ending an idle replica", "model", m.Namespace+"/"+m.Name, "pod", p.Pod, "idle", time.Since(p.LastUsed).Round(time.Second))
+		if err := c.Activator.end(ctx, client.ObjectKeyFromObject(m), p.Pod); err != nil {
+			c.Log.Warn("ending an idle replica failed", "pod", p.Pod, "error", err)
+			continue
+		}
+		serving--
+		ended = append(ended, p.Pod)
+	}
+	return ended
+}
+
+// keepMinReplicas starts a replica when fewer than MinReplicas run or start.
+func (c *Controller) keepMinReplicas(m *v1alpha1.Model, pods []corev1.Pod) {
+	want := int(min(m.Spec.MinReplicas, max(m.Spec.MaxReplicas, 1)))
+	if want == 0 {
 		return
 	}
-	for _, p := range u.Pods {
-		if p.Ready && !p.Draining && p.Inflight == 0 && time.Since(p.LastUsed) > idle {
-			c.Log.Info("ending an idle replica", "model", m.Namespace+"/"+m.Name, "pod", p.Pod, "idle", time.Since(p.LastUsed).Round(time.Second))
-			if err := c.Activator.end(ctx, client.ObjectKeyFromObject(m), p.Pod); err != nil {
-				c.Log.Warn("ending an idle replica failed", "pod", p.Pod, "error", err)
+	have, ready := 0, 0
+	for i := range pods {
+		p := &pods[i]
+		if roleOf(p) == v1alpha1.RoleReplica && !podGone(p) {
+			have++
+			if podReady(p) {
+				ready++
 			}
 		}
+	}
+	if have < want {
+		c.Activator.Force(c.ctx, client.ObjectKeyFromObject(m), ready == 0)
 	}
 }
 
