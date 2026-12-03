@@ -187,6 +187,9 @@ data:
     elif cmd == "call":
         with urllib.request.urlopen(urllib.request.Request(arg, data=b"{}", method="POST"), timeout=60) as r:
             print(r.read().decode())
+    elif cmd == "get":
+        with urllib.request.urlopen(arg, timeout=5) as r:
+            print(r.status)
 EOF
 k -n "$NS" apply -f - >/dev/null <<EOF
 apiVersion: v1
@@ -330,11 +333,13 @@ EOF
 phase_of() { jp -n "$NS" gpuworkload "$1" -o jsonpath='{.status.phase}'; }
 phase_is() { [[ $(phase_of "$1") == "$2" ]]; }
 inc() { tool call "http://$(jp -n "$NS" pod "$1" -o jsonpath='{.status.podIP}'):8000/inc"; }
+# serves <pod>: the counter answers, its CUDA state set up
+serves() { phase_is "$1" Running && [[ $(tool get "http://$(jp -n "$NS" pod "$1" -o jsonpath='{.status.podIP}'):8000/") == 200 ]]; }
 count_is() { local r; r=$(inc "$1"); [[ $r == *"\"count\": $2,"* && $r == *'"memory": "ok"'* ]]; }
 state() { k -n "$NS" patch gpuworkload "$1" --type merge -p "{\"spec\":{\"state\":\"$2\"}}" >/dev/null; }
 
 counter_pod one
-expect "the counter runs" 600 phase_is one Running
+expect "the counter runs" 600 serves one
 check "it counts 1" count_is one 1
 check "it counts 2" count_is one 2
 state one Exported
@@ -342,7 +347,7 @@ expect "the counter is exported" 600 phase_is one Exported
 check "the export names its artifact" test -n "$(jp -n "$NS" gpuworkload one -o jsonpath='{.status.export.digest}')"
 check "a Lease records the export" jp -n "$NS" lease kybernate-migration-one
 counter_pod two one
-expect "the new pod continues the counter" 900 phase_is two Running
+expect "the new pod continues the counter" 900 serves two
 check "it counts on: 3" count_is two 3
 check "it names its source" test "$(jp -n "$NS" gpuworkload two -o jsonpath='{.status.migratedFrom}')" = "$NS/one"
 no_artifact() { [[ -z $(tool tags "$REG_PATH/workloads/$NS/one") ]]; }
@@ -363,12 +368,12 @@ k -n "$NS" delete pod one three two --wait=true >/dev/null
 # --- T09 Cancel -------------------------------------------------------------
 echo "--- T09 an export nobody took goes back"
 counter_pod four
-expect "the counter runs" 600 phase_is four Running
+expect "the counter runs" 600 serves four
 check "it counts 1" count_is four 1
 state four Exported
 expect "it is exported" 600 phase_is four Exported
 state four Running
-expect "it runs again in its pod" 300 phase_is four Running
+expect "it runs again in its pod" 300 serves four
 check "it counts on: 2" count_is four 2
 no_lease() { ! jp -n "$NS" lease kybernate-migration-four >/dev/null; }
 check "the Lease is gone" no_lease
@@ -399,14 +404,14 @@ spec:
           volumeMounts: [{ name: srv, mountPath: /srv }]
       volumes: [{ name: srv, configMap: { name: server } }]
 EOF
-expect "db-0 runs fresh" 600 phase_is db-0 Running
+expect "db-0 runs fresh" 600 serves db-0
 check "it counts 1" count_is db-0 1
 check "it counts 2" count_is db-0 2
 state db-0 Exported
 expect "db-0 is exported" 600 phase_is db-0 Exported
 uid=$(jp -n "$NS" pod db-0 -o jsonpath='{.metadata.uid}')
 k -n "$NS" delete pod db-0 --wait=true >/dev/null
-recreated() { [[ $(jp -n "$NS" pod db-0 -o jsonpath='{.metadata.uid}') != "$uid" ]] && phase_is db-0 Running; }
+recreated() { [[ $(jp -n "$NS" pod db-0 -o jsonpath='{.metadata.uid}') != "$uid" ]] && serves db-0; }
 expect "the new db-0 continues the counter" 900 recreated
 check "it counts on: 3" count_is db-0 3
 
