@@ -12,7 +12,7 @@ Kybernate is built in phases. Each phase ends with documented, reproducible acce
 | 6 | Single-node model switching from prepared snapshots | `kybernate` | done, see [acceptance](docs/acceptance/phase-6.md) |
 | 7 | Cluster scheduling: replicas of a model on several nodes | `kybernate` | done in `v0.7.0`, see [acceptance](docs/acceptance/phase-7.md) |
 | 8 | Full dashboard, model readiness at zero replicas, actions and access control | `dashboard`, `kybernate` | done in `v0.8.0`, see [acceptance](docs/acceptance/phase-8.md) |
-| 9 | Registry for snapshots between nodes with the same profile, and migration of stateful workloads | `kybernate`, `dashboard` | in progress |
+| 9 | Registry for snapshots between nodes with the same profile, and migration of stateful workloads | `kybernate`, `dashboard` | done in `v0.9.0`, see [acceptance](docs/acceptance/phase-9.md) |
 | 10 | RKE2 | `kybernate` | planned |
 | 11 | Kubernetes vanilla (kubeadm) | `kybernate` | planned |
 | 12 | k0s | `kybernate` | planned |
