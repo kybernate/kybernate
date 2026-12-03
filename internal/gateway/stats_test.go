@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -48,8 +49,8 @@ func TestStatsSurviveExportAndLoad(t *testing.T) {
 	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
 	s := newStats(now)
 	s.demandEvent(now, true)
-	s.activated(v1alpha1.SourceStandby, false, 4.8)
-	s.activated(v1alpha1.SourceImage, true, 14)
+	s.activated("n1", v1alpha1.SourceStandby, false, 4.8)
+	s.activated("n1", v1alpha1.SourceImage, true, 14)
 	out := s.export(now.Add(2 * time.Minute))
 	l := newStats(now)
 	l.load(out, now.Add(2*time.Minute))
@@ -75,5 +76,39 @@ func TestStatsCloseTheRampWithoutRequests(t *testing.T) {
 	s.tick(now.Add(2 * time.Minute))
 	if !s.dirty || len(s.rampUp) != 1 {
 		t.Fatalf("ramp-up %v dirty %v", s.rampUp, s.dirty)
+	}
+}
+
+func TestStatsPerNode(t *testing.T) {
+	now := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	s := newStats(now)
+	s.activated("fast", v1alpha1.SourceImage, false, 10)
+	s.activated("slow", v1alpha1.SourceImage, false, 40)
+	s.built("slow", 300)
+	if _, _, img, _ := s.timesOn("fast"); img != 10 {
+		t.Fatalf("fast node: %v", img)
+	}
+	if _, _, img, build := s.timesOn("slow"); img != 40 || build != 300 {
+		t.Fatalf("slow node: %v %v", img, build)
+	}
+	// A node without measurements takes the means of the model.
+	st, _, img, _ := s.timesOn("new")
+	if st != defaultStandbySeconds || img != s.image {
+		t.Fatalf("new node: %v %v", st, img)
+	}
+	out := s.export(now)
+	if len(out.Nodes) != 2 || out.Nodes[0].Name != "fast" || out.Nodes[1].BuildSeconds == "" {
+		t.Fatalf("exported %+v", out.Nodes)
+	}
+	l := newStats(now)
+	l.load(out, now)
+	if _, _, img, _ := l.timesOn("slow"); img != 40 {
+		t.Fatalf("loaded slow node: %v", img)
+	}
+	for i := range maxNodeTimes + 4 {
+		s.activated(fmt.Sprintf("n%02d", i), v1alpha1.SourceStandby, false, 5)
+	}
+	if got := len(s.export(now).Nodes); got != maxNodeTimes {
+		t.Fatalf("%d nodes exported, want %d", got, maxNodeTimes)
 	}
 }

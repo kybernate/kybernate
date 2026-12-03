@@ -21,6 +21,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -147,8 +148,9 @@ func run(log *slog.Logger, o options) error {
 	pl := &gateway.Planner{
 		Client: mgr.GetClient(), Router: router, Log: log.With("component", "planner"),
 		Settings: planner.DefaultSettings, Interval: o.planInterval, DefaultBudget: o.budget, DefaultBudgetPercent: o.budgetPercent,
-		OnPlan: ctl.Poke,
+		OnPlan: ctl.Poke, Readiness: act.Readiness,
 	}
+	act.OnStarted = func(key types.NamespacedName) { go pl.RefreshReadiness(ctx, key) }
 	if err := mgr.Add(pl); err != nil {
 		return err
 	}

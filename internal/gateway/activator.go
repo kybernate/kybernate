@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -48,6 +49,9 @@ type Activator struct {
 	// OnDone is called after every task, so that the controller looks at the
 	// model again.
 	OnDone func(key types.NamespacedName)
+	// OnStarted, if set, is called after a replica of the model became
+	// ready.
+	OnStarted func(key types.NamespacedName)
 
 	mu         sync.Mutex
 	starting   map[string]bool // pods whose start runs, namespace/name
@@ -58,6 +62,36 @@ type Activator struct {
 	scheduling map[types.NamespacedName]bool
 	noRoom     map[types.NamespacedName]bool
 	wantBuilds map[buildKey]bool
+	// forced are models that get a replica without waiting requests: for
+	// minReplicas or an action of a user.
+	forced map[types.NamespacedName]bool
+}
+
+// Force starts a replica of the model although no request waits for it.
+func (a *Activator) Force(ctx context.Context, key types.NamespacedName, first bool) {
+	a.mu.Lock()
+	if a.forced == nil {
+		a.forced = map[types.NamespacedName]bool{}
+	}
+	a.forced[key] = true
+	a.mu.Unlock()
+	kind := taskMore
+	if first {
+		kind = taskFirst
+	}
+	a.Schedule(ctx, key, kind)
+}
+
+func (a *Activator) isForced(key types.NamespacedName) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.forced[key]
+}
+
+func (a *Activator) unforce(key types.NamespacedName) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.forced, key)
 }
 
 // failure is the backoff of a model after failed tasks.
@@ -308,7 +342,7 @@ func (a *Activator) Schedule(ctx context.Context, key types.NamespacedName, kind
 			delete(a.scheduling, key)
 			a.mu.Unlock()
 		}()
-		if need, _ := a.Router.NeedsReplica(key); !need {
+		if need, _ := a.Router.NeedsReplica(key); !need && !a.isForced(key) {
 			return
 		}
 		choices, err := a.place(ctx, key, kind)
@@ -361,6 +395,17 @@ func (a *Activator) BuildWanted(key types.NamespacedName, node string) bool {
 	return a.wantBuilds[buildKey{key, node}]
 }
 
+// WantBuild asks for a build of the model on the node, as the scheduler
+// does when no node with an image has room.
+func (a *Activator) WantBuild(key types.NamespacedName, node string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.wantBuilds == nil {
+		a.wantBuilds = map[buildKey]bool{}
+	}
+	a.wantBuilds[buildKey{key, node}] = true
+}
+
 // BuildDone forgets the build the scheduler asked for on the node.
 func (a *Activator) BuildDone(key types.NamespacedName, node string) {
 	a.mu.Lock()
@@ -375,13 +420,24 @@ func (a *Activator) place(ctx context.Context, key types.NamespacedName, kind ta
 	if err != nil {
 		return nil, err
 	}
-	nodes, err := placement(ctx, a.Client, m)
+	in, _, err := a.schedulerInput(ctx, m, pods, kind)
 	if err != nil {
 		return nil, err
 	}
+	return scheduler.Place(in), nil
+}
+
+// schedulerInput collects what the scheduler needs to know about the nodes
+// of the model, and the replicas of other models that would end on each.
+func (a *Activator) schedulerInput(ctx context.Context, m *v1alpha1.Model, pods []corev1.Pod, kind taskKind) (scheduler.Input, map[string][]string, error) {
+	key := client.ObjectKeyFromObject(m)
+	nodes, err := placement(ctx, a.Client, m)
+	if err != nil {
+		return scheduler.Input{}, nil, err
+	}
 	ws := &v1alpha1.GPUWorkloadList{}
 	if err := a.Client.List(ctx, ws, client.InNamespace(m.Namespace)); err != nil {
-		return nil, err
+		return scheduler.Input{}, nil, err
 	}
 	suspended := map[string]bool{}
 	for _, w := range ws.Items {
@@ -414,21 +470,27 @@ func (a *Activator) place(ctx context.Context, key types.NamespacedName, kind ta
 		in.Times.Standby, in.Times.Cache, in.Times.Disk = s.times()
 		in.Times.Build = s.build
 	})
+	evict := map[string][]string{}
 	for _, n := range nodes {
+		sn := scheduler.Node{Name: n.Name, Unavailable: n.Unavailable}
+		a.Router.withStats(key, func(s *stats) {
+			sn.Times.Standby, sn.Times.Cache, sn.Times.Disk, sn.Times.Build = s.timesOn(n.Name)
+		})
 		if n.Unavailable != "" {
+			in.Nodes = append(in.Nodes, sn)
 			continue
 		}
 		img, ready := readyOn(m, n.Name)
 		free, err := a.freeGPUs(ctx, n.Name)
 		if err != nil {
+			sn.Unavailable = err.Error()
+			in.Nodes = append(in.Nodes, sn)
 			continue
 		}
-		sn := scheduler.Node{
-			Name: n.Name, Ready: ready, Building: building[n.Name], Standby: standby[n.Name],
-			Queued: a.queued(n.Name), FreeGPUs: free,
-			Replicas: replicas[n.Name], MaxReplicas: int(m.Spec.Placement.MaxReplicasPerNode),
-			BackingOff: a.backingOff(taskKey{key, kind, n.Name}),
-		}
+		sn.Ready, sn.Building, sn.Standby = ready, building[n.Name], standby[n.Name]
+		sn.Queued, sn.FreeGPUs = a.queued(n.Name), free
+		sn.Replicas, sn.MaxReplicas = replicas[n.Name], int(m.Spec.Placement.MaxReplicasPerNode)
+		sn.BackingOff = a.backingOff(taskKey{key, kind, n.Name})
 		if ready && !sn.Standby {
 			sn.Cached = a.imageCached(ctx, n.Name, m.Namespace, img)
 		}
@@ -443,12 +505,43 @@ func (a *Activator) place(ctx context.Context, key types.NamespacedName, kind ta
 					got += v.gpus
 					sn.FreeableGPUs += v.gpus
 					sn.EvictSeconds += evictSeconds(v)
+					evict[n.Name] = append(evict[n.Name], v.model.Namespace+"/"+v.pod)
 				}
 			}
 		}
 		in.Nodes = append(in.Nodes, sn)
 	}
-	return scheduler.Place(in), nil
+	return in, evict, nil
+}
+
+// Readiness estimates for every node of the model how its next replica
+// would start there now. It is what the scheduler would see for a first
+// replica.
+func (a *Activator) Readiness(ctx context.Context, m *v1alpha1.Model) (map[string]v1alpha1.NodeReadiness, error) {
+	pods := &corev1.PodList{}
+	if err := a.Client.List(ctx, pods, client.InNamespace(m.Namespace), client.MatchingLabels{LabelModel: m.Name}); err != nil {
+		return nil, err
+	}
+	in, evict, err := a.schedulerInput(ctx, m, pods.Items, taskFirst)
+	if err != nil {
+		return nil, err
+	}
+	free := map[string]int{}
+	for _, n := range in.Nodes {
+		free[n.Name] = n.FreeGPUs
+	}
+	out := map[string]v1alpha1.NodeReadiness{}
+	for _, e := range scheduler.Evaluate(in) {
+		r := v1alpha1.NodeReadiness{Source: v1alpha1.ReadinessSource(e.Action), FreeGPUs: int32(free[e.Node]), Reason: e.Reason}
+		if e.Seconds > 0 && (e.Startable || e.Action == scheduler.Build) {
+			r.Seconds = strconv.FormatFloat(e.Seconds, 'f', 1, 64)
+		}
+		if e.Evict {
+			r.Evict = evict[e.Node]
+		}
+		out[e.Node] = r
+	}
+	return out, nil
 }
 
 // evictSeconds is the cost of ending a replica for another model: a few
@@ -492,6 +585,10 @@ func (a *Activator) modelPods(ctx context.Context, key types.NamespacedName) (*v
 // ends idle replicas of other models if their GPUs are needed.
 func (a *Activator) activate(ctx context.Context, node string, key types.NamespacedName, first bool) error {
 	need, none := a.Router.NeedsReplica(key)
+	forced := !need && a.isForced(key)
+	if forced {
+		need, none = true, a.Router.ReadyReplicas(key) == 0
+	}
 	if !need || none != first {
 		return errNothingToDo
 	}
@@ -534,13 +631,19 @@ func (a *Activator) activate(ctx context.Context, node string, key types.Namespa
 		}
 	}
 	if starting > 0 || replicas >= int(max(m.Spec.MaxReplicas, 1)) {
+		if starting == 0 {
+			a.unforce(key)
+		}
 		return errNothingToDo
 	}
 	if lim := int(m.Spec.Placement.MaxReplicasPerNode); lim > 0 && here >= lim {
 		return errNothingToDo
 	}
+	a.unforce(key)
 	start := time.Now()
-	a.Router.withStats(key, func(s *stats) { s.demandEvent(start, first) })
+	if !forced {
+		a.Router.withStats(key, func(s *stats) { s.demandEvent(start, first) })
+	}
 
 	count := gpuCount(&m.Spec.Template)
 	evicted, err := a.makeRoom(ctx, node, key, int(count), first)
@@ -598,7 +701,10 @@ func (a *Activator) activate(ctx context.Context, node string, key types.Namespa
 	d := time.Since(start)
 	a.Log.Info("replica ready", "model", key.String(), "node", node, "pod", pod.Name, "source", source, "seconds", d.Seconds())
 	a.Metrics.observeActivation(key.String(), string(source), d)
-	a.Router.withStats(key, func(s *stats) { s.activated(source, cached, d.Seconds()) })
+	a.Router.withStats(key, func(s *stats) { s.activated(node, source, cached, d.Seconds()) })
+	if a.OnStarted != nil {
+		a.OnStarted(key)
+	}
 	return a.recordActivation(ctx, key, v1alpha1.ModelActivation{
 		Time: metav1.NewTime(start), Node: node, Source: source, Seconds: formatFloat(d.Seconds()), Evicted: evicted,
 	})

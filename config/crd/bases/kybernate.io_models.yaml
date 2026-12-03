@@ -127,6 +127,13 @@ spec:
                   together.
                 format: int32
                 type: integer
+              minReplicas:
+                description: |-
+                  MinReplicas is the number of replicas that run in any case, also
+                  without requests. Idle replicas end only down to it.
+                format: int32
+                minimum: 0
+                type: integer
               minStandby:
                 description: |-
                   MinStandby is the number of standbys kept in any case, on all nodes
@@ -9032,6 +9039,36 @@ spec:
                 description: GPUCount is the number of GPUs a replica needs.
                 format: int32
                 type: integer
+              lastAction:
+                description: LastAction is the last action asked for through an annotation.
+                properties:
+                  kind:
+                    description: Kind of the action.
+                    enum:
+                    - Wake
+                    - EndReplica
+                    - EndIdle
+                    - Build
+                    type: string
+                  message:
+                    description: Message tells what happened.
+                    type: string
+                  succeeded:
+                    description: Succeeded reports whether the gateway carried the
+                      action out.
+                    type: boolean
+                  time:
+                    description: Time the gateway handled it.
+                    format: date-time
+                    type: string
+                  value:
+                    description: Value of the annotation.
+                    type: string
+                required:
+                - kind
+                - succeeded
+                - time
+                type: object
               lastActivation:
                 description: LastActivation is the last start of a replica on demand.
                 properties:
@@ -9113,6 +9150,46 @@ spec:
                           description: Time the plan last changed.
                           format: date-time
                           type: string
+                      type: object
+                    readiness:
+                      description: Readiness tells how the next replica would start
+                        on the node now.
+                      properties:
+                        evict:
+                          description: Evict lists the replicas of other models that
+                            would end for the start.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        freeGPUs:
+                          description: FreeGPUs is the number of pool GPUs of the
+                            node nobody holds.
+                          format: int32
+                          type: integer
+                        reason:
+                          description: Reason explains the sources that cannot start
+                            a replica now.
+                          type: string
+                        seconds:
+                          description: |-
+                            Seconds is the expected time to a ready replica, for the sources that
+                            can start one.
+                          type: string
+                        source:
+                          description: Source of the start.
+                          enum:
+                          - Standby
+                          - Cache
+                          - Disk
+                          - Build
+                          - Building
+                          - NoRoom
+                          - Limit
+                          - Unavailable
+                          type: string
+                      required:
+                      - source
                       type: object
                     replicas:
                       description: Replicas is the number of ready replicas on the
@@ -9235,6 +9312,33 @@ spec:
                     type: string
                   imageSeconds:
                     type: string
+                  nodes:
+                    description: |-
+                      Nodes are the start times per node, for at most 16 nodes. The times
+                      above are the means over all nodes; the scheduler uses a node's own
+                      times where it has them.
+                    items:
+                      description: ModelNodeStats are the measured start times of
+                        a model on one node.
+                      properties:
+                        buildSeconds:
+                          type: string
+                        cachedImageSeconds:
+                          type: string
+                        imageSeconds:
+                          type: string
+                        name:
+                          description: Name of the node.
+                          type: string
+                        standbySeconds:
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
                   rampRequests:
                     description: |-
                       RampRequests is the mean number of requests in the first minute after

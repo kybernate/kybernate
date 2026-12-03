@@ -2,7 +2,9 @@ package gateway
 
 import (
 	"math"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -78,6 +80,33 @@ type stats struct {
 	build                  float64
 	standbyBytes           int64
 	dirty                  bool
+	// nodes are the start times per node.
+	nodes map[string]*nodeTimes
+}
+
+// nodeTimes are the measured start times of a model on one node.
+type nodeTimes struct {
+	standby, image, cached, build float64
+	updated                       time.Time
+}
+
+// maxNodeTimes limits the nodes with times of their own in the status.
+const maxNodeTimes = 16
+
+func (s *stats) node(name string, now time.Time) *nodeTimes {
+	if name == "" {
+		return &nodeTimes{}
+	}
+	if s.nodes == nil {
+		s.nodes = map[string]*nodeTimes{}
+	}
+	n := s.nodes[name]
+	if n == nil {
+		n = &nodeTimes{}
+		s.nodes[name] = n
+	}
+	n.updated = now
+	return n
 }
 
 func newStats(now time.Time) *stats {
@@ -161,23 +190,29 @@ func mean(cur, x float64) float64 {
 	return (1-timeWeight)*cur + timeWeight*x
 }
 
-// activated records the time to a ready replica.
-func (s *stats) activated(source v1alpha1.ActivationSource, cached bool, seconds float64) {
+// activated records the time to a ready replica on a node.
+func (s *stats) activated(node string, source v1alpha1.ActivationSource, cached bool, seconds float64) {
+	n := s.node(node, time.Now())
 	switch {
 	case source == v1alpha1.SourceStandby:
 		s.standby = mean(s.standby, seconds)
+		n.standby = mean(n.standby, seconds)
 	case cached:
 		s.cached = mean(s.cached, seconds)
+		n.cached = mean(n.cached, seconds)
 	default:
 		s.image = mean(s.image, seconds)
+		n.image = mean(n.image, seconds)
 	}
 	s.dirty = true
 }
 
-// built records the time a build took, from the start of its pod to the
-// written image.
-func (s *stats) built(seconds float64) {
+// built records the time a build on a node took, from the start of its
+// pod to the written image.
+func (s *stats) built(node string, seconds float64) {
 	s.build = mean(s.build, seconds)
+	n := s.node(node, time.Now())
+	n.build = mean(n.build, seconds)
 	s.dirty = true
 }
 
@@ -187,6 +222,30 @@ func (s *stats) built(seconds float64) {
 func (s *stats) expected(now time.Time) float64 {
 	s.roll(now)
 	return math.Max(s.demand.at(now)*3600, s.weekly[hourOfWeek(now.Add(time.Hour))])
+}
+
+// timesOn are the start times on a node, the means of the model where the
+// node has no measurement yet, and the build time.
+func (s *stats) timesOn(node string) (standby, cached, image, build float64) {
+	standby, cached, image = s.times()
+	build = s.build
+	n := s.nodes[node]
+	if n == nil {
+		return
+	}
+	if n.standby > 0 {
+		standby = n.standby
+	}
+	if n.cached > 0 {
+		cached = n.cached
+	}
+	if n.image > 0 {
+		image = n.image
+	}
+	if n.build > 0 {
+		build = n.build
+	}
+	return
 }
 
 func (s *stats) times() (standby, cached, image float64) {
@@ -254,6 +313,36 @@ func (s *stats) export(now time.Time) v1alpha1.ModelStats {
 	if s.build > 0 {
 		out.BuildSeconds = formatFloat(s.build)
 	}
+	names := make([]string, 0, len(s.nodes))
+	for n := range s.nodes {
+		names = append(names, n)
+	}
+	// The nodes measured last stay.
+	slices.SortFunc(names, func(a, b string) int { return s.nodes[b].updated.Compare(s.nodes[a].updated) })
+	if len(names) > maxNodeTimes {
+		for _, n := range names[maxNodeTimes:] {
+			delete(s.nodes, n)
+		}
+		names = names[:maxNodeTimes]
+	}
+	slices.SortFunc(names, strings.Compare)
+	for _, name := range names {
+		n := s.nodes[name]
+		ns := v1alpha1.ModelNodeStats{Name: name}
+		if n.standby > 0 {
+			ns.StandbySeconds = formatFloat(n.standby)
+		}
+		if n.cached > 0 {
+			ns.CachedImageSeconds = formatFloat(n.cached)
+		}
+		if n.image > 0 {
+			ns.ImageSeconds = formatFloat(n.image)
+		}
+		if n.build > 0 {
+			ns.BuildSeconds = formatFloat(n.build)
+		}
+		out.Nodes = append(out.Nodes, ns)
+	}
 	s.dirty = false
 	return out
 }
@@ -277,6 +366,15 @@ func (s *stats) load(in v1alpha1.ModelStats, now time.Time) {
 	s.image = parseFloat(in.ImageSeconds)
 	s.cached = parseFloat(in.CachedImageSeconds)
 	s.build = parseFloat(in.BuildSeconds)
+	s.nodes = map[string]*nodeTimes{}
+	for i, n := range in.Nodes {
+		// Keep the order of the status as the order of age.
+		s.nodes[n.Name] = &nodeTimes{
+			standby: parseFloat(n.StandbySeconds), cached: parseFloat(n.CachedImageSeconds),
+			image: parseFloat(n.ImageSeconds), build: parseFloat(n.BuildSeconds),
+			updated: at.Add(time.Duration(i) * time.Millisecond),
+		}
+	}
 	s.standbyBytes = in.StandbyBytes
 	s.hour = now.UTC().Truncate(time.Hour)
 }

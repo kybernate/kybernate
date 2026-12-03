@@ -430,6 +430,24 @@ func (rt *route) usage() ModelUsage {
 	return u
 }
 
+// ReadyReplicas is the number of ready replicas of the model that are not
+// draining.
+func (r *Router) ReadyReplicas(key types.NamespacedName) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rt, ok := r.routes[key]
+	if !ok {
+		return 0
+	}
+	n := 0
+	for _, e := range rt.endpoints {
+		if e.ready && !e.draining {
+			n++
+		}
+	}
+	return n
+}
+
 // NeedsReplica reports whether requests wait for the model or its replicas
 // are busy, and whether it has no ready replica at all.
 func (r *Router) NeedsReplica(key types.NamespacedName) (need, first bool) {
