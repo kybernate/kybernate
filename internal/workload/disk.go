@@ -75,6 +75,14 @@ type imageMeta struct {
 	LaunchJob bool `json:"launchJob,omitempty"`
 	// Owner is the controller of the pod, see pruneImages.
 	Owner *metav1.OwnerReference `json:"owner,omitempty"`
+	// TemplateHash is the template of the model a build pod ran.
+	TemplateHash string `json:"templateHash,omitempty"`
+	// Registry tells where the image is in the registry.
+	Registry *imageRegistry `json:"registry,omitempty"`
+	// For and ForUID name the pod that continues an exported workload
+	// fetched from the registry; the image goes with that pod.
+	For    string    `json:"for,omitempty"`
+	ForUID types.UID `json:"forUID,omitempty"`
 }
 
 var namePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
@@ -158,9 +166,9 @@ func (m *Manager) park(ctx context.Context, key podKey, cs []*container, w *v1al
 		m.Log.Warn("not writing a workload to disk", "pod", key.Namespace+"/"+key.Name, "error", err)
 		return
 	}
-	if pod.Annotations[AnnotationKeepImage] == "true" {
+	if pod.Annotations[AnnotationKeepImage] == "true" || w.Spec.State == v1alpha1.WorkloadExported {
 		if open := m.externalConnections(ctx, cs); len(open) > 0 {
-			msg := fmt.Sprintf("not written to disk: connections from outside the pod are open (%s), and an image with them cannot start other pods; "+
+			msg := fmt.Sprintf("not written to disk: connections from outside the pod are open (%s), and an image with them cannot continue in another pod; "+
 				"close them, for example keep health checks from waiting for the GPU, and try again", strings.Join(open, ", "))
 			m.setPhase(key, v1alpha1.PhaseSuspended, msg)
 			m.Log.Warn("not writing a workload to disk", "pod", key.Namespace+"/"+key.Name, "connections", open)
@@ -187,6 +195,7 @@ func (m *Manager) park(ctx context.Context, key podKey, cs []*container, w *v1al
 			Namespace: key.Namespace, Pod: key.Name, PodUID: c.PodUID, Container: c.Name, GPUCount: c.Count,
 			Visible: slices.Clone(c.Visible), Physical: slices.Clone(c.Physical),
 			Keep: pod.Annotations[AnnotationKeepImage] == "true", Created: m.now().UTC(), LaunchJob: c.Job,
+			TemplateHash: pod.Labels[LabelTemplateHash],
 		}
 		if owner := metav1.GetControllerOf(pod); owner != nil {
 			meta.Owner = &metav1.OwnerReference{APIVersion: owner.APIVersion, Kind: owner.Kind, Name: owner.Name, UID: owner.UID}
@@ -256,22 +265,28 @@ func (m *Manager) restoreFrom(pod *corev1.Pod, c *container, adj *api.ContainerA
 	if name == "" {
 		return false, nil
 	}
+	return true, m.restoreImage(pod, c, adj, name)
+}
+
+// restoreImage prepares a new container that restores the image name of
+// its namespace on this node.
+func (m *Manager) restoreImage(pod *corev1.Pod, c *container, adj *api.ContainerAdjustment, name string) error {
 	if why := m.diskReady(); why != "" {
-		return true, errors.New(why)
+		return errors.New(why)
 	}
 	if !c.Shim {
-		return true, m.errNoShim(c)
+		return m.errNoShim(c)
 	}
 	if !namePattern.MatchString(name) {
-		return true, fmt.Errorf("invalid image name %q in the annotation %s", name, AnnotationRestoreFrom)
+		return fmt.Errorf("invalid image name %q in the annotation %s", name, AnnotationRestoreFrom)
 	}
 	dir := m.imageDir(pod.Namespace, name, c.Name)
 	meta, err := readImageMeta(dir)
 	if err != nil {
-		return true, fmt.Errorf("no image of pod %s/%s for container %s on node %s: %w", pod.Namespace, name, c.Name, m.NodeName, err)
+		return fmt.Errorf("no image of pod %s/%s for container %s on node %s: %w", pod.Namespace, name, c.Name, m.NodeName, err)
 	}
 	if meta.GPUCount != c.Count {
-		return true, fmt.Errorf("the image %s holds %d GPUs, the container requests %d", dir, meta.GPUCount, c.Count)
+		return fmt.Errorf("the image %s holds %d GPUs, the container requests %d", dir, meta.GPUCount, c.Count)
 	}
 	chips := map[string]string{}
 	for _, g := range m.Leases.Pool() {
@@ -285,14 +300,14 @@ func (m *Manager) restoreFrom(pod *corev1.Pod, c *container, adj *api.ContainerA
 		}
 	}
 	if len(devices) < c.Count {
-		return true, fmt.Errorf("the pool of node %s has %d GPUs for an image that needs %d", m.NodeName, len(devices), c.Count)
+		return fmt.Errorf("the pool of node %s has %d GPUs for an image that needs %d", m.NodeName, len(devices), c.Count)
 	}
 	c.Visible, c.Physical, c.Devices = meta.Visible, meta.Physical, devices
 	c.Isolation = v1alpha1.IsolationMigratable
 	if meta.LaunchJob {
 		// CRIU restores the mounts of the original container.
 		if m.LaunchJob == "" {
-			return true, fmt.Errorf("the image %s was launched through cuda-checkpoint, which the node agent does not mount (--launch-job)", dir)
+			return fmt.Errorf("the image %s was launched through cuda-checkpoint, which the node agent does not mount (--launch-job)", dir)
 		}
 		m.mountLaunchJob(adj)
 		adj.AddAnnotation(AnnotationLaunchedAsJob, "true")
@@ -306,7 +321,7 @@ func (m *Manager) restoreFrom(pod *corev1.Pod, c *container, adj *api.ContainerA
 	adj.AddAnnotation(AnnotationVisibleGPUs, strings.Join(c.Visible, ","))
 	adj.AddAnnotation(AnnotationDeviceGPUs, strings.Join(devices, ","))
 	adj.AddAnnotation(AnnotationGPUCount, fmt.Sprint(c.Count))
-	return true, nil
+	return nil
 }
 
 // deleteImage removes the image of a container that ended, unless its pod
@@ -354,6 +369,9 @@ func (m *Manager) Images() []v1alpha1.DiskImage {
 		if !meta.Created.IsZero() {
 			t := metav1.NewTime(meta.Created)
 			img.CreationTime = &t
+		}
+		if r := meta.Registry; r != nil {
+			img.Registry = &v1alpha1.ImageRegistry{Reference: r.Reference, Digest: r.Digest, Fetched: r.Fetched}
 		}
 		out = append(out, img)
 	}

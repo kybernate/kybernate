@@ -49,6 +49,11 @@ type Activator struct {
 	// OnDone is called after every task, so that the controller looks at the
 	// model again.
 	OnDone func(key types.NamespacedName)
+	// Fetchable, if set, reports that the registry has the image of the
+	// model for the profile of the node.
+	Fetchable func(ctx context.Context, m *v1alpha1.Model, node string) bool
+	// Fetching, if set, reports that the node fetches the image of the model.
+	Fetching func(key types.NamespacedName, node string) bool
 	// OnStarted, if set, is called after a replica of the model became
 	// ready.
 	OnStarted func(key types.NamespacedName)
@@ -362,8 +367,8 @@ func (a *Activator) Schedule(ctx context.Context, key types.NamespacedName, kind
 			return
 		}
 		c := choices[0]
-		if c.Action == scheduler.Build {
-			a.Log.Info("building the image on another node, no node with an image has room", "model", key.String(), "node", c.Node)
+		if c.Action == scheduler.Build || c.Action == scheduler.Fetch {
+			a.Log.Info("preparing the image on another node, no node with an image has room", "model", key.String(), "node", c.Node, "how", c.Action)
 			a.mu.Lock()
 			if a.wantBuilds == nil {
 				a.wantBuilds = map[buildKey]bool{}
@@ -468,7 +473,7 @@ func (a *Activator) schedulerInput(ctx context.Context, m *v1alpha1.Model, pods 
 	in := scheduler.Input{GPUs: count, AllowBuild: m.Spec.Placement.Images != v1alpha1.ImagesEverywhere && len(building) == 0}
 	a.Router.withStats(key, func(s *stats) {
 		in.Times.Standby, in.Times.Cache, in.Times.Disk = s.times()
-		in.Times.Build = s.build
+		in.Times.Build, in.Times.Fetch = s.build, s.fetch
 	})
 	evict := map[string][]string{}
 	for _, n := range nodes {
@@ -487,7 +492,10 @@ func (a *Activator) schedulerInput(ctx context.Context, m *v1alpha1.Model, pods 
 			in.Nodes = append(in.Nodes, sn)
 			continue
 		}
-		sn.Ready, sn.Building, sn.Standby = ready, building[n.Name], standby[n.Name]
+		sn.Ready, sn.Building, sn.Standby = ready, building[n.Name] || a.isFetching(key, n.Name), standby[n.Name]
+		if !ready && a.Fetchable != nil {
+			sn.Fetchable = a.Fetchable(ctx, m, n.Name)
+		}
 		sn.Queued, sn.FreeGPUs = a.queued(n.Name), free
 		sn.Replicas, sn.MaxReplicas = replicas[n.Name], int(m.Spec.Placement.MaxReplicasPerNode)
 		sn.BackingOff = a.backingOff(taskKey{key, kind, n.Name})
@@ -533,7 +541,7 @@ func (a *Activator) Readiness(ctx context.Context, m *v1alpha1.Model) (map[strin
 	out := map[string]v1alpha1.NodeReadiness{}
 	for _, e := range scheduler.Evaluate(in) {
 		r := v1alpha1.NodeReadiness{Source: v1alpha1.ReadinessSource(e.Action), FreeGPUs: int32(free[e.Node]), Reason: e.Reason}
-		if e.Seconds > 0 && (e.Startable || e.Action == scheduler.Build) {
+		if e.Seconds > 0 && (e.Startable || e.Action == scheduler.Build || e.Action == scheduler.Fetch) {
 			r.Seconds = strconv.FormatFloat(e.Seconds, 'f', 1, 64)
 		}
 		if e.Evict {
@@ -1134,4 +1142,8 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	case <-t.C:
 		return nil
 	}
+}
+
+func (a *Activator) isFetching(key types.NamespacedName, node string) bool {
+	return a.Fetching != nil && a.Fetching(key, node)
 }

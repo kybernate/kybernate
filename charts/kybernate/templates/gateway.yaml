@@ -30,7 +30,7 @@ rules:
   - apiGroups: ["kybernate.io"]
     resources: ["gpuworkloads"]
     verbs: ["get", "list", "watch", "patch"]
-  # The planner sets spec.cachedImages.
+  # The planner sets spec.cachedImages, the controller spec.fetchImages.
   - apiGroups: ["kybernate.io"]
     resources: ["gpunodes"]
     verbs: ["get", "list", "watch", "patch"]
@@ -148,6 +148,11 @@ spec:
             {{- with .Values.gateway.defaultRamBudget }}
             - --default-ram-budget={{ . }}
             {{- end }}
+            {{- include "kybernate.registry.args" . | nindent 12 }}
+          {{- with include "kybernate.registry.mounts" . }}
+          volumeMounts:
+            {{- . | nindent 12 }}
+          {{- end }}
           ports:
             - { name: http, containerPort: 8080 }
             - { name: metrics, containerPort: 9090 }
@@ -165,6 +170,10 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+      {{- with include "kybernate.registry.volumes" . }}
+      volumes:
+        {{- . | nindent 8 }}
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service

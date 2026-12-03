@@ -112,7 +112,10 @@ func (m *Manager) Synchronize(ctx context.Context, sandboxes []*api.PodSandbox, 
 			}
 		}
 		switch phase {
-		case v1alpha1.PhaseSuspended, v1alpha1.PhaseWaiting, v1alpha1.PhaseDisk, v1alpha1.PhaseParking, v1alpha1.PhaseRestoring:
+		case v1alpha1.PhaseExporting:
+			// The push starts again.
+			phase = v1alpha1.PhaseDisk
+		case v1alpha1.PhaseSuspended, v1alpha1.PhaseWaiting, v1alpha1.PhaseDisk, v1alpha1.PhaseParking, v1alpha1.PhaseRestoring, v1alpha1.PhaseExported:
 			// No GPU held. A workload caught in the middle of moving to or
 			// from disk reports what the shim has done when asked next.
 			// A container restored from an image becomes Suspended once its
@@ -226,7 +229,11 @@ func (m *Manager) CreateContainer(ctx context.Context, sandbox *api.PodSandbox, 
 	c := &container{Pod: key, PodUID: pod.UID, Name: ctr.GetName(), ID: ctr.GetId(), Isolation: isolation, Count: count,
 		Shim: sandbox.GetRuntimeHandler() == m.shimHandler()}
 	restoreAdj := &api.ContainerAdjustment{}
-	if restored, err := m.restoreFrom(pod, c, restoreAdj); restored {
+	restored, err := m.migrateFrom(ctx, pod, c, restoreAdj)
+	if !restored {
+		restored, err = m.restoreFrom(pod, c, restoreAdj)
+	}
+	if restored {
 		if err != nil {
 			m.Log.Warn("cannot restore a container from its image", "pod", key.Namespace+"/"+key.Name, "container", c.Name, "error", err)
 			return nil, nil, fmt.Errorf("kybernate: %w", err)
@@ -235,6 +242,9 @@ func (m *Manager) CreateContainer(ctx context.Context, sandbox *api.PodSandbox, 
 		m.containers[c.ID] = c
 		m.phases[key] = v1alpha1.PhaseRestoring
 		m.images[key] = pod.Annotations[AnnotationRestoreFrom]
+		if mg, ok := m.migrated[key]; ok {
+			m.images[key] = mg.image
+		}
 		m.suspended[key] = m.now()
 		if pod.Annotations[AnnotationStandby] == "true" {
 			m.initial[key] = v1alpha1.WorkloadSuspended

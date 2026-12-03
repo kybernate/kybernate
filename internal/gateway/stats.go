@@ -78,6 +78,7 @@ type stats struct {
 	open                   *ramp
 	standby, image, cached float64
 	build                  float64
+	fetch                  float64
 	standbyBytes           int64
 	dirty                  bool
 	// nodes are the start times per node.
@@ -209,6 +210,12 @@ func (s *stats) activated(node string, source v1alpha1.ActivationSource, cached 
 
 // built records the time a build on a node took, from the start of its
 // pod to the written image.
+// fetched records the time a fetch of the image from the registry took.
+func (s *stats) fetched(seconds float64) {
+	s.fetch = mean(s.fetch, seconds)
+	s.dirty = true
+}
+
 func (s *stats) built(node string, seconds float64) {
 	s.build = mean(s.build, seconds)
 	n := s.node(node, time.Now())
@@ -310,6 +317,9 @@ func (s *stats) export(now time.Time) v1alpha1.ModelStats {
 	if s.cached > 0 {
 		out.CachedImageSeconds = formatFloat(s.cached)
 	}
+	if s.fetch > 0 {
+		out.FetchSeconds = formatFloat(s.fetch)
+	}
 	if s.build > 0 {
 		out.BuildSeconds = formatFloat(s.build)
 	}
@@ -366,6 +376,7 @@ func (s *stats) load(in v1alpha1.ModelStats, now time.Time) {
 	s.image = parseFloat(in.ImageSeconds)
 	s.cached = parseFloat(in.CachedImageSeconds)
 	s.build = parseFloat(in.BuildSeconds)
+	s.fetch = parseFloat(in.FetchSeconds)
 	s.nodes = map[string]*nodeTimes{}
 	for i, n := range in.Nodes {
 		// Keep the order of the status as the order of age.

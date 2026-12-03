@@ -25,6 +25,7 @@ import (
 	"github.com/kybernate/kybernate/internal/deviceplugin"
 	"github.com/kybernate/kybernate/internal/inventory"
 	"github.com/kybernate/kybernate/internal/lease"
+	"github.com/kybernate/kybernate/internal/profile"
 )
 
 // DefaultPendingInterval is how often the agent checks for released GPUs
@@ -33,6 +34,16 @@ const DefaultPendingInterval = 5 * time.Second
 
 // watchRetryDelay is the pause before a failed watch is started again.
 const watchRetryDelay = 5 * time.Second
+
+// RegistryReporter moves images through the registry. The workload manager
+// implements it.
+type RegistryReporter interface {
+	SetFetchImages([]v1alpha1.ImageFetch)
+	Transfers() []v1alpha1.ImageTransfer
+}
+
+// profileRefresh is how often the profile of the node is read again.
+const profileRefresh = 10 * time.Minute
 
 // LeaseHolders reports, per leased GPU, the container holding it.
 // InventorySink receives details of the inventory. The workload manager
@@ -107,9 +118,14 @@ type Agent struct {
 	// pool GPU and SlotsPerGPU.
 	Slots       DeviceSink
 	SlotsPerGPU int
+	// Profile, if set, reads the profile of the node for the status.
+	Profile *profile.Reader
 	// Now returns the current time. It defaults to time.Now.
 	Now func() time.Time
 
+	profileMu   sync.Mutex
+	profile     *v1alpha1.NodeProfile
+	profileAt   time.Time
 	ready       atomic.Bool
 	pending     atomic.Bool
 	lastUnknown string
@@ -216,6 +232,13 @@ func (a *Agent) Sync(ctx context.Context) error {
 			}
 			usage, images := a.Tiers.Tiers()
 			gpuNode.Status.Tiers, gpuNode.Status.Images = &usage, images
+			if r, ok := a.Tiers.(RegistryReporter); ok {
+				r.SetFetchImages(gpuNode.Spec.FetchImages)
+				gpuNode.Status.Transfers = r.Transfers()
+			}
+		}
+		if collectErr == nil {
+			gpuNode.Status.Profile = a.readProfile(gpuNode.Status)
 		}
 		return a.Client.Status().Update(ctx, gpuNode)
 	})
@@ -507,4 +530,38 @@ func GPUMemory(inv inventory.Node) map[string]int64 {
 		used[g.UUID] = int64(g.MemoryUsedBytes)
 	}
 	return used
+}
+
+// readProfile returns the profile of the node, read again every
+// profileRefresh and when the driver or the GPUs change.
+func (a *Agent) readProfile(status v1alpha1.GPUNodeStatus) *v1alpha1.NodeProfile {
+	if a.Profile == nil {
+		return nil
+	}
+	var chips []string
+	for _, g := range status.GPUs {
+		if g.PCIDeviceID != "" && !slices.Contains(chips, g.PCIDeviceID) {
+			chips = append(chips, g.PCIDeviceID)
+		}
+	}
+	slices.Sort(chips)
+	a.profileMu.Lock()
+	defer a.profileMu.Unlock()
+	p := a.profile
+	stale := p == nil || a.now().Sub(a.profileAt) > profileRefresh || p.Driver != status.DriverVersion || !slices.Equal(chips, p.GPUChips)
+	if stale {
+		fresh := a.Profile.Read(status.DriverVersion, chips)
+		if p == nil || fresh.Hash != p.Hash {
+			a.Log.Info("node profile", "hash", fresh.Hash, "complete", fresh.Complete, "missing", fresh.Missing)
+		}
+		a.profile, a.profileAt = &fresh, a.now()
+	}
+	return a.profile.DeepCopy()
+}
+
+// CurrentProfile returns the last profile read, or nil.
+func (a *Agent) CurrentProfile() *v1alpha1.NodeProfile {
+	a.profileMu.Lock()
+	defer a.profileMu.Unlock()
+	return a.profile.DeepCopy()
 }

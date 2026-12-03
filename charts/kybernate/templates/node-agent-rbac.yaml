@@ -45,6 +45,10 @@ rules:
   - apiGroups: ["kybernate.io"]
     resources: ["models"]
     verbs: ["get"]
+  # Exported workloads: a Lease per export decides which pod continues it.
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

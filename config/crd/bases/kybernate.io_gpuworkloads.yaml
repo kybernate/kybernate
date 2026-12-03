@@ -76,6 +76,7 @@ spec:
                 - Running
                 - Suspended
                 - Disk
+                - Exported
                 type: string
             type: object
           status:
@@ -130,6 +131,37 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              export:
+                description: Export describes the workload in the registry once it
+                  is exported.
+                properties:
+                  digest:
+                    description: Digest of its manifest.
+                    type: string
+                  profile:
+                    description: |-
+                      Profile is the hash of the profile of the node it was written on. Only
+                      nodes with the same profile can continue it.
+                    type: string
+                  reference:
+                    description: Reference of the artifact in the registry.
+                    type: string
+                  seconds:
+                    description: Seconds is how long the push took.
+                    type: string
+                  sizeBytes:
+                    description: SizeBytes is the size of its files.
+                    format: int64
+                    type: integer
+                  takenBy:
+                    description: TakenBy names the pod that continues the workload,
+                      once one took it.
+                    type: string
+                required:
+                - digest
+                - profile
+                - reference
+                type: object
               image:
                 description: |-
                   Image is the name of the image on the node's disk that holds the
@@ -163,6 +195,11 @@ spec:
                 description: Message explains the phase, for example why the workload
                   waits.
                 type: string
+              migratedFrom:
+                description: |-
+                  MigratedFrom names the pod, namespace/name, whose exported workload
+                  this one continues.
+                type: string
               nodeName:
                 description: NodeName is the node the workload runs on.
                 type: string
@@ -178,6 +215,8 @@ spec:
                 - Parking
                 - Disk
                 - Restoring
+                - Exporting
+                - Exported
                 - Failed
                 type: string
             type: object

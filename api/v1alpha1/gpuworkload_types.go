@@ -5,7 +5,7 @@ import (
 )
 
 // WorkloadState is the desired state of a GPU workload.
-// +kubebuilder:validation:Enum=Running;Suspended;Disk
+// +kubebuilder:validation:Enum=Running;Suspended;Disk;Exported
 type WorkloadState string
 
 const (
@@ -18,10 +18,15 @@ const (
 	// state, are written to the node's disk and have ended. GPUs and host
 	// memory are free. The pod keeps running for Kubernetes.
 	WorkloadDisk WorkloadState = "Disk"
+	// WorkloadExported writes the workload to disk and pushes it to the
+	// registry, so that a new pod with the annotation kybernate.io/migrate-from
+	// continues it, on this or another node with the same profile. Until a
+	// pod takes it over, it can go back to any other state.
+	WorkloadExported WorkloadState = "Exported"
 )
 
 // WorkloadPhase is the observed state of a GPU workload.
-// +kubebuilder:validation:Enum=Pending;Running;Suspending;Suspended;Waiting;Resuming;Parking;Disk;Restoring;Failed
+// +kubebuilder:validation:Enum=Pending;Running;Suspending;Suspended;Waiting;Resuming;Parking;Disk;Restoring;Exporting;Exported;Failed
 type WorkloadPhase string
 
 const (
@@ -47,6 +52,12 @@ const (
 	// PhaseRestoring means the processes are being read back from disk.
 	// Afterwards they are suspended, with their GPU state in host memory.
 	PhaseRestoring WorkloadPhase = "Restoring"
+	// PhaseExporting means the workload on disk is being pushed to the
+	// registry.
+	PhaseExporting WorkloadPhase = "Exporting"
+	// PhaseExported means the workload is in the registry, ready to be taken
+	// over by another pod. Once that pod took it, this one never runs again.
+	PhaseExported WorkloadPhase = "Exported"
 	// PhaseFailed means a checkpoint or restore failed. The message tells why.
 	PhaseFailed WorkloadPhase = "Failed"
 )
@@ -141,6 +152,33 @@ type GPUWorkloadStatus struct {
 	// LastRestoreSeconds is how long reading it back from disk took.
 	// +optional
 	LastRestoreSeconds string `json:"lastRestoreSeconds,omitempty"`
+	// Export describes the workload in the registry once it is exported.
+	// +optional
+	Export *WorkloadExport `json:"export,omitempty"`
+	// MigratedFrom names the pod, namespace/name, whose exported workload
+	// this one continues.
+	// +optional
+	MigratedFrom string `json:"migratedFrom,omitempty"`
+}
+
+// WorkloadExport describes an exported workload.
+type WorkloadExport struct {
+	// Reference of the artifact in the registry.
+	Reference string `json:"reference"`
+	// Digest of its manifest.
+	Digest string `json:"digest"`
+	// Profile is the hash of the profile of the node it was written on. Only
+	// nodes with the same profile can continue it.
+	Profile string `json:"profile"`
+	// SizeBytes is the size of its files.
+	// +optional
+	SizeBytes int64 `json:"sizeBytes,omitempty"`
+	// Seconds is how long the push took.
+	// +optional
+	Seconds string `json:"seconds,omitempty"`
+	// TakenBy names the pod that continues the workload, once one took it.
+	// +optional
+	TakenBy string `json:"takenBy,omitempty"`
 }
 
 // GPUWorkload is a pod with the RuntimeClass kybernate whose containers hold

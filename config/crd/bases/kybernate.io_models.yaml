@@ -9117,6 +9117,13 @@ spec:
                       description: Image is the name of the image on the node, the
                         name of its build pod.
                       type: string
+                    imageSource:
+                      description: 'ImageSource tells how the node got its image:
+                        Build or Registry.'
+                      enum:
+                      - Build
+                      - Registry
+                      type: string
                     message:
                       description: Message explains the phase.
                       type: string
@@ -9182,6 +9189,7 @@ spec:
                           - Standby
                           - Cache
                           - Disk
+                          - Fetch
                           - Build
                           - Building
                           - NoRoom
@@ -9261,6 +9269,8 @@ spec:
                       - Parking
                       - Disk
                       - Restoring
+                      - Exporting
+                      - Exported
                       - Failed
                       type: string
                     ready:
@@ -9310,6 +9320,10 @@ spec:
                       the first one when none runs, or one more when the running ones are
                       busy.
                     type: string
+                  fetchSeconds:
+                    description: FetchSeconds is the mean time to fetch the image
+                      from the registry.
+                    type: string
                   imageSeconds:
                     type: string
                   nodes:
@@ -9324,6 +9338,8 @@ spec:
                         buildSeconds:
                           type: string
                         cachedImageSeconds:
+                          type: string
+                        fetchSeconds:
                           type: string
                         imageSeconds:
                           type: string

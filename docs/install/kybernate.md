@@ -592,7 +592,7 @@ spec:
 
 A node of the placement takes new pods of the model unless it is cordoned, not ready, has fewer pool GPUs than a replica needs, offers no Kybernate leases, or has a `NoSchedule` or `NoExecute` taint that the template does not tolerate. `status.nodes` then shows the node as `Unavailable` with the reason; its image stays for later, and its running replicas end as usual when idle.
 
-Every node builds its own image of the model. An image holds the processes of the server with their memory, their GPU state and the mounts of the container; it restores only on a node with the same GPU chip, the same CPU features, the same kernel, driver and runtime, and the same host paths. Building on each node keeps those questions out of the way. The price is a build per node: with `images: OnDemand`, the first node builds when the model is created, a further one when no node with an image has room for a replica; with `images: Everywhere`, all available nodes build ahead of time. `gateway.maxBuilds` limits the builds that run at the same time in the cluster, so that downloads of the weights and the disks are not all busy at once; `status.stats.buildSeconds` is the mean time of a build.
+Every node builds its own image of the model. An image holds the processes of the server with their memory, their GPU state and the mounts of the container; it restores only on a node with the same GPU chip, the same CPU features, the same kernel, driver and runtime, and the same host paths. Building on each node keeps those questions out of the way. With a [registry](#8-the-registry-and-migration), a node whose profile equals that of a node that built the image fetches it from there instead. The price is a build per node: with `images: OnDemand`, the first node builds when the model is created, a further one when no node with an image has room for a replica; with `images: Everywhere`, all available nodes build ahead of time. `gateway.maxBuilds` limits the builds that run at the same time in the cluster, so that downloads of the weights and the disks are not all busy at once; `status.stats.buildSeconds` is the mean time of a build.
 
 ### How a request finds a replica
 
@@ -612,8 +612,9 @@ The gateway sends a request to the ready replica with the fewest requests in fli
 | `Standby` | A standby waits on the node. |
 | `Cache` | The node's image is in its page cache. |
 | `Disk` | The node's image is on its disk only. |
+| `Fetch` | The node has no image yet, but the registry has one for its profile; a replica there waits for the fetch. |
 | `Build` | The node has no image yet; a replica there waits for a build. |
-| `Building` | The node's image is being built. |
+| `Building` | The node's image is being built or fetched. |
 | `NoRoom` | The GPUs of the node are taken by replicas that cannot end now. |
 | `Limit` | The node runs `placement.maxReplicasPerNode` replicas of the model. |
 | `Unavailable` | The node takes no new pods of the model; `reason` tells why. |
@@ -648,11 +649,95 @@ To keep things calm, it changes at most one thing per node and minute, and a sta
 
 ### Limitations
 
-- Images are not copied between nodes; each node builds its own. A replica on a node without an image waits for that node's build.
+- Without a registry, each node builds its own image. A replica on a node without an image waits for that node's build or fetch.
 - The start times in `status.stats` are means over all nodes of a model. On nodes of very different speed the choice of the node is less precise.
 - The gateway keeps its routing state in memory and runs as one replica. While it restarts, requests fail; waiting requests are lost.
 - The planner estimates the host memory of a standby from the size of the image.
 - The node agent deletes the images of deleted models and older templates, see [Kept images](#kept-images).
+
+## 8. The registry and migration
+
+An OCI registry lets nodes share images and lets stateful workloads move to a new pod. Any registry that stores OCI artifacts works, for example Distribution, Harbor, Zot, GitHub's or a cloud provider's. Images are large: an image holds the memory of the server, often tens of GiB.
+
+### Enable
+
+```yaml
+registry:
+  repository: registry.example.com/kybernate
+  secretName: kybernate-registry     # kubernetes.io/dockerconfigjson, in the release namespace
+  caSecretName: ""                   # Secret with ca.crt for a private CA
+  plainHTTP: false                   # only for test registries
+```
+
+```bash
+kubectl -n kybernate-system create secret docker-registry kybernate-registry \
+  --docker-server=registry.example.com --docker-username=… --docker-password=…
+```
+
+The node agents and the gateway use the same settings. The registry needs the disk tier.
+
+### Node profiles
+
+A checkpoint restores only on a node that matches the one it was written on. Every node agent therefore writes `status.profile` into its GPUNode:
+
+- the kernel release and the NVIDIA driver;
+- the PCI device IDs of the GPUs; two GPUs with the same product name can be different chips;
+- the CPU model and a hash of its flags;
+- the number of CPUs and of those with `thermal_throttle`, because containerd masks a path per CPU;
+- whether `/sys/devices/virtual/powercap` exists;
+- hashes of the host's `criu`, `runc` and `cuda-checkpoint`;
+- the version of Kybernate.
+
+`status.profile.hash` identifies the profile. Images move only between nodes with the same hash. A node whose profile is incomplete (`complete: false`, see `missing`) shares nothing.
+
+```bash
+kubectl get gpunodes -o custom-columns=NODE:.metadata.name,PROFILE:.status.profile.hash,COMPLETE:.status.profile.complete
+```
+
+Nodes of the same cloud instance type with the same image of the operating system usually share a profile; a mixed fleet usually does not.
+
+### Images of models
+
+After a node built the image of a model, its agent pushes the image to `<repository>/models/<namespace>/<model>:<template hash>-<profile>`. Before the gateway builds on another node, it checks whether the registry has the image for that node's profile:
+
+1. **Fetch:** If the registry has it, the gateway adds it to `spec.fetchImages` of the node's GPUNode, and the agent fetches it.
+2. **Check:** Every file is checked against its digest, and the profile against the node's own.
+3. **Take over:** Once the image is in place, the gateway takes it over like a built image. `status.nodes[].imageSource` then shows `Registry` instead of `Build`, and `status.stats.fetchSeconds` is the mean time of a fetch.
+
+A node with the same profile also waits while another node builds the image, rather than building it a second time. If a fetch fails, the node builds after all and does not fetch that image again for 30 minutes. A failed fetch can be an unreachable registry, a digest that does not match, or a different profile.
+
+A fetch writes into `.fetch` below the image directory first and moves the image into place only after all checks have passed. An incomplete or damaged copy is therefore never used. `status.transfers` of a GPUNode lists the recent pushes and fetches.
+
+When the current template of a model is ready on a node, the gateway deletes the images of older templates from the registry. This needs a registry that allows deletes. Images of deleted models stay there; a retention policy of the registry removes them.
+
+### Moving a stateful workload
+
+Every pod with Kybernate's runtime class can be moved to a new pod, on the same node or on another node with the same profile. Its memory, its GPU state and its open files move with it.
+
+1. Export it:
+
+   ```bash
+   kubectl -n ml patch gpuworkload trainer-0 --type merge -p '{"spec":{"state":"Exported"}}'
+   kubectl -n ml get gpuworkload trainer-0 -o jsonpath='{.status.phase} {.status.export}'
+   ```
+
+   The workload is suspended and written to disk (`Parking`), then pushed to `<repository>/workloads/<namespace>/<pod>:<uid>` (`Exporting`), and is `Exported`. The node agent records the export in the Lease `kybernate-migration-<pod>` of the namespace.
+
+2. Create the new pod with the annotation `kybernate.io/migrate-from: trainer-0`. It must have the same containers and the same GPU requests. Its node agent takes the Lease, fetches the workload, checks it and restores it. Until the workload is fetched, the container fails to start and the kubelet tries again. The new GPUWorkload shows `status.migratedFrom`, and the artifact is deleted from the registry once the workload runs.
+
+3. Delete the old pod.
+
+For a StatefulSet, put `kybernate.io/migrate-from: self` into the pod template. Export the pod, then delete it. The pod the StatefulSet creates in its place continues the workload, on any node with the same profile. Without an export, the pod starts fresh.
+
+**Fencing.** Exactly one pod continues an exported workload: whoever takes the Lease first. Until another pod has taken it, the old pod can go back to `Running`; it takes the Lease itself, and the export is dropped. Once another pod has taken it, the old pod stays `Exported`, `status.export.takenBy` names the new pod, and every further state change is refused. A third pod that asks for the same workload does not start.
+
+The Lease belongs to the new pod and goes with it. To move the workload again, export it from the new pod.
+
+### Limitations
+
+- Moving between two different nodes is only as good as the profile. Nodes with equal profiles that differ in something the profile does not cover may fail to restore. A model's node then builds after all; a moved workload fails to start and stays exported.
+- An exported workload keeps its connections only within the pod. Clients reconnect to the new pod.
+- The registry is not cleaned of images of deleted models.
 
 ## Update
 

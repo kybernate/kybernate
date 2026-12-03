@@ -143,6 +143,14 @@ func (m *Manager) reconcile(ctx context.Context, key podKey, cs []*container) er
 		m.setPhase(key, v1alpha1.PhaseSuspended, "")
 		phase = v1alpha1.PhaseSuspended
 	}
+	if (phase == v1alpha1.PhaseExported || phase == v1alpha1.PhaseExporting) && desired != v1alpha1.WorkloadExported {
+		// Another state for an exported workload: it runs in this pod again
+		// only if no other pod took it.
+		if phase == v1alpha1.PhaseExporting || !m.takeBack(ctx, key, cs) {
+			return m.writeStatus(ctx, key, cs)
+		}
+		phase = m.phase(key)
+	}
 	if phase == v1alpha1.PhaseWaiting && desired != v1alpha1.WorkloadRunning {
 		// Still checkpointed: just stop waiting for GPUs.
 		m.setPhase(key, v1alpha1.PhaseSuspended, "")
@@ -171,11 +179,26 @@ func (m *Manager) reconcile(ctx context.Context, key podKey, cs []*container) er
 		if phase == v1alpha1.PhaseSuspended || phase == v1alpha1.PhaseWaiting {
 			m.resume(ctx, key, cs, w)
 		}
+		if m.phase(key) == v1alpha1.PhaseRunning {
+			m.migrationDone(key)
+		}
+	case v1alpha1.WorkloadExported:
+		if phase == v1alpha1.PhaseRunning {
+			m.suspend(ctx, key, cs, w)
+			phase = m.phase(key)
+		}
+		if phase == v1alpha1.PhaseSuspended {
+			m.park(ctx, key, cs, w)
+			phase = m.phase(key)
+		}
+		if phase == v1alpha1.PhaseDisk && m.message(key) == "" {
+			m.export(ctx, key, cs)
+		}
 	}
 	// A change that failed and left the workload in a stable phase other than
 	// the desired one is not retried until the spec changes.
 	switch p := m.phase(key); p {
-	case v1alpha1.PhaseRunning, v1alpha1.PhaseSuspended, v1alpha1.PhaseDisk:
+	case v1alpha1.PhaseRunning, v1alpha1.PhaseSuspended, v1alpha1.PhaseDisk, v1alpha1.PhaseExported:
 		if p != desiredPhase(desired) && m.message(key) != "" {
 			m.mu.Lock()
 			m.refused[key] = refusal{w.Generation, desired}
@@ -198,6 +221,8 @@ func desiredPhase(s v1alpha1.WorkloadState) v1alpha1.WorkloadPhase {
 		return v1alpha1.PhaseSuspended
 	case v1alpha1.WorkloadDisk:
 		return v1alpha1.PhaseDisk
+	case v1alpha1.WorkloadExported:
+		return v1alpha1.PhaseExported
 	}
 	return v1alpha1.PhaseRunning
 }
@@ -538,6 +563,8 @@ func (m *Manager) writeStatus(ctx context.Context, key podKey, cs []*container) 
 	message := m.messages[key]
 	durations := m.durations[key]
 	image := m.images[key]
+	export, exportSet := m.exports[key]
+	mg, migrated := m.migrated[key]
 	containers := make([]v1alpha1.ContainerLease, 0, len(cs))
 	isolation := v1alpha1.IsolationStrict
 	for _, c := range cs {
@@ -578,6 +605,15 @@ func (m *Manager) writeStatus(ctx context.Context, key podKey, cs []*container) 
 		}
 		if image != "" {
 			next.Image = image
+		}
+		if exportSet {
+			next.Export = export.DeepCopy()
+		}
+		if next.Export != nil && phase == v1alpha1.PhaseExported {
+			next.Export.TakenBy = m.takenBy(ctx, key, cs[0].PodUID)
+		}
+		if migrated {
+			next.MigratedFrom = mg.source
 		}
 		if equality.Semantic.DeepEqual(&w.Status, next) {
 			return nil
