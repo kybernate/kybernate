@@ -26,6 +26,7 @@ import (
 	"github.com/kybernate/kybernate/api/v1alpha1"
 	"github.com/kybernate/kybernate/internal/checkpoint"
 	"github.com/kybernate/kybernate/internal/lease"
+	"github.com/kybernate/kybernate/internal/registry"
 )
 
 // Annotations used by Kybernate.
@@ -111,6 +112,11 @@ type Manager struct {
 	Log     *slog.Logger
 	// Now returns the current time. It defaults to time.Now.
 	Now func() time.Time
+	// Registry, if set, takes images of models and exported workloads.
+	Registry *registry.Client
+	// Profile returns the profile of the node. Images move through the
+	// registry only between nodes with the same complete profile.
+	Profile func() *v1alpha1.NodeProfile
 	// OnChange, if set, is called after a workload was suspended or resumed,
 	// so that the node's inventory shows the new GPU memory. It must not block.
 	OnChange func()
@@ -127,6 +133,10 @@ type Manager struct {
 	suspended  map[podKey]time.Time
 	gpuMemory  map[string]int64 // used memory of every GPU, by UUID
 	cache      imageCache
+	transfers  transferState
+	exports    map[podKey]*v1alpha1.WorkloadExport // nil clears the export in the status
+	exporting  map[podKey]bool
+	migrated   map[podKey]migration
 	kick       chan struct{}
 }
 
@@ -164,6 +174,9 @@ func (m *Manager) init() {
 		m.initial = map[podKey]v1alpha1.WorkloadState{}
 		m.refused = map[podKey]refusal{}
 		m.suspended = map[podKey]time.Time{}
+		m.exports = map[podKey]*v1alpha1.WorkloadExport{}
+		m.exporting = map[podKey]bool{}
+		m.migrated = map[podKey]migration{}
 		m.kick = make(chan struct{}, 1)
 	}
 }

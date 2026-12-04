@@ -181,6 +181,21 @@ gateway:
 
 imagePullSecrets: []
 
+registry:
+  # OCI repository for images of models and exported workloads, such as
+  # registry.example.com/kybernate. A node fetches the image of a model from
+  # there when a node with the same profile built it, instead of building
+  # it again, and exported workloads move through it to their new pod.
+  # Empty turns the registry off. Needs the disk tier.
+  repository: ""
+  # Secret of type kubernetes.io/dockerconfigjson with the credentials, in
+  # the namespace of the release.
+  secretName: ""
+  # Secret with the key ca.crt: extra CA certificates of the registry.
+  caSecretName: ""
+  # Talk HTTP instead of HTTPS, only for test registries.
+  plainHTTP: false
+
 crds:
   # Install and upgrade the CRDs with the chart. Helm never upgrades CRDs from
   # a chart's crds/ directory, so they are rendered as templates instead.

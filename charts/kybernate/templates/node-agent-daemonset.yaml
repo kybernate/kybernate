@@ -96,6 +96,7 @@ spec:
             {{- with .disk.diskBudget }}
             - --disk-budget={{ . }}
             {{- end }}
+            {{- include "kybernate.registry.args" $ | nindent 12 }}
             {{- end }}
             {{- end }}
             {{- end }}
@@ -150,6 +151,7 @@ spec:
             # The same path as on the host: the shim writes the images there.
             - name: images
               mountPath: {{ .Values.nodeAgent.leases.disk.imageDir }}
+            {{- include "kybernate.registry.mounts" . | nindent 12 }}
             {{- end }}
             {{- end }}
           # The kubelet's PodResources socket belongs to root with mode 0755,
@@ -212,6 +214,7 @@ spec:
           hostPath:
             path: {{ .Values.nodeAgent.leases.disk.imageDir }}
             type: DirectoryOrCreate
+        {{- include "kybernate.registry.volumes" . | nindent 8 }}
         {{- end }}
         {{- end }}
 {{- end }}

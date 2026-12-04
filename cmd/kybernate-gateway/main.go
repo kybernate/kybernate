@@ -34,6 +34,7 @@ import (
 	"github.com/kybernate/kybernate/internal/build"
 	"github.com/kybernate/kybernate/internal/gateway"
 	"github.com/kybernate/kybernate/internal/planner"
+	"github.com/kybernate/kybernate/internal/registry"
 	"github.com/kybernate/kybernate/internal/version"
 )
 
@@ -48,6 +49,7 @@ func main() {
 		leaderNamespace                string
 		debug                          bool
 		maxBuilds                      int
+		reg                            registry.Config
 	)
 	flag.StringVar(&listen, "listen", ":8080", "address of the OpenAI-compatible API")
 	flag.StringVar(&metricsAddr, "metrics-listen", ":9090", "address of the Prometheus metrics")
@@ -61,6 +63,10 @@ func main() {
 	flag.BoolVar(&leaderElection, "leader-elect", true, "run only one active gateway at a time")
 	flag.StringVar(&leaderNamespace, "leader-election-namespace", "", "namespace of the leader election lease (default: the gateway's)")
 	flag.BoolVar(&debug, "debug", false, "log debug messages")
+	flag.StringVar(&reg.Repository, "registry", "", "OCI repository with the images of models, such as registry.example.com/kybernate; empty turns it off")
+	flag.BoolVar(&reg.PlainHTTP, "registry-plain-http", false, "talk HTTP to the registry, for test registries")
+	flag.StringVar(&reg.CredentialsFile, "registry-credentials", "", "Docker config.json with the credentials of the registry")
+	flag.StringVar(&reg.CAFile, "registry-ca", "", "PEM file with extra CA certificates of the registry")
 	flag.Parse()
 
 	level := slog.LevelInfo
@@ -79,7 +85,7 @@ func main() {
 	if err := run(log, options{
 		listen: listen, metrics: metricsAddr, probe: probeAddr, maxBody: maxBody, budget: budget, budgetPercent: budgetPercent,
 		planInterval: planInterval, drainTimeout: drainTimeout, readyTimeout: readyTimeout,
-		leaderElection: leaderElection, leaderNamespace: leaderNamespace, maxBuilds: maxBuilds,
+		leaderElection: leaderElection, leaderNamespace: leaderNamespace, maxBuilds: maxBuilds, registry: reg,
 	}); err != nil {
 		log.Error("the gateway failed", "error", err)
 		os.Exit(1)
@@ -95,6 +101,7 @@ type options struct {
 	leaderElection             bool
 	leaderNamespace            string
 	maxBuilds                  int
+	registry                   registry.Config
 }
 
 func run(log *slog.Logger, o options) error {
@@ -141,6 +148,15 @@ func run(log *slog.Logger, o options) error {
 	ctl := &gateway.Controller{
 		Client: mgr.GetClient(), Router: router, Activator: act, Log: log.With("component", "controller"),
 		Builder: &build.Builder{Client: mgr.GetClient(), Log: log.With("component", "build"), HTTP: &http.Client{}, Poll: 2 * time.Second},
+	}
+	reg, err := registry.New(o.registry)
+	if err != nil {
+		return fmt.Errorf("--registry: %w", err)
+	}
+	if reg != nil {
+		ctl.Registry = reg
+		act.Fetchable, act.Fetching = ctl.Fetchable, ctl.Fetching
+		log.Info("registry enabled", "repository", reg.Repository())
 	}
 	if err := ctl.SetupWithManager(ctx, mgr); err != nil {
 		return err

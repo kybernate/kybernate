@@ -26,6 +26,7 @@ import (
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
 	"github.com/kybernate/kybernate/internal/build"
+	"github.com/kybernate/kybernate/internal/registry"
 )
 
 // Controller reconciles Models: it builds an image on every node of a
@@ -41,6 +42,9 @@ type Controller struct {
 	// StatsInterval is how often the statistics are written to the status
 	// at most, one minute by default.
 	StatsInterval time.Duration
+	// Registry, if set, holds images of models: nodes with the profile of a
+	// node that built an image fetch it instead of building.
+	Registry *registry.Client
 
 	ctx    context.Context
 	mu     sync.Mutex
@@ -48,6 +52,10 @@ type Controller struct {
 	failed map[buildKey]*buildFailure
 	wrote  map[types.NamespacedName]time.Time
 	events chan event.GenericEvent
+	// The registry, see registry.go.
+	fetches  map[buildKey]*fetchState
+	resolved map[string]resolved
+	pruned   map[types.NamespacedName]time.Time
 }
 
 // buildKey is the build of a model on one node.
@@ -168,6 +176,7 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		c.reconcileBuild(ctx, m, hash, ns, unavailable(nodes, ns.Name), want[ns.Name], pods.Items)
 	}
 	summarize(m, nodes)
+	c.pruneRegistry(m, hash)
 	hasImage := len(imageNodes(m)) > 0
 
 	var eps []Endpoint
@@ -385,6 +394,9 @@ func (c *Controller) reconcileBuild(ctx context.Context, m *v1alpha1.Model, hash
 			}
 			return
 		}
+		if c.fetchOrWait(ctx, m, hash, ns) {
+			return
+		}
 		if ns.Image == "" {
 			ns.Phase, ns.Message = v1alpha1.ModelBuilding, "waiting for GPUs for the build"
 		} else {
@@ -464,7 +476,7 @@ func (c *Controller) build(m *v1alpha1.Model, hash, node, pod string) {
 			}
 			ns.Message = "build failed: " + err.Error()
 		} else {
-			ns.Image, ns.TemplateHash = pod, hash
+			ns.Image, ns.TemplateHash, ns.ImageSource = pod, hash, v1alpha1.ImageFromBuild
 			ns.Phase, ns.Message = v1alpha1.ModelReady, ""
 		}
 		return c.Client.Status().Patch(c.ctx, cur, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}))
@@ -493,8 +505,12 @@ func (c *Controller) adoptImage(ctx context.Context, m *v1alpha1.Model, hash str
 		if err := c.Client.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: name}, p); err == nil && !podGone(p) {
 			return false
 		}
-		c.Log.Info("taking over the image of the current template", "model", m.Namespace+"/"+m.Name, "node", ns.Name, "image", name)
-		ns.Image, ns.TemplateHash = name, hash
+		c.Log.Info("taking over the image of the current template", "model", m.Namespace+"/"+m.Name, "node", ns.Name, "image", name, "fetched", img.Registry != nil && img.Registry.Fetched)
+		ns.Image, ns.TemplateHash, ns.ImageSource = name, hash, v1alpha1.ImageFromBuild
+		if img.Registry != nil && img.Registry.Fetched {
+			ns.ImageSource = v1alpha1.ImageFromRegistry
+			c.fetched(ctx, m, ns.Name, img)
+		}
 		ns.Phase, ns.Message = v1alpha1.ModelReady, ""
 		c.mu.Lock()
 		delete(c.failed, buildKey{client.ObjectKeyFromObject(m), ns.Name})

@@ -11,8 +11,8 @@ Kybernate is built in phases. Each phase ends with documented, reproducible acce
 | 5 | Cold tier, local model snapshot builds and restores into new pods | `kybernate` | done, see [acceptance](docs/acceptance/phase-5.md) |
 | 6 | Single-node model switching from prepared snapshots | `kybernate` | done, see [acceptance](docs/acceptance/phase-6.md) |
 | 7 | Cluster scheduling: replicas of a model on several nodes | `kybernate` | done in `v0.7.0`, see [acceptance](docs/acceptance/phase-7.md) |
-| 8 | Full dashboard, model readiness at zero replicas, actions and access control | `dashboard`, `kybernate` | in progress |
-| 9 | Checkpoint registry, snapshot distribution and migration | `kybernate` | planned |
+| 8 | Full dashboard, model readiness at zero replicas, actions and access control | `dashboard`, `kybernate` | done in `v0.8.0`, see [acceptance](docs/acceptance/phase-8.md) |
+| 9 | Registry for snapshots between nodes with the same profile, and migration of stateful workloads | `kybernate`, `dashboard` | done in `v0.9.0`, see [acceptance](docs/acceptance/phase-9.md) |
 | 10 | RKE2 | `kybernate` | planned |
 | 11 | Kubernetes vanilla (kubeadm) | `kybernate` | planned |
 | 12 | k0s | `kybernate` | planned |
@@ -127,12 +127,15 @@ Without its own GPU allocation, model switching is impossible. A pod that reques
 
 **Planned acceptance.** Scale a model with snapshots on two nodes to zero. The dashboard keeps showing it with the readiness of every node. Wake it through the dashboard and verify that the replica starts on the node shown as fastest. A viewer cannot trigger actions, an editor can.
 
-## Phase 9 – Checkpoint registry and migration
+## Phase 9 – Registry and migration
 
-- Register immutable generations per model revision and hardware/runtime profile. Automatically prefetch matching generations, update node-local copies and reclaim unused generations within the disk budget. Keep files used by an ongoing restore available until it completes.
-- A target node verifies the manifest, runtime profile and file checksums before advertising the generation as ready. Leases and fencing coordinate the transfer of a live instance between nodes. Multiple replicas may read the same immutable generation concurrently.
+Every node still builds its own snapshot of a model. A registry makes that a fallback:
 
-**Planned acceptance.** Join a compatible node with an empty snapshot directory. It must fetch the correct generation, verify it and serve a test request from a restored replica. Roll out a newer generation and reclaim the unused old copy. Incomplete or corrupt copies must never be advertised as ready.
+- **Node profile:** every node agent describes what a checkpoint depends on, that is the GPU chip, CPU model and flags, the masks containerd puts on a container's `/sys`, the kernel, the driver, CRIU, runc and `cuda-checkpoint`, and publishes a hash of it. Snapshots move only between nodes with the same hash.
+- **Snapshots in an OCI registry:** after a build, the node pushes its snapshot of the model. A node with the same profile fetches it instead of building, checks every file against its digest and its profile against the snapshot's, and only then moves it into place. Incomplete or corrupt copies are never used, and a failed fetch falls back to a build. Snapshots of older templates are deleted from the registry.
+- **Migration of stateful workloads:** a workload is exported through the registry and continued by a new pod, on the same node or another one with the same profile. A Lease per export decides which single pod continues it, and fences the old one. StatefulSet pods continue the export of their predecessor of the same name.
+
+**Planned acceptance.** Recreate a model with the same template: the node fetches its snapshot from the registry instead of building it and serves requests. A node with another profile builds its own. A corrupt snapshot in the registry is never used, and the node builds instead. Export a stateful workload, continue it in a new pod and check its state; a second pod and the old pod are fenced off. A test cluster without two nodes of the same profile can only verify migration and fetching onto the same node.
 
 ## Phases 10 to 13 – More Kubernetes distributions
 

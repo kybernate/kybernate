@@ -279,6 +279,9 @@ type ModelStats struct {
 	// image. The scheduler weighs a build on a further node with it.
 	// +optional
 	BuildSeconds string `json:"buildSeconds,omitempty"`
+	// FetchSeconds is the mean time to fetch the image from the registry.
+	// +optional
+	FetchSeconds string `json:"fetchSeconds,omitempty"`
 	// Nodes are the start times per node, for at most 16 nodes. The times
 	// above are the means over all nodes; the scheduler uses a node's own
 	// times where it has them.
@@ -337,10 +340,25 @@ type ModelNode struct {
 	// Readiness tells how the next replica would start on the node now.
 	// +optional
 	Readiness *NodeReadiness `json:"readiness,omitempty"`
+	// ImageSource tells how the node got its image: Build or Registry.
+	// +optional
+	ImageSource ImageSource `json:"imageSource,omitempty"`
 }
 
+// ImageSource tells how a node got the image of a model.
+// +kubebuilder:validation:Enum=Build;Registry
+type ImageSource string
+
+const (
+	// ImageFromBuild means the node built the image itself.
+	ImageFromBuild ImageSource = "Build"
+	// ImageFromRegistry means the node fetched the image of a node with the
+	// same profile from the registry.
+	ImageFromRegistry ImageSource = "Registry"
+)
+
 // ReadinessSource is how a replica would start on a node.
-// +kubebuilder:validation:Enum=Standby;Cache;Disk;Build;Building;NoRoom;Limit;Unavailable
+// +kubebuilder:validation:Enum=Standby;Cache;Disk;Fetch;Build;Building;NoRoom;Limit;Unavailable
 type ReadinessSource string
 
 const (
@@ -350,6 +368,9 @@ const (
 	ReadyFromCache ReadinessSource = "Cache"
 	// ReadyFromDisk restores the node's image from disk.
 	ReadyFromDisk ReadinessSource = "Disk"
+	// ReadyAfterFetch fetches the image of a node with the same profile from
+	// the registry first.
+	ReadyAfterFetch ReadinessSource = "Fetch"
 	// ReadyAfterBuild builds the image on the node first.
 	ReadyAfterBuild ReadinessSource = "Build"
 	// ReadyBuilding means the node's image is being built.
@@ -394,6 +415,8 @@ type ModelNodeStats struct {
 	ImageSeconds string `json:"imageSeconds,omitempty"`
 	// +optional
 	BuildSeconds string `json:"buildSeconds,omitempty"`
+	// +optional
+	FetchSeconds string `json:"fetchSeconds,omitempty"`
 }
 
 // ActionKind is an action asked for through an annotation of the Model.

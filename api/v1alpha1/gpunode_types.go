@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // GPUNodeSpec is the desired state of the GPUs of one node.
@@ -17,6 +18,26 @@ type GPUNodeSpec struct {
 	// +optional
 	// +listType=atomic
 	CachedImages []ImageReference `json:"cachedImages,omitempty"`
+	// FetchImages lists images the node agent fetches from the registry
+	// into the node's disk. The gateway sets them for models whose image a
+	// node with the same profile pushed, instead of building it again.
+	// +optional
+	// +listType=atomic
+	FetchImages []ImageFetch `json:"fetchImages,omitempty"`
+}
+
+// ImageFetch asks the node agent to fetch an image of a model from the
+// registry.
+type ImageFetch struct {
+	// Namespace and Pod name the image on the node, as if a pod of that
+	// name had written it.
+	Namespace string `json:"namespace"`
+	Pod       string `json:"pod"`
+	// Reference of the artifact in the registry.
+	Reference string `json:"reference"`
+	// Model and ModelUID own the image, like a built one.
+	Model    string    `json:"model"`
+	ModelUID types.UID `json:"modelUID"`
 }
 
 // ImageReference names an image on a node's disk by the pod it was written
@@ -178,6 +199,14 @@ type GPUNodeStatus struct {
 	// +optional
 	// +listType=atomic
 	Images []DiskImage `json:"images,omitempty"`
+	// Profile describes the node as far as a checkpoint depends on it. Images
+	// move through the registry only between nodes with the same profile.
+	// +optional
+	Profile *NodeProfile `json:"profile,omitempty"`
+	// Transfers lists the recent pushes to and fetches from the registry.
+	// +optional
+	// +listType=atomic
+	Transfers []ImageTransfer `json:"transfers,omitempty"`
 	// Conditions describe the state of the node agent on this node.
 	// +optional
 	// +listType=map
@@ -238,6 +267,117 @@ type DiskImage struct {
 	// CreationTime is when the image was written.
 	// +optional
 	CreationTime *metav1.Time `json:"creationTime,omitempty"`
+	// Registry tells where the image is in the registry: pushed after it
+	// was written or fetched from there.
+	// +optional
+	Registry *ImageRegistry `json:"registry,omitempty"`
+}
+
+// ImageRegistry is the artifact of an image in the registry.
+type ImageRegistry struct {
+	// Reference of the artifact.
+	Reference string `json:"reference"`
+	// Digest of its manifest.
+	// +optional
+	Digest string `json:"digest,omitempty"`
+	// Fetched tells that the node fetched the image rather than wrote it.
+	// +optional
+	Fetched bool `json:"fetched,omitempty"`
+}
+
+// NodeProfile is what a checkpoint written on a node depends on. A checkpoint
+// restores only on a node with the same GPU chip, CPU, kernel, driver and
+// tools, and with the same masks containerd puts on a container's /sys.
+type NodeProfile struct {
+	// Hash identifies the profile; equal hashes mean equal profiles.
+	Hash string `json:"hash"`
+	// Complete is false when a value could not be read. A node with an
+	// incomplete profile shares no images.
+	Complete bool `json:"complete"`
+	// Missing lists the values that could not be read.
+	// +optional
+	// +listType=atomic
+	Missing []string `json:"missing,omitempty"`
+	// Kernel release.
+	// +optional
+	Kernel string `json:"kernel,omitempty"`
+	// Driver is the version of the NVIDIA driver.
+	// +optional
+	Driver string `json:"driver,omitempty"`
+	// GPUChips are the PCI device IDs of the GPUs, sorted and unique.
+	// +optional
+	// +listType=atomic
+	GPUChips []string `json:"gpuChips,omitempty"`
+	// CPU is the vendor and model of the CPUs.
+	// +optional
+	CPU string `json:"cpu,omitempty"`
+	// CPUFlags is a hash of the CPU flags.
+	// +optional
+	CPUFlags string `json:"cpuFlags,omitempty"`
+	// CPUs is the number of logical CPUs.
+	// +optional
+	CPUs int32 `json:"cpus,omitempty"`
+	// ThermalThrottleCPUs is the number of CPUs with thermal_throttle in
+	// sysfs; containerd masks it for each of them.
+	// +optional
+	ThermalThrottleCPUs int32 `json:"thermalThrottleCPUs"`
+	// Powercap tells whether the node has /sys/devices/virtual/powercap.
+	// +optional
+	Powercap bool `json:"powercap"`
+	// CRIU, Runc and CUDACheckpoint are hashes of the binaries on the host.
+	// +optional
+	CRIU string `json:"criu,omitempty"`
+	// +optional
+	Runc string `json:"runc,omitempty"`
+	// +optional
+	CUDACheckpoint string `json:"cudaCheckpoint,omitempty"`
+	// Kybernate is the version of the node agent and the shim.
+	// +optional
+	Kybernate string `json:"kybernate,omitempty"`
+}
+
+// TransferDirection tells whether an image went to or came from the registry.
+// +kubebuilder:validation:Enum=Push;Fetch
+type TransferDirection string
+
+const (
+	// TransferPush is an upload to the registry.
+	TransferPush TransferDirection = "Push"
+	// TransferFetch is a download from the registry.
+	TransferFetch TransferDirection = "Fetch"
+)
+
+// TransferPhase is the state of a transfer.
+// +kubebuilder:validation:Enum=Running;Succeeded;Failed
+type TransferPhase string
+
+const (
+	TransferRunning   TransferPhase = "Running"
+	TransferSucceeded TransferPhase = "Succeeded"
+	TransferFailed    TransferPhase = "Failed"
+)
+
+// ImageTransfer is a push or a fetch of an image.
+type ImageTransfer struct {
+	Direction TransferDirection `json:"direction"`
+	// Namespace and Pod name the image on the node.
+	Namespace string `json:"namespace"`
+	Pod       string `json:"pod"`
+	// Reference in the registry.
+	Reference string        `json:"reference"`
+	Phase     TransferPhase `json:"phase"`
+	// Message explains a failure.
+	// +optional
+	Message string `json:"message,omitempty"`
+	// Bytes transferred; files already in the registry are not counted.
+	// +optional
+	Bytes int64 `json:"bytes,omitempty"`
+	// Seconds the transfer took.
+	// +optional
+	Seconds string `json:"seconds,omitempty"`
+	// Time the transfer started.
+	// +optional
+	Time *metav1.Time `json:"time,omitempty"`
 }
 
 // ImageOwner names the controller of the pod an image was written from.

@@ -52,3 +52,51 @@ app.kubernetes.io/component: gateway
 {{- define "kybernate.gateway.image" -}}
 {{- printf "%s:%s" .Values.gateway.image.repository (.Values.gateway.image.tag | default .Chart.AppVersion) -}}
 {{- end -}}
+
+{{/* Arguments for the registry, for the node agent and the gateway. */}}
+{{- define "kybernate.registry.args" -}}
+{{- with .Values.registry }}
+{{- if .repository }}
+- --registry={{ .repository }}
+{{- if .plainHTTP }}
+- --registry-plain-http
+{{- end }}
+{{- if .secretName }}
+- --registry-credentials=/etc/kybernate/registry/.dockerconfigjson
+{{- end }}
+{{- if .caSecretName }}
+- --registry-ca=/etc/kybernate/registry-ca/ca.crt
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "kybernate.registry.mounts" -}}
+{{- with .Values.registry }}
+{{- if and .repository .secretName }}
+- name: registry-credentials
+  mountPath: /etc/kybernate/registry
+  readOnly: true
+{{- end }}
+{{- if and .repository .caSecretName }}
+- name: registry-ca
+  mountPath: /etc/kybernate/registry-ca
+  readOnly: true
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "kybernate.registry.volumes" -}}
+{{- with .Values.registry }}
+{{- if and .repository .secretName }}
+- name: registry-credentials
+  secret:
+    secretName: {{ .secretName }}
+{{- end }}
+{{- if and .repository .caSecretName }}
+- name: registry-ca
+  secret:
+    secretName: {{ .caSecretName }}
+{{- end }}
+{{- end }}
+{{- end }}

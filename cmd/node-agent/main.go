@@ -39,6 +39,8 @@ import (
 	"github.com/kybernate/kybernate/internal/deviceplugin"
 	"github.com/kybernate/kybernate/internal/inventory"
 	"github.com/kybernate/kybernate/internal/lease"
+	"github.com/kybernate/kybernate/internal/profile"
+	"github.com/kybernate/kybernate/internal/registry"
 	"github.com/kybernate/kybernate/internal/version"
 	"github.com/kybernate/kybernate/internal/workload"
 )
@@ -71,6 +73,7 @@ type options struct {
 	diskBudget         string
 	checkpointTimeout  time.Duration
 	procRoot           string
+	registry           registry.Config
 }
 
 func main() {
@@ -102,6 +105,10 @@ func main() {
 	flag.StringVar(&o.diskBudget, "disk-budget", "", "limit for the size of all images on disk, for example 1Ti or 80% of the file system of --image-dir; empty means no limit")
 	flag.DurationVar(&o.checkpointTimeout, "checkpoint-timeout", checkpoint.DefaultTimeout, "how long one checkpoint step of a process may take before it fails")
 	flag.StringVar(&o.procRoot, "proc", "/proc", "proc file system of the host; the agent needs the host's PID namespace")
+	flag.StringVar(&o.registry.Repository, "registry", "", "OCI repository for images of models and exported workloads, such as registry.example.com/kybernate; empty turns it off")
+	flag.BoolVar(&o.registry.PlainHTTP, "registry-plain-http", false, "talk HTTP to the registry, for test registries")
+	flag.StringVar(&o.registry.CredentialsFile, "registry-credentials", "", "Docker config.json with the credentials of the registry")
+	flag.StringVar(&o.registry.CAFile, "registry-ca", "", "PEM file with extra CA certificates of the registry")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	installShim := flag.String("install-shim", "", "copy Kybernate's containerd shim and kybernate-launch from the image into this directory and exit")
 	flag.Parse()
@@ -268,6 +275,18 @@ func run(log *slog.Logger, o options) error {
 			workloads.Parker, workloads.ImageDir, workloads.ShimHandler = tasks, o.imageDir, o.shimHandler
 			log.Info("disk tier enabled", "images", o.imageDir, "containerd", o.containerdSocket)
 		}
+		a.Profile = &profile.Reader{Proc: o.procRoot, CUDACheckpoint: o.cudaCheckpoint, Version: version.Version}
+		workloads.Profile = a.CurrentProfile
+		if workloads.ImageDir != "" {
+			reg, err := registry.New(o.registry)
+			if err != nil {
+				return fmt.Errorf("--registry: %w", err)
+			}
+			if reg != nil {
+				workloads.Registry = reg
+				log.Info("registry enabled", "repository", reg.Repository())
+			}
+		}
 		a.Inventory = workloads
 		a.Tiers = workloads
 		a.Slots = slots
@@ -308,6 +327,7 @@ func run(log *slog.Logger, o options) error {
 		go func() { errs <- workloads.Run(ctx) }()
 		if workloads.ImageDir != "" {
 			go workloads.RunImagePruner(ctx, workload.PruneInterval)
+			workloads.StartTransfers()
 		}
 	}
 

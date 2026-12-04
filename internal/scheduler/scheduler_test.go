@@ -34,6 +34,15 @@ func TestPlace(t *testing.T) {
 			{Name: "a", Ready: true, FreeGPUs: 1},
 			{Name: "b", Ready: true, FreeGPUs: 1, FreeableGPUs: 1, EvictSeconds: 3},
 		}}, "b:Disk", 1},
+		{"a fetch beats a build", Input{GPUs: 1, Times: times, AllowBuild: true, Nodes: []Node{
+			{Name: "a", Ready: true},
+			{Name: "b", FreeGPUs: 1},
+			{Name: "c", FreeGPUs: 1, Fetchable: true},
+		}}, "c:Fetch", 2},
+		{"a node with an image beats a fetch", Input{GPUs: 1, Times: times, AllowBuild: true, Nodes: []Node{
+			{Name: "a", Ready: true, FreeGPUs: 1},
+			{Name: "c", FreeGPUs: 1, Fetchable: true},
+		}}, "a:Disk", 1},
 		{"spread over nodes when equal", Input{GPUs: 1, Times: times, Nodes: []Node{
 			{Name: "a", Ready: true, FreeGPUs: 1, Replicas: 1},
 			{Name: "b", Ready: true, FreeGPUs: 1},

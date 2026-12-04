@@ -82,6 +82,45 @@ spec:
                   type: object
                 type: array
                 x-kubernetes-list-type: atomic
+              fetchImages:
+                description: |-
+                  FetchImages lists images the node agent fetches from the registry
+                  into the node's disk. The gateway sets them for models whose image a
+                  node with the same profile pushed, instead of building it again.
+                items:
+                  description: |-
+                    ImageFetch asks the node agent to fetch an image of a model from the
+                    registry.
+                  properties:
+                    model:
+                      description: Model and ModelUID own the image, like a built
+                        one.
+                      type: string
+                    modelUID:
+                      description: |-
+                        UID is a type that holds unique ID values, including UUIDs.  Because we
+                        don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                        intent and helps make sure that UIDs and names do not get conflated.
+                      type: string
+                    namespace:
+                      description: |-
+                        Namespace and Pod name the image on the node, as if a pod of that
+                        name had written it.
+                      type: string
+                    pod:
+                      type: string
+                    reference:
+                      description: Reference of the artifact in the registry.
+                      type: string
+                  required:
+                  - model
+                  - modelUID
+                  - namespace
+                  - pod
+                  - reference
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
               reservedGPUs:
                 description: |-
                   ReservedGPUs lists the UUIDs of the GPUs that belong to the Kybernate pool.
@@ -365,6 +404,24 @@ spec:
                       type: object
                     pod:
                       type: string
+                    registry:
+                      description: |-
+                        Registry tells where the image is in the registry: pushed after it
+                        was written or fetched from there.
+                      properties:
+                        digest:
+                          description: Digest of its manifest.
+                          type: string
+                        fetched:
+                          description: Fetched tells that the node fetched the image
+                            rather than wrote it.
+                          type: boolean
+                        reference:
+                          description: Reference of the artifact.
+                          type: string
+                      required:
+                      - reference
+                      type: object
                     sizeBytes:
                       description: SizeBytes is the size on disk.
                       format: int64
@@ -393,6 +450,74 @@ spec:
                   regular pod to release them.
                 format: int32
                 type: integer
+              profile:
+                description: |-
+                  Profile describes the node as far as a checkpoint depends on it. Images
+                  move through the registry only between nodes with the same profile.
+                properties:
+                  complete:
+                    description: |-
+                      Complete is false when a value could not be read. A node with an
+                      incomplete profile shares no images.
+                    type: boolean
+                  cpu:
+                    description: CPU is the vendor and model of the CPUs.
+                    type: string
+                  cpuFlags:
+                    description: CPUFlags is a hash of the CPU flags.
+                    type: string
+                  cpus:
+                    description: CPUs is the number of logical CPUs.
+                    format: int32
+                    type: integer
+                  criu:
+                    description: CRIU, Runc and CUDACheckpoint are hashes of the binaries
+                      on the host.
+                    type: string
+                  cudaCheckpoint:
+                    type: string
+                  driver:
+                    description: Driver is the version of the NVIDIA driver.
+                    type: string
+                  gpuChips:
+                    description: GPUChips are the PCI device IDs of the GPUs, sorted
+                      and unique.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  hash:
+                    description: Hash identifies the profile; equal hashes mean equal
+                      profiles.
+                    type: string
+                  kernel:
+                    description: Kernel release.
+                    type: string
+                  kybernate:
+                    description: Kybernate is the version of the node agent and the
+                      shim.
+                    type: string
+                  missing:
+                    description: Missing lists the values that could not be read.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  powercap:
+                    description: Powercap tells whether the node has /sys/devices/virtual/powercap.
+                    type: boolean
+                  runc:
+                    type: string
+                  thermalThrottleCPUs:
+                    description: |-
+                      ThermalThrottleCPUs is the number of CPUs with thermal_throttle in
+                      sysfs; containerd masks it for each of them.
+                    format: int32
+                    type: integer
+                required:
+                - complete
+                - hash
+                type: object
               reservedCount:
                 description: ReservedCount is the number of GPUs in the Kybernate
                   pool.
@@ -444,6 +569,58 @@ spec:
                 - diskUsedBytes
                 - ramUsedBytes
                 type: object
+              transfers:
+                description: Transfers lists the recent pushes to and fetches from
+                  the registry.
+                items:
+                  description: ImageTransfer is a push or a fetch of an image.
+                  properties:
+                    bytes:
+                      description: Bytes transferred; files already in the registry
+                        are not counted.
+                      format: int64
+                      type: integer
+                    direction:
+                      description: TransferDirection tells whether an image went to
+                        or came from the registry.
+                      enum:
+                      - Push
+                      - Fetch
+                      type: string
+                    message:
+                      description: Message explains a failure.
+                      type: string
+                    namespace:
+                      description: Namespace and Pod name the image on the node.
+                      type: string
+                    phase:
+                      description: TransferPhase is the state of a transfer.
+                      enum:
+                      - Running
+                      - Succeeded
+                      - Failed
+                      type: string
+                    pod:
+                      type: string
+                    reference:
+                      description: Reference in the registry.
+                      type: string
+                    seconds:
+                      description: Seconds the transfer took.
+                      type: string
+                    time:
+                      description: Time the transfer started.
+                      format: date-time
+                      type: string
+                  required:
+                  - direction
+                  - namespace
+                  - phase
+                  - pod
+                  - reference
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
             type: object
         type: object
     served: true

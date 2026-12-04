@@ -84,6 +84,13 @@ func (m *Manager) unneeded(ctx context.Context, im *imageMeta) string {
 		}
 		return ""
 	}
+	if im.For != "" {
+		// An exported workload goes with the pod that continues it.
+		if _, err := m.getPod(ctx, im.Namespace, im.For, im.ForUID); apierrors.IsNotFound(err) {
+			return "the pod that continued its workload is gone"
+		}
+		return ""
+	}
 	o := im.Owner
 	if o == nil || o.Kind != "Model" || o.APIVersion != v1alpha1.GroupVersion.String() {
 		return ""

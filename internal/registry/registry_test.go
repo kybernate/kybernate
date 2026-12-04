@@ -1,0 +1,167 @@
+package registry
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/kybernate/kybernate/internal/registry/registrytest"
+)
+
+func image(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "img")
+	for name, content := range map[string]string{
+		"pages-1.img":             strings.Repeat("p", 4096),
+		"core-1.img":              "core",
+		"kybernate-workload.json": `{"pod":"build"}`,
+		"tmpfs/dev-42.tar.gz":     "tar",
+	} {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func client(t *testing.T, reg *registrytest.Registry) *Client {
+	t.Helper()
+	c, err := New(Config{Repository: reg.Host() + "/kybernate/", PlainHTTP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestPushAndPull(t *testing.T) {
+	reg := registrytest.New()
+	defer reg.Close()
+	c := client(t, reg)
+	ctx := context.Background()
+	ref := c.ModelRef("team", "llm", "1a2b3c4d5e", "abcdef012345")
+	if ref != reg.Host()+"/kybernate/models/team/llm:1a2b3c4d5e-abcdef012345" {
+		t.Fatalf("ref %s", ref)
+	}
+	if d, err := c.Resolve(ctx, ref); err != nil || d != "" {
+		t.Fatalf("resolve before push: %q %v", d, err)
+	}
+	src := image(t)
+	res, err := c.Push(ctx, src, ref, map[string]string{AnnotationProfile: "abcdef012345"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Digest == "" || res.Size != 4096+4+15+3 || res.Transferred != res.Size {
+		t.Fatalf("push %+v", res)
+	}
+	if d, err := c.Resolve(ctx, ref); err != nil || d != res.Digest {
+		t.Fatalf("resolve: %q %v", d, err)
+	}
+	// A second push of the same files uploads nothing.
+	again, err := c.Push(ctx, src, c.ModelRef("team", "llm", "1a2b3c4d5e", "other"), nil, nil)
+	if err != nil || again.Transferred != 0 {
+		t.Fatalf("second push: %+v %v", again, err)
+	}
+
+	dst := filepath.Join(t.TempDir(), "copy")
+	got, err := c.Pull(ctx, ref, dst, func(a map[string]string) error {
+		if a[AnnotationProfile] != "abcdef012345" {
+			return errors.New("wrong profile")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Digest != res.Digest || got.Size != res.Size {
+		t.Fatalf("pull %+v", got)
+	}
+	for _, name := range []string{"pages-1.img", "core-1.img", "kybernate-workload.json", "tmpfs/dev-42.tar.gz"} {
+		a, _ := os.ReadFile(filepath.Join(src, name))
+		b, err := os.ReadFile(filepath.Join(dst, name))
+		if err != nil || string(a) != string(b) {
+			t.Fatalf("%s differs: %v", name, err)
+		}
+		if fi, _ := os.Stat(filepath.Join(dst, name)); fi.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode %v", name, fi.Mode())
+		}
+	}
+
+	tags, err := c.Tags(ctx, c.ModelRepository("team", "llm"))
+	if err != nil || len(tags) != 2 {
+		t.Fatalf("tags %v %v", tags, err)
+	}
+	if err := c.Delete(ctx, c.ModelRef("team", "llm", "1a2b3c4d5e", "other")); err != nil {
+		t.Fatal(err)
+	}
+	if tags := reg.Tags("kybernate/models/team/llm"); len(tags) != 1 || tags[0] != "1a2b3c4d5e-abcdef012345" {
+		t.Fatalf("tags after delete %v", tags)
+	}
+	if err := c.Delete(ctx, c.ModelRef("team", "llm", "1a2b3c4d5e", "gone")); err != nil {
+		t.Fatalf("deleting a missing tag: %v", err)
+	}
+}
+
+func TestPullRefusesCorruptFiles(t *testing.T) {
+	reg := registrytest.New()
+	defer reg.Close()
+	c := client(t, reg)
+	ctx := context.Background()
+	ref := c.WorkloadRef("team", "counter-0", "1234abcd")
+	if _, err := c.Push(ctx, image(t), ref, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := reg.Corrupt(4096); n != 1 {
+		t.Fatalf("corrupted %d blobs", n)
+	}
+	_, err := c.Pull(ctx, ref, filepath.Join(t.TempDir(), "copy"), nil)
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("pulled a corrupt image: %v", err)
+	}
+}
+
+func TestPullChecksBeforeDownloading(t *testing.T) {
+	reg := registrytest.New()
+	defer reg.Close()
+	c := client(t, reg)
+	ctx := context.Background()
+	ref := c.WorkloadRef("team", "w", "1")
+	if _, err := c.Push(ctx, image(t), ref, map[string]string{AnnotationProfile: "a"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "copy")
+	_, err := c.Pull(ctx, ref, dst, func(map[string]string) error { return errors.New("other profile") })
+	if err == nil || err.Error() != "other profile" {
+		t.Fatalf("check: %v", err)
+	}
+	if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		t.Fatal("files were written although the check refused the image")
+	}
+}
+
+func TestWithin(t *testing.T) {
+	for _, bad := range []string{"", "/etc/passwd", "..", "../x", "a/../../x"} {
+		if _, err := within("/img", bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	if p, err := within("/img", "a/b.img"); err != nil || p != "/img/a/b.img" {
+		t.Fatalf("%q %v", p, err)
+	}
+}
+
+func TestOff(t *testing.T) {
+	c, err := New(Config{})
+	if c != nil || err != nil {
+		t.Fatalf("empty config: %v %v", c, err)
+	}
+	if _, err := New(Config{Repository: "Not A Registry"}); err == nil {
+		t.Fatal("invalid repository accepted")
+	}
+}
