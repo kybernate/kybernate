@@ -696,6 +696,10 @@ kubectl get gpunodes -o custom-columns=NODE:.metadata.name,PROFILE:.status.profi
 
 Nodes of the same cloud instance type with the same image of the operating system usually share a profile; a mixed fleet usually does not.
 
+The profile also guards the images on a node's own disk. Every image records the profile it was written on, and a node restores only images of its current profile. When an update changes the profile, for example a new driver after a reboot, a new kernel or a new version of Kybernate, the node agent drops the images of the old profile from `status.images` and deletes them. A model's nodes then build their images anew, or fetch them from the registry. Only the image of a pod that still runs stays: a workload suspended to disk without a reboot reads its own image back. Images written before Kybernate 0.9.1 record no profile and are deleted the same way. With an incomplete profile, the node keeps and restores its images as before.
+
+Pin the NVIDIA driver on GPU nodes, for example with `apt-mark hold`, or keep it out of unattended upgrades. An update of the driver packages without a reboot leaves the running kernel module behind the libraries, and CUDA fails on the node until it reboots.
+
 ### Images of models
 
 After a node built the image of a model, its agent pushes the image to `<repository>/models/<namespace>/<model>:<template hash>-<profile>`. Before the gateway builds on another node, it checks whether the registry has the image for that node's profile:

@@ -332,6 +332,32 @@ func TestControllerAdoptsAWrittenImage(t *testing.T) {
 	}
 }
 
+// An image the node no longer lists is forgotten after a grace period, so
+// that the node builds again.
+func TestControllerForgetsAnImageGoneFromTheNode(t *testing.T) {
+	m := testModel("a", 1)
+	hash := m.Status.TemplateHash
+	image := buildPodName(m, hash, "n1")
+	node := &v1alpha1.GPUNode{ObjectMeta: metav1.ObjectMeta{Name: "n1"}}
+	c := &Controller{Client: newClient(t, m, node), Log: quiet()}
+	bk := buildKey{client.ObjectKeyFromObject(m), "n1"}
+	defer func(g time.Duration) { imageGoneGrace = g }(imageGoneGrace)
+	imageGoneGrace = time.Hour
+	if c.imageGone(context.Background(), bk, image) {
+		t.Fatal("an image missing for a moment counts as gone")
+	}
+	imageGoneGrace = 0
+	if !c.imageGone(context.Background(), bk, image) {
+		t.Fatal("an image missing beyond the grace period does not count as gone")
+	}
+	// A listed image is never gone.
+	node.Status.Images = []v1alpha1.DiskImage{{Namespace: "ml", Pod: image, Container: "vllm", SizeBytes: 1, Kept: true}}
+	c.Client = newClient(t, m, node)
+	if c.imageGone(context.Background(), bk, image) {
+		t.Fatal("a listed image counts as gone")
+	}
+}
+
 // Models of the same name and template get images of their own.
 func TestBuildPodNamesDifferPerModel(t *testing.T) {
 	a, b := testModel("llm", 1), testModel("llm", 1)
