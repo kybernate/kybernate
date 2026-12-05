@@ -56,7 +56,21 @@ type Controller struct {
 	fetches  map[buildKey]*fetchState
 	resolved map[string]resolved
 	pruned   map[types.NamespacedName]time.Time
+	// missing records since when the image of a node is missing from its
+	// GPUNode, see imageGone.
+	missing map[buildKey]missingImage
 }
+
+// missingImage is an image a node no longer lists, and since when.
+type missingImage struct {
+	image string
+	since time.Time
+}
+
+// imageGoneGrace is how long the image of a node may be missing from its
+// GPUNode before it counts as gone. The node agent lists its images at least
+// every minute, and a fresh image may not be listed yet.
+var imageGoneGrace = 2 * time.Minute
 
 // buildKey is the build of a model on one node.
 type buildKey struct {
@@ -352,6 +366,13 @@ func (c *Controller) reconcileBuild(ctx context.Context, m *v1alpha1.Model, hash
 			ns.Phase, ns.Message = v1alpha1.ModelUnavailable, why
 		}
 	}()
+	if ns.Image != "" && c.imageGone(ctx, bk, ns.Image) {
+		// The node agent deleted it, for example because it is stale after
+		// an update of the driver; the node builds or fetches again.
+		c.Log.Info("the image is gone from the node", "model", key.String(), "node", ns.Name, "image", ns.Image)
+		ns.Image, ns.TemplateHash, ns.ImageSource = "", "", ""
+		ns.Phase, ns.Message = v1alpha1.ModelPending, "the image is gone from the node"
+	}
 	if ns.Image != "" && ns.TemplateHash == hash {
 		ns.Phase, ns.Message = v1alpha1.ModelReady, ""
 		c.Activator.BuildDone(key, ns.Name)
@@ -518,6 +539,35 @@ func (c *Controller) adoptImage(ctx context.Context, m *v1alpha1.Model, hash str
 		return true
 	}
 	return false
+}
+
+// imageGone reports whether the image of a build has been missing from the
+// GPUNode of its node for longer than imageGoneGrace.
+func (c *Controller) imageGone(ctx context.Context, bk buildKey, image string) bool {
+	n := &v1alpha1.GPUNode{}
+	if err := c.Client.Get(ctx, types.NamespacedName{Name: bk.node}, n); err != nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, img := range n.Status.Images {
+		if img.Namespace == bk.model.Namespace && img.Pod == image {
+			delete(c.missing, bk)
+			return false
+		}
+	}
+	if c.missing == nil {
+		c.missing = map[buildKey]missingImage{}
+	}
+	now := time.Now()
+	if mi, ok := c.missing[bk]; !ok || mi.image != image {
+		c.missing[bk] = missingImage{image: image, since: now}
+	}
+	if now.Sub(c.missing[bk].since) < imageGoneGrace {
+		return false
+	}
+	delete(c.missing, bk)
+	return true
 }
 
 // transient reports errors of the API server worth retrying.

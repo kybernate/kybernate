@@ -39,7 +39,8 @@ func (m *Manager) RunImagePruner(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// PruneImages deletes the kept images that nothing needs any more:
+// PruneImages deletes stale images, see staleImage, unless their source pod
+// still exists, and the kept images that nothing needs any more:
 //
 //   - the namespace of the image is gone, so no pod can restore from it;
 //   - the image was written from a pod of a Model, and that Model is gone;
@@ -56,22 +57,39 @@ func (m *Manager) PruneImages(ctx context.Context) {
 	for _, p := range metas {
 		dir := filepath.Dir(p)
 		im, err := readImageMeta(dir)
-		if err != nil || !im.Keep {
+		if err != nil {
+			continue
+		}
+		if why := m.staleImage(im); why != "" {
+			// Pods restoring from it fail anyway; only a pod that wrote
+			// it may still read it back, its processes never left the node.
+			if _, err := m.getPod(ctx, im.Namespace, im.Pod, im.PodUID); err == nil || !apierrors.IsNotFound(err) {
+				continue
+			}
+			m.pruneImage(dir, im, "it is stale: "+why)
+			continue
+		}
+		if !im.Keep {
 			continue
 		}
 		reason := m.unneeded(ctx, im)
 		if reason == "" || m.inUse(ctx, im) {
 			continue
 		}
-		if err := removeImage(dir); err != nil {
-			m.Log.Warn("deleting a kept image failed", "dir", dir, "error", err)
-			continue
-		}
-		_ = os.Remove(filepath.Dir(dir))
-		_ = os.Remove(filepath.Dir(filepath.Dir(dir)))
-		m.Log.Info("kept image deleted", "image", im.Namespace+"/"+im.Pod, "container", im.Container, "reason", reason)
-		m.changed()
+		m.pruneImage(dir, im, reason)
 	}
+}
+
+// pruneImage deletes the image in dir for reason.
+func (m *Manager) pruneImage(dir string, im *imageMeta, reason string) {
+	if err := removeImage(dir); err != nil {
+		m.Log.Warn("deleting an image failed", "dir", dir, "error", err)
+		return
+	}
+	_ = os.Remove(filepath.Dir(dir))
+	_ = os.Remove(filepath.Dir(filepath.Dir(dir)))
+	m.Log.Info("image deleted", "image", im.Namespace+"/"+im.Pod, "container", im.Container, "reason", reason)
+	m.changed()
 }
 
 // unneeded tells why a kept image is no longer needed, or returns "" if it

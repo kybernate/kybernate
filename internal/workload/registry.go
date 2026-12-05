@@ -262,7 +262,7 @@ func (m *Manager) fetch(ctx context.Context, ref, namespace, name string, adjust
 			return fail(fmt.Errorf("%w: %w", err, registry.ErrCorrupt))
 		}
 		meta.Namespace, meta.Pod, meta.Container = namespace, name, filepath.Base(dir)
-		meta.Keep, meta.Created = true, m.now().UTC()
+		meta.Keep, meta.Created, meta.Profile = true, m.now().UTC(), hash
 		meta.Registry = &imageRegistry{Reference: ref, Digest: res.Digest, Fetched: true}
 		if adjust != nil {
 			adjust(meta)
@@ -314,7 +314,7 @@ func (m *Manager) pushModelImages(ctx context.Context) {
 		ok := true
 		for _, p := range metas {
 			meta, err := readImageMeta(filepath.Dir(p))
-			if err != nil || !meta.Keep || meta.Registry != nil || meta.TemplateHash == "" ||
+			if err != nil || !meta.Keep || meta.Registry != nil || meta.TemplateHash == "" || m.staleImage(meta) != "" ||
 				meta.Owner == nil || meta.Owner.Kind != "Model" || meta.Owner.APIVersion != v1alpha1.GroupVersion.String() {
 				ok = false
 				break
