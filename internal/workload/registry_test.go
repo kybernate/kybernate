@@ -45,7 +45,7 @@ func modelImage(t *testing.T, e *env, pod string) string {
 		t.Fatal(err)
 	}
 	if err := writeImageMeta(dir, &imageMeta{Namespace: "ml", Pod: pod, PodUID: types.UID("uid-" + pod), Container: "main",
-		GPUCount: 1, Visible: []string{"GPU-a"}, Physical: []string{"GPU-a"}, Keep: true, Created: time.Now(), TemplateHash: "1a2b3c4d5e",
+		GPUCount: 1, Visible: []string{"GPU-a"}, Physical: []string{"GPU-a"}, Keep: true, Created: time.Now(), TemplateHash: "1a2b3c4d5e", Profile: e.m.Profile().Hash,
 		Owner: &metav1.OwnerReference{APIVersion: v1alpha1.GroupVersion.String(), Kind: "Model", Name: "llm", UID: "uid-model-llm"}}); err != nil {
 		t.Fatal(err)
 	}

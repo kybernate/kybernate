@@ -83,6 +83,9 @@ type imageMeta struct {
 	// fetched from the registry; the image goes with that pod.
 	For    string    `json:"for,omitempty"`
 	ForUID types.UID `json:"forUID,omitempty"`
+	// Profile is the hash of the profile of the node the image was written
+	// on, see staleImage.
+	Profile string `json:"profile,omitempty"`
 }
 
 var namePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
@@ -190,12 +193,13 @@ func (m *Manager) park(ctx context.Context, key podKey, cs []*container, w *v1al
 			m.failPark(ctx, key, cs, parked, err)
 			return
 		}
+		profile, _ := m.profileHash()
 		m.mu.Lock()
 		meta := &imageMeta{
 			Namespace: key.Namespace, Pod: key.Name, PodUID: c.PodUID, Container: c.Name, GPUCount: c.Count,
 			Visible: slices.Clone(c.Visible), Physical: slices.Clone(c.Physical),
 			Keep: pod.Annotations[AnnotationKeepImage] == "true", Created: m.now().UTC(), LaunchJob: c.Job,
-			TemplateHash: pod.Labels[LabelTemplateHash],
+			TemplateHash: pod.Labels[LabelTemplateHash], Profile: profile,
 		}
 		if owner := metav1.GetControllerOf(pod); owner != nil {
 			meta.Owner = &metav1.OwnerReference{APIVersion: owner.APIVersion, Kind: owner.Kind, Name: owner.Name, UID: owner.UID}
@@ -285,6 +289,9 @@ func (m *Manager) restoreImage(pod *corev1.Pod, c *container, adj *api.Container
 	if err != nil {
 		return fmt.Errorf("no image of pod %s/%s for container %s on node %s: %w", pod.Namespace, name, c.Name, m.NodeName, err)
 	}
+	if why := m.staleImage(meta); why != "" {
+		return fmt.Errorf("the image %s cannot be restored on node %s: %s", dir, m.NodeName, why)
+	}
 	if meta.GPUCount != c.Count {
 		return fmt.Errorf("the image %s holds %d GPUs, the container requests %d", dir, meta.GPUCount, c.Count)
 	}
@@ -346,7 +353,29 @@ func (m *Manager) deleteImage(c *container) {
 	m.changed()
 }
 
-// Images lists the images on the node's disk with their size.
+// staleImage tells why an image cannot be restored on this node, or returns
+// "" if it can, or if that cannot be told. An image holds the state of the
+// processes as the driver, the kernel and the tools of its node left it, so
+// it is restored only on a node with the same profile, as in the registry:
+// after an update of the driver, the kernel, CRIU, runc, cuda-checkpoint or
+// Kybernate, the node builds or writes its images anew. Images written while
+// the profile was incomplete record none and are stale once it is complete.
+func (m *Manager) staleImage(im *imageMeta) string {
+	hash, err := m.profileHash()
+	if err != nil {
+		return ""
+	}
+	switch im.Profile {
+	case hash:
+		return ""
+	case "":
+		return "it records no node profile, so it was written by an older node agent or while the profile was incomplete"
+	}
+	return fmt.Sprintf("it was written on the node profile %s, the node now has the profile %s", im.Profile, hash)
+}
+
+// Images lists the images on the node's disk with their size. Stale images
+// are left out: they cannot be restored and go at the next prune.
 func (m *Manager) Images() []v1alpha1.DiskImage {
 	if m.ImageDir == "" {
 		return nil
@@ -356,7 +385,7 @@ func (m *Manager) Images() []v1alpha1.DiskImage {
 	for _, p := range metas {
 		dir := filepath.Dir(p)
 		meta, err := readImageMeta(dir)
-		if err != nil {
+		if err != nil || m.staleImage(meta) != "" {
 			continue
 		}
 		img := v1alpha1.DiskImage{
