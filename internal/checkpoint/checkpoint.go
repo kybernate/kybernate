@@ -47,7 +47,7 @@ func (t Tool) run(ctx context.Context, args ...string) (string, error) {
 	run := t.Run
 	if run == nil {
 		run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-			return exec.CommandContext(ctx, name, args...).CombinedOutput()
+			return exec.CommandContext(ctx, name, args...).CombinedOutput() // #nosec G204 -- the configured cuda-checkpoint binary
 		}
 	}
 	path := t.Path

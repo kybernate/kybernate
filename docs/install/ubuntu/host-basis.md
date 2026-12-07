@@ -95,6 +95,23 @@ lsmod | grep -E '^nvidia'
 lsmod | grep nouveau || echo "nouveau not loaded"
 ```
 
+**Driver updates and unattended upgrades:** An update of the driver packages takes effect only after a reboot. Until then the loaded kernel module no longer matches the libraries, and CUDA fails on the node. Keep the driver out of unattended upgrades and update it deliberately, together with a reboot (see [Updates](#updates)). Everything else keeps updating unattended:
+
+```bash
+sudo tee /etc/apt/apt.conf.d/51kybernate-nvidia >/dev/null <<'EOF'
+Unattended-Upgrade::Package-Blacklist {
+    "nvidia-";
+    "libnvidia-";
+    "linux-modules-nvidia-";
+    "linux-objects-nvidia-";
+    "linux-signatures-nvidia-";
+};
+EOF
+apt-config dump | grep -A6 '^Unattended-Upgrade::Package-Blacklist'
+```
+
+This keeps no version: `apt full-upgrade` always installs the latest driver of the branch.
+
 **Newer driver branches:** When the Ubuntu archive publishes a higher branch, switch to it. Updates within a branch arrive with `apt upgrade`. For a switch, remove the packages of the old branch first:
 
 ```bash

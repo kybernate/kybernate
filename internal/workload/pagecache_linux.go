@@ -25,6 +25,7 @@ func residentBytes(path string, size int64) (int64, error) {
 	defer func() { _ = unix.Munmap(data) }()
 	page := int64(os.Getpagesize())
 	vec := make([]byte, (size+page-1)/page)
+	// #nosec G103 -- mincore has no wrapper in x/sys.
 	if _, _, errno := unix.Syscall(unix.SYS_MINCORE, uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)), uintptr(unsafe.Pointer(&vec[0]))); errno != 0 {
 		return 0, errno
 	}

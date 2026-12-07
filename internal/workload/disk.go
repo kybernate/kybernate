@@ -295,6 +295,9 @@ func (m *Manager) restoreImage(pod *corev1.Pod, c *container, adj *api.Container
 	if meta.GPUCount != c.Count {
 		return fmt.Errorf("the image %s holds %d GPUs, the container requests %d", dir, meta.GPUCount, c.Count)
 	}
+	if len(meta.Physical) == 0 || len(meta.Visible) != len(meta.Physical) || len(meta.Physical) < meta.GPUCount {
+		return fmt.Errorf("the image %s does not describe its GPUs", dir)
+	}
 	chips := map[string]string{}
 	for _, g := range m.Leases.Pool() {
 		chips[g.UUID] = g.Chip

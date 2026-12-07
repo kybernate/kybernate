@@ -153,8 +153,12 @@ gateway:
   service:
     type: ClusterIP
     port: 80
-  # Largest request body, for example audio uploads.
-  maxBodyBytes: 268435456
+  # Largest request body, for example audio uploads or images.
+  maxBodyBytes: 67108864
+  # Request bodies the gateway holds at once, while it reads them and while
+  # they wait for a replica. Beyond it requests get 429. Keep it well below
+  # the memory limit of the gateway.
+  maxBodyBytesInFlight: 201326592
   # Host memory for standbys and cached images on nodes whose agent has no
   # ramBudget, for example 100Gi, or a share of each node's host memory such
   # as 30%. Without either, the planner keeps only the

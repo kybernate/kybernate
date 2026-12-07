@@ -41,7 +41,7 @@ import (
 func main() {
 	var (
 		listen, metricsAddr, probeAddr string
-		maxBody                        int64
+		maxBody, maxBodyInFlight       int64
 		defaultBudget                  string
 		planInterval, drainTimeout     time.Duration
 		readyTimeout                   time.Duration
@@ -54,7 +54,8 @@ func main() {
 	flag.StringVar(&listen, "listen", ":8080", "address of the OpenAI-compatible API")
 	flag.StringVar(&metricsAddr, "metrics-listen", ":9090", "address of the Prometheus metrics")
 	flag.StringVar(&probeAddr, "health-listen", ":8081", "address of the health probes")
-	flag.Int64Var(&maxBody, "max-body-bytes", 256<<20, "largest request body, for example audio uploads")
+	flag.Int64Var(&maxBody, "max-body-bytes", 64<<20, "largest request body, for example audio uploads")
+	flag.Int64Var(&maxBodyInFlight, "max-body-bytes-in-flight", 192<<20, "request bodies the gateway holds at once; beyond it requests get 429")
 	flag.StringVar(&defaultBudget, "default-ram-budget", "", "host memory for standbys and cached images on nodes whose agent reports no RAM budget, for example 100Gi or 30% of each node's host memory")
 	flag.DurationVar(&planInterval, "plan-interval", time.Minute, "interval of the standby planner")
 	flag.DurationVar(&drainTimeout, "drain-timeout", 10*time.Minute, "how long a replica may finish its requests before it ends for another model")
@@ -83,7 +84,7 @@ func main() {
 		os.Exit(2)
 	}
 	if err := run(log, options{
-		listen: listen, metrics: metricsAddr, probe: probeAddr, maxBody: maxBody, budget: budget, budgetPercent: budgetPercent,
+		listen: listen, metrics: metricsAddr, probe: probeAddr, maxBody: maxBody, maxBodyInFlight: maxBodyInFlight, budget: budget, budgetPercent: budgetPercent,
 		planInterval: planInterval, drainTimeout: drainTimeout, readyTimeout: readyTimeout,
 		leaderElection: leaderElection, leaderNamespace: leaderNamespace, maxBuilds: maxBuilds, registry: reg,
 	}); err != nil {
@@ -95,6 +96,7 @@ func main() {
 type options struct {
 	listen, metrics, probe     string
 	maxBody, budget            int64
+	maxBodyInFlight            int64
 	budgetPercent              float64
 	planInterval, drainTimeout time.Duration
 	readyTimeout               time.Duration
@@ -147,7 +149,7 @@ func run(log *slog.Logger, o options) error {
 	}
 	ctl := &gateway.Controller{
 		Client: mgr.GetClient(), Router: router, Activator: act, Log: log.With("component", "controller"),
-		Builder: &build.Builder{Client: mgr.GetClient(), Log: log.With("component", "build"), HTTP: &http.Client{}, Poll: 2 * time.Second},
+		Builder: &build.Builder{Client: mgr.GetClient(), Log: log.With("component", "build"), HTTP: &http.Client{Timeout: 15 * time.Minute}, Poll: 2 * time.Second},
 	}
 	reg, err := registry.New(o.registry)
 	if err != nil {
@@ -172,8 +174,9 @@ func run(log *slog.Logger, o options) error {
 	}
 	srv := &http.Server{
 		Addr:              o.listen,
-		Handler:           gateway.Handler(router, log.With("component", "proxy"), metrics, o.maxBody),
+		Handler:           gateway.Handler(router, log.With("component", "proxy"), metrics, o.maxBody, o.maxBodyInFlight),
 		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 	if err := mgr.Add(&httpServer{srv: srv, log: log}); err != nil {
 		return err

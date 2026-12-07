@@ -37,6 +37,10 @@ const (
 	// order of CUDA_VISIBLE_DEVICES. It lets the agent recover after a restart.
 	AnnotationVisibleGPUs = "kybernate.io/visible-gpus"
 	// AnnotationGPUCount on a container records how many GPUs it requested.
+	// The device plugin of the lease resource sets it, so the NRI handlers
+	// need not ask the API server for the pod. A pod cannot set annotations
+	// of its containers, unlike their environment, so only a container that
+	// requested the resource has it.
 	AnnotationGPUCount = "kybernate.io/gpu-count"
 	// LabelNode on a GPUWorkload names the node it runs on.
 	LabelNode = "kybernate.io/node"
@@ -46,10 +50,6 @@ const (
 const (
 	DefaultRuntimeClass = "kybernate"
 	DefaultResourceName = "kybernate.io/gpu"
-	// EnvGPUCount is set by the device plugin of the lease resource to the
-	// number of GPUs a container requested. The NRI handlers read it, so that
-	// they need not ask the API server for the pod.
-	EnvGPUCount = "KYBERNATE_GPU_COUNT"
 )
 
 // Checkpointer suspends and restores processes. checkpoint.Driver and

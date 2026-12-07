@@ -262,7 +262,7 @@ func run(log *slog.Logger, o options) error {
 		slots.ResourceName = o.leaseResource
 		slots.Endpoint = "kybernate-slots.sock"
 		slots.Strategy = deviceplugin.StrategyNone
-		slots.CountEnv = workload.EnvGPUCount
+		slots.CountAnnotation = workload.AnnotationGPUCount
 		slots.Conflicts = nil
 		a.Leases = leases
 		a.Workloads = workloads

@@ -28,6 +28,12 @@ jobs:
         uses: golangci/golangci-lint-action@v9
         with:
           version: latest
+      - name: Lint the shim
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+          working-directory: shim
+          args: --config ../.golangci.yml
 
   helm:
     name: Helm chart

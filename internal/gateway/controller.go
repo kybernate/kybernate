@@ -158,6 +158,7 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if err := c.Client.Get(ctx, req.NamespacedName, m); err != nil {
 		if apierrors.IsNotFound(err) {
 			c.Router.RemoveModel(req.NamespacedName)
+			c.forgetModel(req.NamespacedName)
 			return reconcile.Result{}, nil
 		}
 		return reconcile.Result{}, err
@@ -812,6 +813,6 @@ func (c *Controller) writeStatus(ctx context.Context, orig, m *v1alpha1.Model) e
 }
 
 // Handler returns the HTTP handler of the proxy.
-func Handler(r *Router, log *slog.Logger, metrics *Metrics, maxBody int64) http.Handler {
-	return &Proxy{Router: r, Log: log, Metrics: metrics, MaxBody: maxBody}
+func Handler(r *Router, log *slog.Logger, metrics *Metrics, maxBody, maxBodyInFlight int64) http.Handler {
+	return &Proxy{Router: r, Log: log, Metrics: metrics, MaxBody: maxBody, MaxBodyInFlight: maxBodyInFlight}
 }

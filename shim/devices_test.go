@@ -48,3 +48,38 @@ func TestWriteMetaPrefersTheAnnotation(t *testing.T) {
 		t.Fatalf("meta = %+v", m)
 	}
 }
+
+// A symlink in place of a device node is replaced by the node; the file it
+// points to keeps its mode.
+func TestMakeDeviceDoesNotFollowSymlinks(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("mknod needs root")
+	}
+	root, outside := t.TempDir(), t.TempDir()
+	victim := filepath.Join(outside, "shadow")
+	if err := os.WriteFile(victim, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "dev"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(root, "dev/nvidia0")); err != nil {
+		t.Fatal(err)
+	}
+	r, err := openRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	mode := os.FileMode(0o666)
+	if err := makeDevice(r, specs.LinuxDevice{Path: "/dev/nvidia0", Type: "c", Major: 1, Minor: 3, FileMode: &mode}); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(victim); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("the mode outside the root changed: %v", fi.Mode())
+	}
+	fi, err := os.Lstat(filepath.Join(root, "dev/nvidia0"))
+	if err != nil || fi.Mode()&os.ModeCharDevice == 0 || fi.Mode().Perm() != 0o666 {
+		t.Fatalf("no device node: %v %v", fi, err)
+	}
+}

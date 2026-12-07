@@ -408,3 +408,63 @@ func TestPushReplacesAnImageWhoseFetchFailed(t *testing.T) {
 		t.Fatalf("the replaced image does not fetch: %+v", tr)
 	}
 }
+
+// The users of a namespace can change the migration Lease. A pod still
+// continues only the export of its own namespace: the reference in the Lease
+// is ignored, and a source UID that would leave the image directory is
+// refused.
+func TestMigrationIgnoresTheReferenceInTheLease(t *testing.T) {
+	reg := registrytest.New()
+	defer reg.Close()
+	e := registryEnv(t, reg, "prof1")
+	e.exportCounter()
+	l := e.lease("counter")
+	l.Annotations[annotationReference] = reg.Host() + "/kyb/workloads/other/secret:abc"
+	if err := e.c.Update(context.Background(), l); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.migrate("counter-new", "counter"); err == nil || !strings.Contains(err.Error(), "fetching") {
+		t.Fatalf("first create: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		tr := lastTransfer(e)
+		if tr.Direction == v1alpha1.TransferFetch && tr.Phase != v1alpha1.TransferRunning {
+			if tr.Reference != e.m.Registry.WorkloadRef("ml", "counter", "uidcounter") {
+				t.Fatalf("fetched %s", tr.Reference)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no fetch")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestMigrationRefusesAPathInTheSourceUID(t *testing.T) {
+	reg := registrytest.New()
+	defer reg.Close()
+	e := registryEnv(t, reg, "prof1")
+	e.exportCounter()
+	l := e.lease("counter")
+	l.Annotations[annotationSourceUID] = "/../../../ab"
+	if err := e.c.Update(context.Background(), l); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.migrate("counter-new", "counter"); err == nil || !strings.Contains(err.Error(), "invalid source UID") {
+		t.Fatalf("create: %v", err)
+	}
+}
+
+// A GPUNode names only images of the model's own repository to fetch.
+func TestFetchRefusesAReferenceOutsideTheModelRepository(t *testing.T) {
+	reg := registrytest.New()
+	defer reg.Close()
+	b := registryEnv(t, reg, "prof1")
+	ref := reg.Host() + "/kyb/models/other/secret:1a2b3c4d5e-prof1"
+	b.m.fetchModelImage(context.Background(), v1alpha1.ImageFetch{Namespace: "ml", Pod: "llm-build-b", Reference: ref, Model: "llm"})
+	if tr := lastTransfer(b); tr.Reference == ref {
+		t.Fatalf("fetched %+v", tr)
+	}
+}

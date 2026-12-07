@@ -13,8 +13,10 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,8 +26,18 @@ import (
 type Proxy struct {
 	Router *Router
 	Log    *slog.Logger
-	// MaxBody limits the size of a request body, 256 MiB by default.
+	// MaxBody limits the size of a request body, 64 MiB by default.
 	MaxBody int64
+	// MaxBodyInFlight limits the request bodies the gateway holds at once,
+	// while it reads them and while they wait for a replica. A request
+	// beyond it gets 429. 192 MiB by default.
+	MaxBodyInFlight int64
+	// BodyTimeout limits how long reading a request body takes, 5 minutes by
+	// default.
+	BodyTimeout time.Duration
+
+	mu       sync.Mutex
+	inFlight int64
 	// Metrics records requests; nil records nothing.
 	Metrics *Metrics
 	// Transport is used towards the replicas; nil uses a default one.
@@ -39,7 +51,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
 	case r.Method == http.MethodGet && (r.URL.Path == "/v1/models" || r.URL.Path == "/models"):
 		p.models(w)
-	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/"):
+	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/") && path.Clean(r.URL.Path) == r.URL.Path:
 		p.forward(w, r)
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "no route for "+r.Method+" "+r.URL.Path)
@@ -67,9 +79,31 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	limit := p.MaxBody
 	if limit <= 0 {
-		limit = 256 << 20
+		limit = 64 << 20
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if r.ContentLength > limit {
+		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request body too large")
+		return
+	}
+	// Hold room for the whole body before reading it: its length, or the
+	// limit if the client does not tell it.
+	reserved := limit
+	if r.ContentLength >= 0 {
+		reserved = r.ContentLength
+	}
+	if !p.reserve(reserved) {
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "the gateway holds too many request bodies, try again")
+		return
+	}
+	defer p.release(reserved)
+	timeout := p.BodyTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(timeout))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, min(limit, reserved)))
+	_ = rc.SetReadDeadline(time.Time{})
 	if err != nil {
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request body too large or unreadable")
 		return
@@ -186,4 +220,25 @@ func writeError(w http.ResponseWriter, code int, kind, msg string) {
 	}
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": msg, "type": kind, "code": code}})
+}
+
+// reserve takes n bytes of the budget for request bodies.
+func (p *Proxy) reserve(n int64) bool {
+	budget := p.MaxBodyInFlight
+	if budget <= 0 {
+		budget = 192 << 20
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.inFlight+n > budget {
+		return false
+	}
+	p.inFlight += n
+	return true
+}
+
+func (p *Proxy) release(n int64) {
+	p.mu.Lock()
+	p.inFlight -= n
+	p.mu.Unlock()
 }
