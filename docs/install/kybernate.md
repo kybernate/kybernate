@@ -49,7 +49,8 @@ For the [warm tier](#5-run-workloads-on-the-kybernate-pool), `cuda-checkpoint` m
 
 ```bash
 helm install kybernate oci://ghcr.io/kybernate/charts/kybernate \
-  --namespace kybernate-system --create-namespace
+  --namespace kybernate-system --create-namespace \
+  --set distribution=kubeadm    # k3s (default), rke2, kubeadm, k0s or microk8s
 ```
 
 ### With the Helm controller of K3s or RKE2

@@ -162,6 +162,8 @@ Because a frozen model generation can be resumed more than once, Kybernate can a
   - [K3s, multi node](docs/install/ubuntu/k3s/multi-node.md): embedded etcd, every node is control plane and worker
   - [RKE2, single node](docs/install/ubuntu/rke2/single-node.md)
   - [RKE2, multi node](docs/install/ubuntu/rke2/multi-node.md): embedded etcd, servers and agents, Pod Security with the CIS profile
+  - [Kubernetes with kubeadm, single node](docs/install/ubuntu/kubeadm/single-node.md): containerd from the Ubuntu archive or Docker's, Calico
+  - [Kubernetes with kubeadm, multi node](docs/install/ubuntu/kubeadm/multi-node.md): stacked etcd, control plane nodes and workers
 - [Installing Kybernate](docs/install/kybernate.md): Helm chart from `oci://ghcr.io/kybernate/charts/kybernate`, GPU inventory, reservations, leases, the warm and the disk tier, images and standbys, models and the gateway
 
 Every component is installed in its latest release from its upstream source. Nothing is pinned.

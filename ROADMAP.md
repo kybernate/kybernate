@@ -14,7 +14,7 @@ Kybernate is built in phases. Each phase ends with documented, reproducible acce
 | 8 | Full dashboard, model readiness at zero replicas, actions and access control | `dashboard`, `kybernate` | done in `v0.8.0`, see [acceptance](docs/acceptance/phase-8.md) |
 | 9 | Registry for snapshots between nodes with the same profile, and migration of stateful workloads | `kybernate`, `dashboard` | done in `v0.9.0`, see [acceptance](docs/acceptance/phase-9.md) |
 | 10 | RKE2 | `kybernate` | done |
-| 11 | Kubernetes vanilla (kubeadm) | `kybernate` | planned |
+| 11 | Kubernetes vanilla (kubeadm) | `kybernate` | done |
 | 12 | k0s | `kybernate` | planned |
 | 13 | MicroK8s | `kybernate` | planned |
 | 14 | RHEL and related distributions | `kybernate` | planned |
@@ -159,9 +159,10 @@ Since 0.10 the chart value `distribution` holds the paths of each distribution, 
 
 ### Phase 11 – Kubernetes vanilla (kubeadm)
 
-- The upstream reference. containerd, runc and the CNI plugins are installed on the host in their latest releases.
-- Control plane as static pods, with stacked etcd for multi node.
-- Nodes join through the IP address of the first control-plane node. HA endpoint options are documented separately.
+- The upstream reference. containerd, runc and the CNI plugins come from the Ubuntu archive; hosts with Docker share Docker's `containerd.io`. Calico as pod network, which enforces NetworkPolicies.
+- Control plane as static pods, with stacked etcd for multi node, control plane nodes without taints, and workers.
+- Nodes join through the IP address of the first control-plane node. HA endpoint options are linked from the guide.
+- No Helm controller and no NVIDIA RuntimeClass: the Helm CLI and the RuntimeClass are part of the guide. Swap stays on with `failSwapOn: false`.
 
 ### Phase 12 – k0s
 
