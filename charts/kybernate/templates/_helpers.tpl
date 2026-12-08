@@ -111,12 +111,10 @@ the chart override them one by one, see the helpers below.
   "k3s" $k3s
   "rke2" $k3s
   "kubeadm" (dict "containerdSocket" "/run/containerd/containerd.sock" "kubeletDir" "/var/lib/kubelet" "nriSocket" "/var/run/nri/nri.sock" "nvidiaRuntimeClasses" (list "nvidia"))
-  "k0s" (dict "containerdSocket" "/run/k0s/containerd.sock" "kubeletDir" "/var/lib/k0s/kubelet" "nriSocket" "/var/run/nri/nri.sock" "nvidiaRuntimeClasses" (list "nvidia"))
-  "microk8s" (dict "containerdSocket" "/var/snap/microk8s/common/run/containerd.sock" "kubeletDir" "/var/snap/microk8s/common/var/lib/kubelet" "nriSocket" "/var/run/nri/nri.sock" "nvidiaRuntimeClasses" (list "nvidia"))
 -}}
 {{- $d := .Values.distribution | default "k3s" -}}
 {{- if not (hasKey $all $d) -}}
-{{- fail (printf "distribution %q is unknown; use k3s, rke2, kubeadm, k0s or microk8s" $d) -}}
+{{- fail (printf "distribution %q is unknown; use k3s, rke2 or kubeadm" $d) -}}
 {{- end -}}
 {{- toYaml (get $all $d) -}}
 {{- end -}}

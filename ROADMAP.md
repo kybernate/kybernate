@@ -14,10 +14,7 @@ Kybernate is built in phases. Each phase ends with documented, reproducible acce
 | 8 | Full dashboard, model readiness at zero replicas, actions and access control | `dashboard`, `kybernate` | done in `v0.8.0`, see [acceptance](docs/acceptance/phase-8.md) |
 | 9 | Registry for snapshots between nodes with the same profile, and migration of stateful workloads | `kybernate`, `dashboard` | done in `v0.9.0`, see [acceptance](docs/acceptance/phase-9.md) |
 | 10 | RKE2 | `kybernate` | done |
-| 11 | Kubernetes vanilla (kubeadm) | `kybernate` | planned |
-| 12 | k0s | `kybernate` | planned |
-| 13 | MicroK8s | `kybernate` | planned |
-| 14 | RHEL and related distributions | `kybernate` | planned |
+| 11 | Kubernetes vanilla (kubeadm) | `kybernate` | done |
 
 ## Phase 1 – Foundation: Ubuntu LTS and K3s
 
@@ -137,18 +134,16 @@ Every node still builds its own snapshot of a model. A registry makes that a fal
 
 **Planned acceptance.** Recreate a model with the same template: the node fetches its snapshot from the registry instead of building it and serves requests. A node with another profile builds its own. A corrupt snapshot in the registry is never used, and the node builds instead. Export a stateful workload, continue it in a new pod and check its state; a second pod and the old pod are fenced off. A test cluster without two nodes of the same profile can only verify migration and fetching onto the same node.
 
-## Phases 10 to 13 – More Kubernetes distributions
+## Phases 10 and 11 – RKE2 and kubeadm
 
-Each distribution gets its own phase:
+Each distribution has its own phase:
 
 - installation guides for Ubuntu LTS as a single node and as a multi node
 - integration of the shim into the distribution's containerd
-- the distribution's paths for the containerd socket, the kubelet directory and the runc it ships
-- the full acceptance tests of phases 2 to 7
+- the distribution's paths for the containerd socket, the kubelet directory and the runc it uses
+- the full acceptance tests
 
-The order follows how close each distribution is to the K3s code path.
-
-Since 0.10 the chart value `distribution` holds the paths of each distribution, the node agent reports in the condition `RuntimeReady` whether containerd is set up for Kybernate, and the acceptance scripts take the distribution as a parameter. A new distribution adds its paths there, a section in [containerd for Kybernate](docs/install/containerd.md), its installation guides and a run of all acceptance tests.
+The chart value `distribution` holds the paths of each distribution, the node agent reports in the condition `RuntimeReady` whether containerd is set up for Kybernate, and the acceptance scripts take the distribution as a parameter.
 
 ### Phase 10 – RKE2
 
@@ -159,38 +154,10 @@ Since 0.10 the chart value `distribution` holds the paths of each distribution, 
 
 ### Phase 11 – Kubernetes vanilla (kubeadm)
 
-- The upstream reference. containerd, runc and the CNI plugins are installed on the host in their latest releases.
-- Control plane as static pods, with stacked etcd for multi node.
-- Nodes join through the IP address of the first control-plane node. HA endpoint options are documented separately.
-
-### Phase 12 – k0s
-
-- containerd and runc are shipped and managed by k0s. Kybernate's runtime is added as a drop-in under `/etc/k0s/containerd.d/`.
-- Paths: socket `/run/k0s/containerd.sock`, kubelet directory `/var/lib/k0s/kubelet`.
-- Controllers run no workloads by default. Multi node uses controllers with `--enable-worker` to get hybrid nodes.
-
-### Phase 13 – MicroK8s
-
-- Installed as a snap. containerd and runc run inside the snap and are configured through `containerd-template.toml`.
-- Paths: socket `/var/snap/microk8s/common/run/containerd.sock`, kubelet directory `/var/snap/microk8s/common/var/lib/kubelet`.
-- Classic confinement is required, so that the shim, CRIU and `cuda-checkpoint` are reachable from the snap's containerd.
-- Multi node with dqlite, which becomes highly available automatically from three nodes on.
-
-## Phase 14 – RHEL and related distributions
-
-RHEL and compatible distributions such as Rocky Linux and AlmaLinux, in their current major release.
-
-- Host prerequisites for the RHEL family:
-  - NVIDIA driver from the RHEL-compatible sources
-  - NVIDIA Container Toolkit
-  - CRIU in a current release
-  - `cuda-checkpoint`
-- **SELinux in enforcing mode:** policies and labels for the shim, CRIU and runc, including restoring the SELinux labels of containers.
-- **Guides:** for every Kubernetes distribution that is supported on the RHEL family, as a single node and as a multi node.
-  - RKE2 and K3s come first, because they ship SELinux packages.
-  - MicroK8s is not a target on RHEL.
-  - kubeadm is supported with containerd only. CRI-O stays under evaluation.
-- **Runtime profile:** It includes the operating system and kernel. A checkpoint does not move between an Ubuntu node and a RHEL node.
+- The upstream reference. containerd, runc and the CNI plugins come from the Ubuntu archive; hosts with Docker share Docker's `containerd.io`. Calico as pod network, which enforces NetworkPolicies.
+- Control plane as static pods, with stacked etcd for multi node, control plane nodes without taints, and workers.
+- Nodes join through the IP address of the first control-plane node. HA endpoint options are linked from the guide.
+- No Helm controller and no NVIDIA RuntimeClass: the Helm CLI and the RuntimeClass are part of the guide. Swap stays on with `failSwapOn: false`.
 
 ## Under evaluation
 
@@ -198,6 +165,5 @@ RHEL and compatible distributions such as Rocky Linux and AlmaLinux, in their cu
 
 - **MIG:** A MIG partition could become the unit of a Kybernate pool, so that small models are switched on a share of a large GPU with hardware isolation. A prerequisite is a test on MIG hardware showing that `cuda-checkpoint` checkpoints a process on a MIG partition and restores it on another partition with the same profile. Then the reservation, the inventory and the device plugin would handle MIG devices. Time-slicing and MPS are not planned: they share a GPU without isolating its memory, which works against exclusive GPU leases.
 
-- **CRI-O and OpenShift:** The warm tier works without changes to the runtime. The cold tier needs a different integration path than the containerd shim.
 - **NCCL with the cuMem API:** NCCL allocates the buffers it shares between ranks through the cuMem API by default. `cuda-checkpoint` does not yet support memory shared through `cuMemExportToShareableHandle()`, so Kybernate requires `NCCL_CUMEM_ENABLE=0` for tensor-parallel workloads. This also turns off NCCL features that need the cuMem API, such as NVLS on NVSwitch systems. NVIDIA plans the support for a later driver release, without changes to `cuda-checkpoint` itself. Then the node agent recognizes the capability from the driver version of the node's runtime profile, and the restriction falls away on such nodes.
 - **CRIU's own CUDA plugin:** It gained GPU device mapping on restore in CRIU 4.3. It could replace parts of the orchestration that Kybernate does itself today.

@@ -11,7 +11,7 @@
 # also when it fails; everything it created is deleted.
 #
 # Environment:
-#   KUBECTL     kubectl command, for example "sudo k3s kubectl" or "k0s kubectl" (default kubectl)
+#   KUBECTL     kubectl command, for example "sudo k3s kubectl" (default kubectl)
 #   NS          namespace for the test pods (default kybernate-acceptance)
 #   IMAGE       image with a shell (default ubuntu)
 #   CUDA_IMAGE  a CUDA base image, which sets NVIDIA_VISIBLE_DEVICES=all

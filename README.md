@@ -84,7 +84,7 @@ flowchart TB
             end
         end
 
-        registry["Checkpoint registry<br/>planned"]
+        registry["Checkpoint registry<br/>optional"]
     end
 
     clients -->|requests| proxy
@@ -108,15 +108,15 @@ flowchart TB
     classDef warm fill:#f0913f,stroke:#d2732a,color:#1d2347
     classDef cold fill:#6f7bb8,stroke:#4b5690,color:#ffffff
     classDef kyb fill:#2e365f,stroke:#2e365f,color:#ffffff
-    classDef planned stroke-dasharray: 5 5
+    classDef optional stroke-dasharray: 5 5
     class pool hot
     class ram warm
     class disk cold
     class operator,proxy,agent,shim,deviceplugin kyb
-    class dashboard,registry planned
+    class dashboard,registry optional
 ```
 
-The red, orange and blue boxes show where a model's state lives: hot in VRAM, warm in RAM, cold on disk. Dashed boxes are optional or planned.
+The red, orange and blue boxes show where a model's state lives: hot in VRAM, warm in RAM, cold on disk. Dashed boxes are optional.
 
 
 | Component | Role |
@@ -162,6 +162,8 @@ Because a frozen model generation can be resumed more than once, Kybernate can a
   - [K3s, multi node](docs/install/ubuntu/k3s/multi-node.md): embedded etcd, every node is control plane and worker
   - [RKE2, single node](docs/install/ubuntu/rke2/single-node.md)
   - [RKE2, multi node](docs/install/ubuntu/rke2/multi-node.md): embedded etcd, servers and agents, Pod Security with the CIS profile
+  - [Kubernetes with kubeadm, single node](docs/install/ubuntu/kubeadm/single-node.md): containerd from the Ubuntu archive or Docker's, Calico
+  - [Kubernetes with kubeadm, multi node](docs/install/ubuntu/kubeadm/multi-node.md): stacked etcd, control plane nodes and workers
 - [Installing Kybernate](docs/install/kybernate.md): Helm chart from `oci://ghcr.io/kybernate/charts/kybernate`, GPU inventory, reservations, leases, the warm and the disk tier, images and standbys, models and the gateway
 
 Every component is installed in its latest release from its upstream source. Nothing is pinned.

@@ -21,9 +21,7 @@ The chart value `distribution` tells the node agent where containerd, NRI and th
 | --- | --- | --- | --- |
 | `k3s` (default) | `/run/k3s/containerd/containerd.sock` | `/var/lib/kubelet` | yes |
 | `rke2` | `/run/k3s/containerd/containerd.sock` | `/var/lib/kubelet` | yes |
-| `kubeadm`, containerd on the host, also kind | `/run/containerd/containerd.sock` | `/var/lib/kubelet` | in CI on kind, without GPUs |
-| `k0s` | `/run/k0s/containerd.sock` | `/var/lib/k0s/kubelet` | with phase 12 |
-| `microk8s` | `/var/snap/microk8s/common/run/containerd.sock` | `/var/snap/microk8s/common/var/lib/kubelet` | with phase 13 |
+| `kubeadm`, containerd on the host, also kind | `/run/containerd/containerd.sock` | `/var/lib/kubelet` | yes, and in CI on kind |
 
 Each path can be set on its own as well, see `values.yaml` of the chart.
 
@@ -70,9 +68,23 @@ sudo systemctl restart rke2-server   # rke2-agent on agent nodes
 
 Restarting RKE2 does not stop running containers. On a cluster, restart one node at a time. A template `config-v3.toml.tmpl` as for K3s works with RKE2, too.
 
-### containerd on the host
+### kubeadm and other containerd on the host
 
-With a containerd that you configure yourself, as with kubeadm, add the same two sections to `/etc/containerd/config.toml` and restart containerd. The guides for kubeadm, k0s and MicroK8s follow with their phases of the [roadmap](../../ROADMAP.md).
+containerd 2 imports every file of `/etc/containerd/conf.d`, see the [kubeadm guide](ubuntu/kubeadm/single-node.md#1-containerd). Put the runtime handler there on every GPU node:
+
+```bash
+sudo tee /etc/containerd/conf.d/kybernate.toml >/dev/null <<'EOF'
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.kybernate]
+  runtime_type = "io.containerd.runc.v2"
+  runtime_path = "/usr/local/bin/containerd-shim-kybernate-v2"
+
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.kybernate.options]
+  SystemdCgroup = true
+EOF
+sudo systemctl restart containerd
+```
+
+This works the same with the containerd of the Ubuntu archive and with Docker's `containerd.io`. Restarting containerd does not stop running containers.
 
 ### CRIU options
 

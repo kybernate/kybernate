@@ -1,11 +1,10 @@
 # Default values for the Kybernate chart.
 
-# Kubernetes distribution of the cluster: k3s, rke2, kubeadm, k0s or
-# microk8s. It sets the paths of containerd, NRI and the kubelet and the
-# RuntimeClasses of the NVIDIA runtime; the values below override them one by
-# one. kubeadm stands for a containerd installed on the host with its default
-# paths, as with kind. The paths of k0s and microk8s are taken from their
-# documentation and not tested yet.
+# Kubernetes distribution of the cluster: k3s, rke2 or kubeadm. It sets the
+# paths of containerd, NRI and the kubelet and the RuntimeClasses of the
+# NVIDIA runtime; the values below override them one by one. kubeadm stands
+# for a containerd installed on the host with its default paths, as with
+# kind.
 distribution: k3s
 
 nodeAgent:

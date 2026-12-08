@@ -8,12 +8,7 @@ Kybernate runs on GPU nodes of a Kubernetes cluster. The installation is documen
 | --- | --- | --- | --- |
 | Ubuntu LTS | K3s | [guide](ubuntu/k3s/single-node.md) | [guide](ubuntu/k3s/multi-node.md) |
 | Ubuntu LTS | RKE2 | [guide](ubuntu/rke2/single-node.md) | [guide](ubuntu/rke2/multi-node.md) |
-| Ubuntu LTS | Kubernetes vanilla (kubeadm) | planned (phase 11) | planned (phase 11) |
-| Ubuntu LTS | k0s | planned (phase 12) | planned (phase 12) |
-| Ubuntu LTS | MicroK8s | planned (phase 13) | planned (phase 13) |
-| RHEL and related | per distribution | planned (phase 14) | planned (phase 14) |
-
-Phases refer to the [roadmap](../../ROADMAP.md).
+| Ubuntu LTS | Kubernetes vanilla (kubeadm) | [guide](ubuntu/kubeadm/single-node.md) | [guide](ubuntu/kubeadm/multi-node.md) |
 
 ## How the guides are organised
 
