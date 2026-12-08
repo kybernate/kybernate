@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Acceptance checks for one GPU node prepared with the Ubuntu host
-# prerequisites and K3s (phase 1). Read only: nothing is changed.
+# prerequisites and a Kubernetes distribution (phase 1). Read only: nothing
+# is changed.
 #
-#   sudo hack/acceptance/host-check.sh
+#   sudo hack/acceptance/host-check.sh [k3s|rke2|kubeadm|k0s|microk8s]
 #
+# Without an argument the distribution is detected.
 # Prints one line per check and exits non-zero if a check failed.
 set -uo pipefail
 
@@ -15,6 +17,9 @@ check() { # check <description> <command...>
 	local desc=$1; shift
 	if "$@" >/dev/null 2>&1; then ok "$desc"; else bad "$desc"; fi
 }
+
+. "$(dirname "$0")/distributions.sh"
+distribution_paths "${1:-}" || exit 2
 
 if [[ $EUID -ne 0 ]]; then
 	echo "run as root: sudo $0" >&2
@@ -55,23 +60,28 @@ check "cuda-checkpoint is installed" bash -c 'cuda-checkpoint --help 2>&1 | grep
 # --- Host inventory ---------------------------------------------------------
 check "/etc/kybernate/host-inventory.yaml exists" test -s /etc/kybernate/host-inventory.yaml
 
-# --- K3s --------------------------------------------------------------------
-config=/var/lib/rancher/k3s/agent/etc/containerd/config.toml
+# --- Kubernetes distribution: $DIST ------------------------------------------
+config=$CONTAINERD_CONFIG
 if [[ -f $config ]]; then
-	check "containerd of K3s knows the runtime nvidia" grep -q 'runtimes.*nvidia' "$config"
+	check "containerd of $DIST knows the runtime nvidia" grep -q 'runtimes.*nvidia' "$config"
 	if grep -Eq 'default_runtime_name *= *"nvidia' "$config"; then
 		bad "the NVIDIA runtime is containerd's default runtime"
 	else
 		ok "the NVIDIA runtime is not containerd's default runtime"
 	fi
-	check "K3s ships runc ($(/var/lib/rancher/k3s/data/current/bin/runc --version 2>/dev/null | head -1))" /var/lib/rancher/k3s/data/current/bin/runc --version
-	if [[ -n "$(ls /var/lib/kubelet/device-plugins/nvidia-gpu*.sock 2>/dev/null)" ]]; then
+	if grep -q 'runtimes.*kybernate' "$config"; then
+		ok "containerd of $DIST knows the runtime kybernate (Kybernate's shim)"
+	else
+		note "containerd of $DIST has no runtime kybernate yet; the disk tier needs it"
+	fi
+	check "$DIST ships runc ($("$RUNC" --version 2>/dev/null | head -1))" "$RUNC" --version
+	if [[ -n "$(ls "$KUBELET_DIR"/device-plugins/nvidia-gpu*.sock 2>/dev/null)" ]]; then
 		bad "a socket of the NVIDIA device plugin exists"
 	else
 		ok "no NVIDIA device plugin runs on this node"
 	fi
 else
-	note "K3s not found, K3s checks skipped"
+	bad "containerd configuration of $DIST not found at $config"
 fi
 
 echo "---"

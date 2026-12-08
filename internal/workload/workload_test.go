@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -518,5 +520,27 @@ func TestTheEnvironmentDoesNotRequestGPUs(t *testing.T) {
 	}
 	if free := e.m.Leases.Free(); len(free) != 2 {
 		t.Fatalf("free = %v", free)
+	}
+}
+
+func TestMarkImageDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "images")
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(dir, 0o777)
+	if err := MarkImageDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(dir)
+	if err != nil || fi.Mode().Perm()&0o022 != 0 {
+		t.Fatalf("mode %v %v", fi.Mode(), err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ImageDirMarker)); err != nil {
+		t.Fatal(err)
+	}
+	// Idempotent.
+	if err := MarkImageDir(dir); err != nil {
+		t.Fatal(err)
 	}
 }

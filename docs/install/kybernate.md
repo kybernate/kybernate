@@ -16,7 +16,8 @@ The cluster is set up with one of the [installation guides](README.md). In parti
 
 - The RuntimeClass `nvidia` exists: `kubectl get runtimeclass nvidia`. The node agent uses it to read all GPUs.
 - The node carries the label `nvidia.com/gpu.present=true`. The node agent runs only on these nodes.
-- `cuda-checkpoint` is installed at `/usr/local/bin/cuda-checkpoint`, as in the host prerequisites, and containerd has NRI enabled, which is the default of containerd 2.
+- `cuda-checkpoint` is installed at `/usr/local/bin/cuda-checkpoint`, as in the host prerequisites.
+- containerd is set up for Kybernate as described in [containerd for Kybernate](containerd.md): NRI, CDI, the runtime handler `kybernate` of Kybernate's shim and the CRIU options. The chart value `distribution` (`k3s` by default; `rke2`, `kubeadm`, `k0s` or `microk8s`) tells the node agent where containerd and the kubelet of your distribution are.
 - The NVIDIA Container Toolkit has generated the CDI specification of the GPUs: `nvidia-ctk cdi list` shows `nvidia.com/gpu=<uuid>` for every GPU. The node agent hands GPUs to containers as CDI devices, which needs containerd 2 with CDI, as shipped by K3s.
 - **No NVIDIA device plugin runs.** Kybernate brings its own device plugin. If the NVIDIA device plugin is installed, see [Upgrading from 0.1.0](#upgrading-from-010).
 - **The NVIDIA runtime is not containerd's default runtime**, for example through the K3s option `--default-runtime nvidia`. Otherwise every container runs through the NVIDIA runtime, and an image that sets `NVIDIA_VISIBLE_DEVICES=all`, as the CUDA images do, sees every GPU of the node, reserved or not.
@@ -31,13 +32,14 @@ The cluster is set up with one of the [installation guides](README.md). In parti
 | ClusterRoles `kybernate-viewer`, `kybernate-editor` and `kybernate-admin` | Read `GPUNode`, `GPUWorkload` and `Model` resources; or also change reservations, suspend or resume workloads, manage models and trigger their actions; or also delete GPUNodes and workloads and read the RuntimeClass and the admission policy. They are added to the built-in roles `view`, `edit` and `admin`. |
 | ValidatingAdmissionPolicy `<release>-gpu-access` | Rejects pods that bypass the device plugin, see [How reservations are enforced](#4-how-reservations-are-enforced), and checks the requests of Kybernate workloads |
 | CRD `gpuworkloads.kybernate.io` | One `GPUWorkload` per Kybernate pod, to suspend and resume it, see [Run workloads on the Kybernate pool](#5-run-workloads-on-the-kybernate-pool) |
-| RuntimeClass `kybernate` | Pods with it get GPUs of the Kybernate pool. Its handler is containerd's `runc`, or Kybernate's shim with the disk tier. |
+| RuntimeClass `kybernate` | Pods with it get GPUs of the Kybernate pool. Its handler is Kybernate's shim, or containerd's `runc` without the disk tier. |
 | CRD `models.kybernate.io` | Inference servers that the gateway starts on demand, see [Models and the gateway](#7-models-and-the-gateway) |
 | Deployment and Service `<release>-gateway`, with `gateway.enabled` | The OpenAI-compatible API for all models, which builds their images, keeps their standbys and starts their replicas. Its ClusterRole creates and deletes pods in the namespaces of models. |
+| Optional admission policies | `migratable` only in labelled namespaces, and the narrower scope of `rbac.strict`, see [Optional restrictions](#optional-restrictions) |
 
 The node agent does not request `nvidia.com/gpu`. It sees all GPUs of its node through the RuntimeClass `nvidia` and only has the driver capability `utility`, so it uses no GPU memory and does not block a GPU for other pods.
 
-To learn which GPUs are allocated to pods, the agent reads the kubelet's PodResources API from `/var/lib/kubelet/pod-resources/kubelet.sock`. The socket belongs to root and only root can connect to it, so the agent runs as UID 0, but without any Linux capabilities, without privilege escalation and with a read-only root filesystem. The directory is mounted read-only. If the kubelet of your distribution uses another directory, set `nodeAgent.kubeletPodResourcesPath`. For its device plugin, the agent also mounts the kubelet's device plugin directory `/var/lib/kubelet/device-plugins` to register there, and `/var/run/cdi` read-only to check the CDI specification.
+To learn which GPUs are allocated to pods, the agent reads the kubelet's PodResources API from `<kubelet directory>/pod-resources/kubelet.sock`, the kubelet directory of the `distribution`. The socket belongs to root and only root can connect to it, so the agent runs as UID 0, but without any Linux capabilities, without privilege escalation and with a read-only root filesystem. The directory is mounted read-only. `nodeAgent.kubeletPodResourcesPath` overrides it. For its device plugin, the agent also mounts the kubelet's device plugin directory `/var/lib/kubelet/device-plugins` to register there, and `/var/run/cdi` read-only to check the CDI specification.
 
 For the [warm tier](#5-run-workloads-on-the-kybernate-pool), `cuda-checkpoint` must reach the processes of other containers. The agent therefore runs in the host's PID namespace, with the capability `SYS_PTRACE` and without AppArmor confinement, still not privileged and with seccomp `RuntimeDefault`. It mounts containerd's NRI socket and `cuda-checkpoint` from the host, and gets the driver capability `compute` for `libcuda`. Set `nodeAgent.leases.enabled=false` to run without leases and without these rights.
 
@@ -148,8 +150,9 @@ The conditions of the `GPUNode` show whether the node works as expected:
 | `InventoryReady` | The last refresh succeeded. | `CollectFailed`: NVML failed. `AllocationsFailed`: the kubelet's PodResources API failed. The status keeps the last known inventory. |
 | `DevicePluginReady` | The device plugin is registered with the kubelet. | `ConflictingPlugin`: another device plugin, usually NVIDIA's, serves `nvidia.com/gpu` on the node. `Starting`, `Reregistering` or `RegistrationFailed` while the plugin (re)registers. |
 | `CDIReady` | The CDI specification describes every GPU. | `Incomplete`: GPUs are missing, check `nvidia-ctk cdi list`. `Unreadable`: no or no valid specification in `/var/run/cdi`. |
+| `RuntimeReady` | containerd is set up for Kybernate. | `Incomplete`: the message names what is missing: the NRI connection, CDI or the runtime handler of the shim, see [containerd for Kybernate](containerd.md). |
 
-`DevicePluginReady` and `CDIReady` exist only with the device plugin enabled, `CDIReady` only with `deviceListStrategy: cdi`.
+`DevicePluginReady` and `CDIReady` exist only with the device plugin enabled, `CDIReady` only with `deviceListStrategy: cdi`, `RuntimeReady` only with the leases.
 
 ```bash
 kubectl get gpunode gpu-01 -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
@@ -293,7 +296,11 @@ The pod annotation `kybernate.io/isolation` decides which GPUs a container sees:
 | `strict` (default) | only its leased GPUs | only on the same GPUs. While they are taken, the workload waits. |
 | `migratable` | every GPU of the node's pool, its leased GPUs first in `CUDA_VISIBLE_DEVICES` | on its own GPUs if they are free, otherwise on other free pool GPUs of the same model. |
 
-A process ignoring `CUDA_VISIBLE_DEVICES` could use every pool GPU in a `migratable` container. Use it only for workloads you trust. The pool GPUs a `migratable` container sees are those of the pool when it was created.
+A process ignoring `CUDA_VISIBLE_DEVICES` could use every pool GPU in a `migratable` container. Use it only for workloads you trust. The pool GPUs a `migratable` container sees are those of the pool when it was created. With `nodeAgent.leases.migratable.requireNamespaceLabel: true`, an admission policy allows `migratable` only in namespaces you labelled:
+
+```bash
+kubectl label namespace <namespace> kybernate.io/migratable=true
+```
 
 The device plugin of `kybernate.io/gpu` sets the container annotation `kybernate.io/gpu-count` to the number of GPUs a container requested. The node agent reads it when containerd creates the container, so that it needs no call to the API server there: containerd gives a plugin two seconds, and the API server may be slower while etcd is busy. A pod cannot set annotations of its containers, so only containers that requested `kybernate.io/gpu` get GPUs this way. Containers without the annotation, created before Kybernate 0.9.2, are checked against their pod's runtime class and resources.
 
@@ -320,55 +327,20 @@ The work is done by Kybernate's containerd shim, a runc shim that writes a conta
 
 ### Enable
 
-**1. Register the shim in containerd** on every GPU node, as the runtime handler `kybernate`. The node agent copies the shim to `/usr/local/bin/containerd-shim-kybernate-v2` when it starts. With K3s, extend the generated containerd configuration through a template:
-
-```bash
-sudo tee /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.tmpl >/dev/null <<'EOF'
-{{ template "base" . }}
-
-[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.kybernate]
-  runtime_type = "io.containerd.runc.v2"
-  runtime_path = "/usr/local/bin/containerd-shim-kybernate-v2"
-
-[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.kybernate.options]
-  SystemdCgroup = true
-EOF
-sudo systemctl restart k3s   # k3s-agent on agent nodes
-```
-
-Restarting K3s does not stop running containers. On a cluster, restart one node at a time. Without K3s, add the same two sections to `/etc/containerd/config.toml` and restart containerd.
-
-**2. Set the CRIU options** for runc on every GPU node:
-
-```bash
-sudo tee /etc/criu/runc.conf >/dev/null <<'EOF'
-# NCCL deletes its shared-memory files after opening them: dump them up to 128 MiB each.
-ghost-limit 134217728
-# Semaphores and other unlinked files mapped from /dev/shm.
-link-remap
-# Connections between the processes of a container, for example between tensor-parallel ranks.
-tcp-established
-# Connections not yet accepted, for example a health check arriving while the
-# workload is written: drop them instead of failing.
-skip-in-flight
-EOF
-```
-
-**3. Enable the disk tier in the chart** and switch the RuntimeClass to the shim:
+The disk tier is on by default. It needs Kybernate's shim as the runtime handler `kybernate` in containerd and the CRIU options for runc on every GPU node, see [containerd for Kybernate](containerd.md). The condition `RuntimeReady` of each `GPUNode` tells whether the shim is registered. Budgets and the image directory:
 
 ```yaml
 nodeAgent:
   leases:
-    runtimeHandler: kybernate
     disk:
-      enabled: true
-      containerdSocket: /run/k3s/containerd/containerd.sock   # /run/containerd/containerd.sock without K3s
       imageDir: /var/lib/kybernate/images
       diskBudget: 1Ti        # optional, or a share of the file system such as 80%
     ramBudget: 200Gi         # optional, or a share of the host memory such as 50%
 ```
 
-The handler of a RuntimeClass cannot change. When you switch an installation, delete the RuntimeClass before the upgrade, the chart creates it again; running pods are not affected:
+The node agent marks the image directory with the file `.kybernate-images`. The shim restores only images below a marked directory that belongs to root and that no one else may write to.
+
+The handler of a RuntimeClass cannot change. When you switch an installation from runc to the shim, delete the RuntimeClass before the upgrade, the chart creates it again; running pods are not affected:
 
 ```bash
 kubectl delete runtimeclass kybernate
@@ -528,6 +500,55 @@ gateway:
 
 It runs as a Deployment with one replica in the release namespace, with the Service `<release>-gateway` on port 80. Clients use it like any OpenAI-compatible server: `GET /v1/models` lists the models, `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings` and the other `POST /v1/...` endpoints are forwarded to a replica of the model named in the field `model`, also in multipart requests such as audio transcriptions. Responses are streamed as they come. Prometheus metrics are on port 9090 of the Service, `kybernate_gateway_*`.
 
+### Names and API keys
+
+Clients name a model in the field `model` as `<namespace>/<name>`, for example `ml/qwen` or `ml/Qwen/Qwen3-8B`, for the name of the `Model` and every entry of `servedNames`. The gateway hands the server the name without the namespace, so the server serves the names as they are in the `Model`.
+
+The names alone, such as `qwen`, work too, for models in the namespaces of `gateway.shortNames.namespaces`. By default these are all namespaces; when models in different namespaces serve the same name, the oldest model gets the requests for it and the others report the conflict in `status.message`. Limit short names to namespaces you trust, so that no other namespace can take a name over:
+
+```yaml
+gateway:
+  shortNames:
+    namespaces: [ml]     # [] for none
+```
+
+A model with API keys takes only requests that send one of them as `Authorization: Bearer <key>`; others get 401. Only the SHA-256 hash of a key is stored in the `Model`:
+
+```bash
+KEY=$(openssl rand -hex 32)
+printf %s "$KEY" | sha256sum      # the hash for spec.access.apiKeys
+```
+
+```yaml
+spec:
+  access:
+    apiKeys:
+      - name: chat-frontend
+        sha256: <hash>
+```
+
+`gateway.requireAPIKeys: true` refuses requests for models without keys. The gateway passes the `Authorization` header on to the server.
+
+### NetworkPolicies
+
+API keys only help if clients cannot call the pods of a model directly. With a CNI that enforces NetworkPolicies, such as the one built into K3s, Canal or Cilium:
+
+```yaml
+gateway:
+  networkPolicy:
+    enabled: true
+    # Optional: who may call the gateway's API, for example the ingress controller.
+    from:
+      - namespaceSelector:
+          matchLabels: { kubernetes.io/metadata.name: kube-system }
+    # Optional: who else may reach the pods of models, for example Prometheus.
+    modelsFrom:
+      - namespaceSelector:
+          matchLabels: { kubernetes.io/metadata.name: monitoring }
+```
+
+The gateway then keeps the NetworkPolicy `kybernate-models` in every namespace with models: only the gateway and `modelsFrom` reach pods with the label `kybernate.io/model`. It deletes the policy with the last model of the namespace. The probes of the kubelet come from the node and stay allowed in common CNIs.
+
 ### A model
 
 ```yaml
@@ -565,8 +586,7 @@ spec:
               kybernate.io/gpu: 1
 ```
 
-- The server must serve the model's name and every name in `servedNames`, because the gateway forwards requests unchanged.
-- The gateway serves the names of all models of the cluster. When models in different namespaces have the same name, the oldest model gets the requests for it; the others report the conflict in `status.message` and keep their other names.
+- The server must serve the model's name and every name in `servedNames`. The gateway forwards requests unchanged, except that it removes the namespace from the field `model`, see [Names and API keys](#names-and-api-keys).
 - The gateway adds its labels, the annotations of section 6 and the readiness gate `kybernate.io/gpu-ready` to the pods and pins each pod to the node it chose. `nodeSelector` and `affinity` of the template are dropped; use `placement`. The pods belong to the model and are deleted with it.
 - The template follows the rules of the disk tier: CRIU must support the server, and its internal sockets must use the loopback interface.
 - `kubectl get models -A` shows the phase, the nodes, the ready replicas and the standbys. `status.nodes` has an entry per node with the phase of its image, the image, its replicas, standbys and plan. `status.pods` lists the pods with their node and their roles `Build`, `Standby` and `Replica`, `status.lastActivation` the last start on demand with its node, source and duration.
@@ -686,7 +706,7 @@ A checkpoint restores only on a node that matches the one it was written on. Eve
 - the number of CPUs and of those with `thermal_throttle`, because containerd masks a path per CPU;
 - whether `/sys/devices/virtual/powercap` exists;
 - hashes of the host's `criu`, `runc` and `cuda-checkpoint`;
-- the version of Kybernate.
+- the format version of Kybernate's images, which changes only when a release can no longer restore older images.
 
 `status.profile.hash` identifies the profile. Images move only between nodes with the same hash. A node whose profile is incomplete (`complete: false`, see `missing`) shares nothing.
 
@@ -696,7 +716,7 @@ kubectl get gpunodes -o custom-columns=NODE:.metadata.name,PROFILE:.status.profi
 
 Nodes of the same cloud instance type with the same image of the operating system usually share a profile; a mixed fleet usually does not.
 
-The profile also guards the images on a node's own disk. Every image records the profile it was written on, and a node restores only images of its current profile. When an update changes the profile, for example a new driver after a reboot, a new kernel or a new version of Kybernate, the node agent drops the images of the old profile from `status.images` and deletes them. A model's nodes then build their images anew, or fetch them from the registry. Only the image of a pod that still runs stays: a workload suspended to disk without a reboot reads its own image back. Images written before Kybernate 0.9.1 record no profile and are deleted the same way. With an incomplete profile, the node keeps and restores its images as before.
+The profile also guards the images on a node's own disk. Every image records the profile it was written on, and a node restores only images of its current profile. When an update changes the profile, for example a new driver after a reboot, a new kernel or a new image format of Kybernate, the node agent drops the images of the old profile from `status.images` and deletes them. A model's nodes then build their images anew, or fetch them from the registry. Only the image of a pod that still runs stays: a workload suspended to disk without a reboot reads its own image back. Images written before Kybernate 0.9.1 record no profile and are deleted the same way. With an incomplete profile, the node keeps and restores its images as before.
 
 Keep the NVIDIA driver out of unattended upgrades on GPU nodes, as described in [host prerequisites](ubuntu/host-basis.md#2-nvidia-driver). An update of the driver packages without a reboot leaves the running kernel module behind the libraries, and CUDA fails on the node until it reboots. The new driver also changes the node's profile, so its images are built anew.
 
@@ -710,7 +730,20 @@ After a node built the image of a model, its agent pushes the image to `<reposit
 
 A node with the same profile also waits while another node builds the image, rather than building it a second time. If a fetch fails, the node builds after all and does not fetch that image again for 30 minutes. A failed fetch can be an unreachable registry, a digest that does not match, or a different profile.
 
-A fetch writes into `.fetch` below the image directory first and moves the image into place only after all checks have passed. An incomplete or damaged copy is therefore never used. `status.transfers` of a GPUNode lists the recent pushes and fetches.
+A fetch writes into `.fetch` below the image directory first and moves the image into place only after all checks have passed. An incomplete or damaged copy is therefore never used. A fetch takes the size of the image from the disk budget before it starts and is refused if the budget has no room for it. `status.transfers` of a GPUNode lists the recent pushes and fetches.
+
+### Signed images
+
+Whoever may push to the registry could put an image there that nodes of a profile fetch. With signing, nodes fetch only images that a node agent of the cluster pushed:
+
+```yaml
+registry:
+  signing:
+    enabled: true
+    secretName: ""      # empty: the chart creates a key once and keeps it
+```
+
+The node agents sign every image they push with an HMAC over the repository, Kybernate's annotations and every file, with a key from a Secret. Before a fetch they check the signature; an image without a valid one is not fetched, and the node builds its own. Clusters that share images need the same key: create a Secret with the key `key`, at least 32 bytes, in each cluster and name it in `secretName`. Images pushed before signing was turned on are built once more.
 
 When the current template of a model is ready on a node, the gateway deletes the images of older templates from the registry. When a model is deleted, the gateway deletes all its images. Both need a registry that allows deletes. Images of models deleted while the gateway was not running stay; a retention policy of the registry removes them.
 
@@ -743,6 +776,20 @@ The Lease belongs to the new pod and goes with it. To move the workload again, e
 - An exported workload keeps its connections only within the pod. Clients reconnect to the new pod.
 - Images of models deleted while the gateway was not running stay in the registry.
 
+## Optional restrictions
+
+The defaults keep a simple setup simple. Clusters shared by several teams can narrow things further:
+
+| Value | Effect |
+| --- | --- |
+| `nodeAgent.leases.migratable.requireNamespaceLabel: true` | `kybernate.io/isolation: migratable` only in namespaces labelled `kybernate.io/migratable=true`, see [Isolation](#isolation). |
+| `rbac.strict: true` | Admission policies narrow Kybernate's own components: a node agent changes only the `GPUNode` of its node and the `GPUWorkloads` on it, the gateway creates only pods of `Models`, and only both set `spec.fetchImages` and `spec.cachedImages` of a `GPUNode`. The node of an agent comes from its service account token, which names it from Kubernetes 1.32 on. |
+| `rbac.aggregateToDefaultRoles: false` | `kybernate-viewer` and `kybernate-editor` are no longer part of the built-in `view` and `edit`; grant them one by one. |
+| `gateway.shortNames.namespaces`, `gateway.requireAPIKeys`, `gateway.networkPolicy` | See [Names and API keys](#names-and-api-keys) and [NetworkPolicies](#networkpolicies). |
+| `registry.signing.enabled: true` | See [Signed images](#signed-images). |
+
+Ephemeral containers, for example from `kubectl debug`, may not set `NVIDIA_VISIBLE_DEVICES` in the namespaces the admission policy covers. Variables that a pod takes from a ConfigMap or Secret through `envFrom` are not checked, because the policy cannot see them. With `deviceListStrategy: cdi` they reach no GPU anyway, as long as the NVIDIA runtime is not containerd's default.
+
 ## Update
 
 ```bash
@@ -759,6 +806,13 @@ kubectl -n kube-system wait --for=condition=complete job/helm-install-kybernate 
 ```
 
 The chart upgrades the CRD together with everything else.
+
+### Upgrading to 0.10
+
+- **The disk tier is on by default** and the RuntimeClass `kybernate` uses Kybernate's shim. Register the shim in containerd first, see [containerd for Kybernate](containerd.md), and delete the RuntimeClass before the upgrade if it still uses runc: `kubectl delete runtimeclass kybernate`. To stay without the disk tier, set the values of [Without the disk tier](containerd.md#without-the-disk-tier).
+- **Paths come from `distribution`.** The default `k3s` sets containerd's socket of K3s, which earlier releases left to you. If you set `nodeAgent.leases.disk.containerdSocket` for K3s, you can drop it; on other distributions set `distribution`.
+- **Images are built once more.** The node profile now holds the format version of the images instead of the version of Kybernate, so that later updates keep the images. Images of earlier releases do not match and are deleted.
+- **Model names with the namespace.** Clients can keep using the names alone, as long as `gateway.shortNames` allows their namespace, which it does by default.
 
 ### Upgrading from 0.1.0
 

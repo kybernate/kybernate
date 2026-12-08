@@ -14,6 +14,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
+	"github.com/kybernate/kybernate/internal/gateway/demand"
+	"github.com/kybernate/kybernate/internal/gateway/router"
 	"github.com/kybernate/kybernate/internal/registry"
 	"github.com/kybernate/kybernate/internal/registry/registrytest"
 )
@@ -33,7 +35,7 @@ func registryController(t *testing.T, objs ...client.Object) (*Controller, clien
 		t.Fatal(err)
 	}
 	c := newClient(t, objs...)
-	r := NewRouter()
+	r := router.New()
 	ctl := &Controller{Client: c, Router: r, Activator: &Activator{Client: c, Router: r, Log: quiet()}, Log: quiet(), Registry: rc,
 		ctx: context.Background(), builds: map[buildKey]string{}, failed: map[buildKey]*buildFailure{}}
 	return ctl, c, rc, reg
@@ -110,7 +112,7 @@ func TestFetchInsteadOfBuild(t *testing.T) {
 		s.Transfers = []v1alpha1.ImageTransfer{{Direction: v1alpha1.TransferFetch, Namespace: "ml", Pod: pod, Reference: ref,
 			Phase: v1alpha1.TransferSucceeded, Seconds: "12.50"}}
 	})
-	ctl.Router.SetModel(ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 1, MaxReplicas: 1}, nil)
+	ctl.Router.SetModel(router.ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 1, MaxReplicas: 1}, nil)
 	if !ctl.adoptImage(ctx, m, hash, ns) || ns.Phase != v1alpha1.ModelReady || ns.ImageSource != v1alpha1.ImageFromRegistry || ns.Image != pod {
 		t.Fatalf("after the fetch %+v", ns)
 	}
@@ -118,7 +120,7 @@ func TestFetchInsteadOfBuild(t *testing.T) {
 		t.Fatalf("the fetch stayed in the spec: %+v", fs)
 	}
 	var fetch float64
-	ctl.Router.withStats(keyA, func(s *stats) { fetch = s.fetch })
+	ctl.Router.WithStats(keyA, func(s *demand.Stats) { fetch = s.Fetch })
 	if fetch != 12.5 || ctl.Fetching(keyA, "n2") {
 		t.Fatalf("fetch seconds %v", fetch)
 	}

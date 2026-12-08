@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -138,6 +139,7 @@ type Manager struct {
 	exporting  map[podKey]bool
 	migrated   map[podKey]migration
 	kick       chan struct{}
+	nri        atomic.Pointer[nriState]
 }
 
 type podKey struct{ Namespace, Name string }

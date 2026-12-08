@@ -21,7 +21,7 @@ func node(t *testing.T, cpus int, throttle, powercap bool, flags string) Reader 
 	t.Helper()
 	d := t.TempDir()
 	r := Reader{Proc: filepath.Join(d, "proc"), Sys: filepath.Join(d, "sys"), HostRoot: filepath.Join(d, "host"),
-		CUDACheckpoint: filepath.Join(d, "cuda-checkpoint"), Version: "1.0.0"}
+		CUDACheckpoint: filepath.Join(d, "cuda-checkpoint")}
 	write(t, filepath.Join(r.Proc, "sys", "kernel", "osrelease"), "7.0.0-15-generic\n")
 	info := ""
 	for i := 0; i < cpus; i++ {
@@ -54,6 +54,16 @@ func TestRead(t *testing.T) {
 	}
 	if len(p.Hash) != 12 {
 		t.Fatalf("hash %q", p.Hash)
+	}
+	if p.ImageFormat != ImageFormat {
+		t.Fatalf("image format %d", p.ImageFormat)
+	}
+	// A new image format changes the hash, so that images of the old one
+	// are built again.
+	next := p
+	next.ImageFormat++
+	if Hash(next) == p.Hash {
+		t.Fatal("the image format does not change the hash")
 	}
 	// The same node gives the same hash; the order of the flags does not matter.
 	same := node(t, 4, true, true, "fpu avx sse").Read("580.65", []string{"0x2504"})

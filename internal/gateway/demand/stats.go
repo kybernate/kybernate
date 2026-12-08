@@ -1,4 +1,4 @@
-package gateway
+package demand
 
 import (
 	"math"
@@ -67,8 +67,8 @@ type ramp struct {
 	requests int
 }
 
-// stats is what the gateway learns about the demand for one model.
-type stats struct {
+// Stats is what the gateway learns about the demand for one model.
+type Stats struct {
 	rate, rateLong, demand decayRate
 	weekly                 [hoursPerWeek]float64
 	hour                   time.Time // start of the hour being counted
@@ -77,8 +77,8 @@ type stats struct {
 	rampRequests           float64
 	open                   *ramp
 	standby, image, cached float64
-	build                  float64
-	fetch                  float64
+	Build                  float64
+	Fetch                  float64
 	standbyBytes           int64
 	dirty                  bool
 	// nodes are the start times per node.
@@ -94,7 +94,7 @@ type nodeTimes struct {
 // maxNodeTimes limits the nodes with times of their own in the status.
 const maxNodeTimes = 16
 
-func (s *stats) node(name string, now time.Time) *nodeTimes {
+func (s *Stats) Node(name string, now time.Time) *nodeTimes {
 	if name == "" {
 		return &nodeTimes{}
 	}
@@ -110,8 +110,8 @@ func (s *stats) node(name string, now time.Time) *nodeTimes {
 	return n
 }
 
-func newStats(now time.Time) *stats {
-	return &stats{
+func NewStats(now time.Time) *Stats {
+	return &Stats{
 		rate:     decayRate{halfLife: 5 * time.Minute},
 		rateLong: decayRate{halfLife: 6 * time.Hour},
 		demand:   decayRate{halfLife: time.Hour},
@@ -129,7 +129,7 @@ func hourOfWeek(t time.Time) int {
 
 // roll moves the hour being counted forward to now, folding finished hours
 // into the weekly profile.
-func (s *stats) roll(now time.Time) {
+func (s *Stats) roll(now time.Time) {
 	cur := now.UTC().Truncate(time.Hour)
 	for i := 0; s.hour.Before(cur) && i < hoursPerWeek; i++ {
 		h := hourOfWeek(s.hour)
@@ -140,7 +140,7 @@ func (s *stats) roll(now time.Time) {
 	s.hour = cur
 }
 
-func (s *stats) closeRamp(now time.Time) {
+func (s *Stats) closeRamp(now time.Time) {
 	if s.open == nil || now.Sub(s.open.start) < rampWindow {
 		return
 	}
@@ -158,8 +158,8 @@ func (s *stats) closeRamp(now time.Time) {
 	s.dirty = true
 }
 
-// request records an arriving request.
-func (s *stats) request(now time.Time) {
+// Request records an arriving Request.
+func (s *Stats) Request(now time.Time) {
 	s.closeRamp(now)
 	s.rate.add(now)
 	s.rateLong.add(now)
@@ -169,8 +169,8 @@ func (s *stats) request(now time.Time) {
 	s.dirty = true
 }
 
-// demandEvent records that the model needed another replica.
-func (s *stats) demandEvent(now time.Time, first bool) {
+// DemandEvent records that the model needed another replica.
+func (s *Stats) DemandEvent(now time.Time, first bool) {
 	s.closeRamp(now)
 	s.roll(now)
 	s.demand.add(now)
@@ -191,9 +191,9 @@ func mean(cur, x float64) float64 {
 	return (1-timeWeight)*cur + timeWeight*x
 }
 
-// activated records the time to a ready replica on a node.
-func (s *stats) activated(node string, source v1alpha1.ActivationSource, cached bool, seconds float64) {
-	n := s.node(node, time.Now())
+// Activated records the time to a ready replica on a node.
+func (s *Stats) Activated(node string, source v1alpha1.ActivationSource, cached bool, seconds float64) {
+	n := s.Node(node, time.Now())
 	switch {
 	case source == v1alpha1.SourceStandby:
 		s.standby = mean(s.standby, seconds)
@@ -210,32 +210,32 @@ func (s *stats) activated(node string, source v1alpha1.ActivationSource, cached 
 
 // built records the time a build on a node took, from the start of its
 // pod to the written image.
-// fetched records the time a fetch of the image from the registry took.
-func (s *stats) fetched(seconds float64) {
-	s.fetch = mean(s.fetch, seconds)
+// Fetched records the time a fetch of the image from the registry took.
+func (s *Stats) Fetched(seconds float64) {
+	s.Fetch = mean(s.Fetch, seconds)
 	s.dirty = true
 }
 
-func (s *stats) built(node string, seconds float64) {
-	s.build = mean(s.build, seconds)
-	n := s.node(node, time.Now())
+func (s *Stats) Built(node string, seconds float64) {
+	s.Build = mean(s.Build, seconds)
+	n := s.Node(node, time.Now())
 	n.build = mean(n.build, seconds)
 	s.dirty = true
 }
 
-// expected is the expected number of demand events in the next hour: the
+// Expected is the Expected number of demand events in the next hour: the
 // larger of the recent rate and the weekly profile of the coming hour, so
 // that a known rush is prepared for before it starts.
-func (s *stats) expected(now time.Time) float64 {
+func (s *Stats) Expected(now time.Time) float64 {
 	s.roll(now)
 	return math.Max(s.demand.at(now)*3600, s.weekly[hourOfWeek(now.Add(time.Hour))])
 }
 
-// timesOn are the start times on a node, the means of the model where the
+// TimesOn are the start times on a node, the means of the model where the
 // node has no measurement yet, and the build time.
-func (s *stats) timesOn(node string) (standby, cached, image, build float64) {
-	standby, cached, image = s.times()
-	build = s.build
+func (s *Stats) TimesOn(node string) (standby, cached, image, build float64) {
+	standby, cached, image = s.Times()
+	build = s.Build
 	n := s.nodes[node]
 	if n == nil {
 		return
@@ -255,7 +255,7 @@ func (s *stats) timesOn(node string) (standby, cached, image, build float64) {
 	return
 }
 
-func (s *stats) times() (standby, cached, image float64) {
+func (s *Stats) Times() (standby, cached, image float64) {
 	standby, cached, image = s.standby, s.cached, s.image
 	if standby == 0 {
 		standby = defaultStandbySeconds
@@ -269,7 +269,7 @@ func (s *stats) times() (standby, cached, image float64) {
 	return
 }
 
-func formatFloat(f float64) string {
+func FormatFloat(f float64) string {
 	return strconv.FormatFloat(f, 'f', 4, 64)
 }
 
@@ -278,26 +278,26 @@ func parseFloat(s string) float64 {
 	return f
 }
 
-// tick closes a ramp-up window that has passed, so that it is written even
+// Tick closes a ramp-up window that has passed, so that it is written even
 // when no request follows it.
-func (s *stats) tick(now time.Time) {
+func (s *Stats) Tick(now time.Time) {
 	s.closeRamp(now)
 }
 
-// export returns the statistics for the status of the Model.
-func (s *stats) export(now time.Time) v1alpha1.ModelStats {
+// Export returns the statistics for the status of the Model.
+func (s *Stats) Export(now time.Time) v1alpha1.ModelStats {
 	s.closeRamp(now)
 	s.roll(now)
 	out := v1alpha1.ModelStats{
-		RequestRate:     formatFloat(s.rate.at(now)),
-		RequestRateLong: formatFloat(s.rateLong.at(now)),
-		DemandRate:      formatFloat(s.demand.at(now) * 3600),
+		RequestRate:     FormatFloat(s.rate.at(now)),
+		RequestRateLong: FormatFloat(s.rateLong.at(now)),
+		DemandRate:      FormatFloat(s.demand.at(now) * 3600),
 		RampUp:          append([]int32(nil), s.rampUp...),
 		StandbyBytes:    s.standbyBytes,
 		UpdateTime:      &metav1.Time{Time: now},
 	}
 	if s.rampRequests > 0 {
-		out.RampRequests = formatFloat(s.rampRequests)
+		out.RampRequests = FormatFloat(s.rampRequests)
 	}
 	nonZero := false
 	weekly := make([]int32, hoursPerWeek)
@@ -309,19 +309,19 @@ func (s *stats) export(now time.Time) v1alpha1.ModelStats {
 		out.WeeklyDemand = weekly
 	}
 	if s.standby > 0 {
-		out.StandbySeconds = formatFloat(s.standby)
+		out.StandbySeconds = FormatFloat(s.standby)
 	}
 	if s.image > 0 {
-		out.ImageSeconds = formatFloat(s.image)
+		out.ImageSeconds = FormatFloat(s.image)
 	}
 	if s.cached > 0 {
-		out.CachedImageSeconds = formatFloat(s.cached)
+		out.CachedImageSeconds = FormatFloat(s.cached)
 	}
-	if s.fetch > 0 {
-		out.FetchSeconds = formatFloat(s.fetch)
+	if s.Fetch > 0 {
+		out.FetchSeconds = FormatFloat(s.Fetch)
 	}
-	if s.build > 0 {
-		out.BuildSeconds = formatFloat(s.build)
+	if s.Build > 0 {
+		out.BuildSeconds = FormatFloat(s.Build)
 	}
 	names := make([]string, 0, len(s.nodes))
 	for n := range s.nodes {
@@ -340,16 +340,16 @@ func (s *stats) export(now time.Time) v1alpha1.ModelStats {
 		n := s.nodes[name]
 		ns := v1alpha1.ModelNodeStats{Name: name}
 		if n.standby > 0 {
-			ns.StandbySeconds = formatFloat(n.standby)
+			ns.StandbySeconds = FormatFloat(n.standby)
 		}
 		if n.cached > 0 {
-			ns.CachedImageSeconds = formatFloat(n.cached)
+			ns.CachedImageSeconds = FormatFloat(n.cached)
 		}
 		if n.image > 0 {
-			ns.ImageSeconds = formatFloat(n.image)
+			ns.ImageSeconds = FormatFloat(n.image)
 		}
 		if n.build > 0 {
-			ns.BuildSeconds = formatFloat(n.build)
+			ns.BuildSeconds = FormatFloat(n.build)
 		}
 		out.Nodes = append(out.Nodes, ns)
 	}
@@ -357,9 +357,9 @@ func (s *stats) export(now time.Time) v1alpha1.ModelStats {
 	return out
 }
 
-// load restores statistics from the status of the Model, after a restart
+// Load restores statistics from the status of the Model, after a restart
 // of the gateway.
-func (s *stats) load(in v1alpha1.ModelStats, now time.Time) {
+func (s *Stats) Load(in v1alpha1.ModelStats, now time.Time) {
 	at := now
 	if in.UpdateTime != nil {
 		at = in.UpdateTime.Time
@@ -375,8 +375,8 @@ func (s *stats) load(in v1alpha1.ModelStats, now time.Time) {
 	s.standby = parseFloat(in.StandbySeconds)
 	s.image = parseFloat(in.ImageSeconds)
 	s.cached = parseFloat(in.CachedImageSeconds)
-	s.build = parseFloat(in.BuildSeconds)
-	s.fetch = parseFloat(in.FetchSeconds)
+	s.Build = parseFloat(in.BuildSeconds)
+	s.Fetch = parseFloat(in.FetchSeconds)
 	s.nodes = map[string]*nodeTimes{}
 	for i, n := range in.Nodes {
 		// Keep the order of the status as the order of age.
@@ -389,3 +389,19 @@ func (s *stats) load(in v1alpha1.ModelStats, now time.Time) {
 	s.standbyBytes = in.StandbyBytes
 	s.hour = now.UTC().Truncate(time.Hour)
 }
+
+// Changed reports whether the stats changed since they were last loaded or
+// exported.
+func (s *Stats) Changed() bool { return s.dirty }
+
+// RampUp returns how often activations needed 1, 2, … replicas, and the mean
+// number of requests in a ramp-up.
+func (s *Stats) RampUp() (counts []int, requests float64) {
+	for _, c := range s.rampUp {
+		counts = append(counts, int(c))
+	}
+	return counts, s.rampRequests
+}
+
+// SetStandbyBytes records the host memory one standby of the model takes.
+func (s *Stats) SetStandbyBytes(n int64) { s.standbyBytes = n }

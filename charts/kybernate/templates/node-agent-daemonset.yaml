@@ -61,12 +61,12 @@ spec:
           imagePullPolicy: {{ .Values.nodeAgent.image.pullPolicy }}
           args:
             - --health-addr=:{{ .Values.nodeAgent.healthPort }}
-            - --pod-resources-socket={{ .Values.nodeAgent.kubeletPodResourcesPath }}/kubelet.sock
+            - --pod-resources-socket={{ include "kybernate.podResourcesPath" . }}/kubelet.sock
             - --gpu-resources={{ join "," .Values.nodeAgent.gpuResources }}
             {{- with .Values.nodeAgent.devicePlugin }}
             {{- if .enabled }}
             - --device-plugin
-            - --device-plugin-dir={{ .path }}
+            - --device-plugin-dir={{ include "kybernate.devicePluginPath" $ }}
             - --device-plugin-resource={{ .resourceName }}
             - --device-list-strategy={{ .deviceListStrategy }}
             - --cdi-kind={{ .cdiKind }}
@@ -79,7 +79,7 @@ spec:
             - --runtime-class={{ .runtimeClassName }}
             - --lease-resource={{ .resourceName }}
             - --slots-per-gpu={{ .slotsPerGPU }}
-            - --nri-socket={{ .nriSocket }}
+            - --nri-socket={{ include "kybernate.nriSocket" $ }}
             - --cuda-checkpoint={{ .cudaCheckpointPath }}
             - --host-cuda-checkpoint={{ .cudaCheckpointPath }}
             - --launch-job={{ .launchJob }}
@@ -90,13 +90,16 @@ spec:
             - --ram-budget={{ . }}
             {{- end }}
             {{- if .disk.enabled }}
-            - --containerd-socket={{ .disk.containerdSocket }}
+            - --containerd-socket={{ include "kybernate.containerdSocket" $ }}
             - --shim-handler={{ .runtimeHandler }}
             - --image-dir={{ .disk.imageDir }}
             {{- with .disk.diskBudget }}
             - --disk-budget={{ . }}
             {{- end }}
             {{- include "kybernate.registry.args" $ | nindent 12 }}
+            {{- if include "kybernate.signing.secret" $ }}
+            - --registry-signing-key=/etc/kybernate/signing/key
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- end }}
@@ -127,11 +130,11 @@ spec:
             {{- toYaml .Values.nodeAgent.resources | nindent 12 }}
           volumeMounts:
             - name: pod-resources
-              mountPath: {{ .Values.nodeAgent.kubeletPodResourcesPath }}
+              mountPath: {{ include "kybernate.podResourcesPath" . }}
               readOnly: true
             {{- if .Values.nodeAgent.devicePlugin.enabled }}
             - name: device-plugins
-              mountPath: {{ .Values.nodeAgent.devicePlugin.path }}
+              mountPath: {{ include "kybernate.devicePluginPath" . }}
             {{- if eq .Values.nodeAgent.devicePlugin.deviceListStrategy "cdi" }}
             # Read only, to check that the CDI specification describes every GPU.
             - name: cdi-specs
@@ -141,17 +144,22 @@ spec:
             {{- end }}
             {{- if include "kybernate.leases" . }}
             - name: nri
-              mountPath: {{ dir .Values.nodeAgent.leases.nriSocket }}
+              mountPath: {{ include "kybernate.nriSocket" . | dir }}
             - name: cuda-checkpoint
               mountPath: /usr/local/bin/cuda-checkpoint
               readOnly: true
             {{- if .Values.nodeAgent.leases.disk.enabled }}
             - name: containerd
-              mountPath: {{ dir .Values.nodeAgent.leases.disk.containerdSocket }}
+              mountPath: {{ include "kybernate.containerdSocket" . | dir }}
             # The same path as on the host: the shim writes the images there.
             - name: images
               mountPath: {{ .Values.nodeAgent.leases.disk.imageDir }}
             {{- include "kybernate.registry.mounts" . | nindent 12 }}
+            {{- if include "kybernate.signing.secret" . }}
+            - name: signing-key
+              mountPath: /etc/kybernate/signing
+              readOnly: true
+            {{- end }}
             {{- end }}
             {{- end }}
           # The kubelet's PodResources socket belongs to root with mode 0755,
@@ -176,12 +184,12 @@ spec:
       volumes:
         - name: pod-resources
           hostPath:
-            path: {{ .Values.nodeAgent.kubeletPodResourcesPath }}
+            path: {{ include "kybernate.podResourcesPath" . }}
             type: Directory
         {{- if .Values.nodeAgent.devicePlugin.enabled }}
         - name: device-plugins
           hostPath:
-            path: {{ .Values.nodeAgent.devicePlugin.path }}
+            path: {{ include "kybernate.devicePluginPath" . }}
             type: Directory
         {{- if eq .Values.nodeAgent.devicePlugin.deviceListStrategy "cdi" }}
         - name: cdi-specs
@@ -193,7 +201,7 @@ spec:
         {{- if include "kybernate.leases" . }}
         - name: nri
           hostPath:
-            path: {{ dir .Values.nodeAgent.leases.nriSocket }}
+            path: {{ include "kybernate.nriSocket" . | dir }}
             type: Directory
         - name: cuda-checkpoint
           hostPath:
@@ -208,13 +216,18 @@ spec:
         {{- if .Values.nodeAgent.leases.disk.enabled }}
         - name: containerd
           hostPath:
-            path: {{ dir .Values.nodeAgent.leases.disk.containerdSocket }}
+            path: {{ include "kybernate.containerdSocket" . | dir }}
             type: Directory
         - name: images
           hostPath:
             path: {{ .Values.nodeAgent.leases.disk.imageDir }}
             type: DirectoryOrCreate
         {{- include "kybernate.registry.volumes" . | nindent 8 }}
+        {{- with include "kybernate.signing.secret" . }}
+        - name: signing-key
+          secret:
+            secretName: {{ . }}
+        {{- end }}
         {{- end }}
         {{- end }}
 {{- end }}

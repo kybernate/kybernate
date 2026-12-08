@@ -18,7 +18,7 @@ spec:
   validations:
     - expression: >-
         !has(object.spec.runtimeClassName) ||
-        !(object.spec.runtimeClassName in {{ toJson .admissionPolicy.runtimeClasses }})
+        !(object.spec.runtimeClassName in {{ include "kybernate.nvidiaRuntimeClasses" $ }})
       message: >-
         GPUs are allocated by Kybernate. Request nvidia.com/gpu instead of using
         the RuntimeClass of the NVIDIA runtime.
@@ -52,6 +52,46 @@ spec:
       message: >-
         The annotation kybernate.io/isolation must be strict or migratable.
     {{- end }}
+---
+# Ephemeral containers, for example from kubectl debug, are added to a
+# running pod and must not set NVIDIA_VISIBLE_DEVICES either.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}-ephemeral
+  labels:
+    {{- include "kybernate.labels" $ | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["pods/ephemeralcontainers"]
+  validations:
+    - expression: >-
+        !has(object.spec.ephemeralContainers) ||
+        object.spec.ephemeralContainers.all(c, !has(c.env) || c.env.all(e, e.name != 'NVIDIA_VISIBLE_DEVICES'))
+      message: >-
+        GPUs are allocated by Kybernate. Ephemeral containers must not set NVIDIA_VISIBLE_DEVICES.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}-ephemeral
+  labels:
+    {{- include "kybernate.labels" $ | nindent 4 }}
+spec:
+  policyName: {{ $name }}-ephemeral
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            {{- toYaml (uniq (append .admissionPolicy.exemptNamespaces $.Release.Namespace)) | nindent 12 }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
+	"github.com/kybernate/kybernate/internal/gateway/router"
 )
 
 // gpuNode is a GPUNode with a pool of the given size, free GPUs first.
@@ -97,10 +98,10 @@ func TestScheduleChoosesTheNodeWithFreeGPUs(t *testing.T) {
 		podOf(b, "b-1", v1alpha1.RoleReplica, true), workloadOf("b-1", v1alpha1.PhaseRunning, "n1-GPU-0"))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	r := NewRouter()
-	r.SetModel(ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 2, QueueTimeout: 5 * time.Second, HasImage: true}, nil)
+	r := router.New()
+	r.SetModel(router.ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 2, QueueTimeout: 5 * time.Second, HasImage: true}, nil)
 	keyB := types.NamespacedName{Namespace: "ml", Name: "b"}
-	r.SetModel(ModelConfig{Key: keyB, Names: []string{"b"}, PerReplica: 4, MaxReplicas: 1, HasImage: true}, []Endpoint{{Pod: "b-1", Node: "n1", Addr: "x:1", Ready: true}})
+	r.SetModel(router.ModelConfig{Key: keyB, Names: []string{"b"}, PerReplica: 4, MaxReplicas: 1, HasImage: true}, []router.Endpoint{{Pod: "b-1", Node: "n1", Addr: "x:1", Ready: true}})
 	act := &Activator{Client: c, Router: r, Log: quiet(), Poll: 5 * time.Millisecond}
 	choices, err := act.place(ctx, keyA, taskFirst)
 	if err != nil || len(choices) != 2 || choices[0].Node != "n2" || choices[1].Node != "n1" {
@@ -132,8 +133,8 @@ func TestScheduleAsksForABuild(t *testing.T) {
 	c := newClient(t, a, n1, gpuNode("n2", 1, 0), readyNode("n2"))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	r := NewRouter()
-	r.SetModel(ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 2, QueueTimeout: 5 * time.Second, HasImage: true}, nil)
+	r := router.New()
+	r.SetModel(router.ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 2, QueueTimeout: 5 * time.Second, HasImage: true}, nil)
 	go func() { _, _ = r.Acquire(ctx, keyA) }()
 	for need, _ := r.NeedsReplica(keyA); !need; need, _ = r.NeedsReplica(keyA) {
 		time.Sleep(time.Millisecond)

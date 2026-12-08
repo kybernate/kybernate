@@ -61,13 +61,41 @@ type ModelPlacement struct {
 	Images ImagePolicy `json:"images,omitempty"`
 }
 
+// ModelAccess controls who may use a model through the gateway.
+type ModelAccess struct {
+	// APIKeys are the keys clients send as "Authorization: Bearer <key>".
+	// Only the SHA-256 hash of each key is stored. Without keys the model
+	// takes requests without a key, unless the gateway requires keys.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	APIKeys []APIKey `json:"apiKeys,omitempty"`
+}
+
+// APIKey is one API key of a model.
+type APIKey struct {
+	// Name tells the keys apart, for example by the client that uses it.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	// SHA256 is the SHA-256 hash of the key, hex encoded in lower case,
+	// for example from: printf %s "$KEY" | sha256sum
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
+	SHA256 string `json:"sha256"`
+}
+
 // ModelSpec is the desired state of a model.
 type ModelSpec struct {
 	// ServedNames are the names clients send in the field model of their
-	// requests. The name of the Model is always served.
+	// requests. The name of the Model is always served. Clients reach every
+	// name as <namespace>/<name>, and as the name alone if the gateway
+	// allows short names for the namespace. The gateway hands the server
+	// the name without the namespace.
 	// +optional
 	// +listType=set
 	ServedNames []string `json:"servedNames,omitempty"`
+	// Access controls who may use the model through the gateway.
+	// +optional
+	Access ModelAccess `json:"access,omitempty"`
 	// NodeName runs the model on this one node. It is short for
 	// placement.nodeNames with one entry.
 	// +optional

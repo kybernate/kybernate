@@ -468,3 +468,36 @@ func TestFetchRefusesAReferenceOutsideTheModelRepository(t *testing.T) {
 		t.Fatalf("fetched %+v", tr)
 	}
 }
+
+func TestFetchStaysWithinTheDiskBudget(t *testing.T) {
+	reg := registrytest.New()
+	defer reg.Close()
+	ctx := context.Background()
+	a := registryEnv(t, reg, "prof1")
+	modelImage(t, a, "llm-build-a")
+	a.m.pushModelImages(ctx)
+	ref := reg.Host() + "/kyb/models/ml/llm:1a2b3c4d5e-prof1"
+
+	b := registryEnv(t, reg, "prof1")
+	b.m.DiskBudget = 1 // smaller than any image, but not exhausted yet
+	b.m.fetchModelImage(ctx, v1alpha1.ImageFetch{Namespace: "ml", Pod: "llm-build-b", Reference: ref, Model: "llm"})
+	if tr := lastTransfer(b); tr.Phase != v1alpha1.TransferFailed || !strings.Contains(tr.Message, "disk budget") {
+		t.Fatalf("fetch beyond the budget %+v", tr)
+	}
+	if _, images := b.m.Tiers(); len(images) != 0 {
+		t.Fatalf("an image beyond the budget appeared: %+v", images)
+	}
+	if b.m.transfers.reserved != 0 {
+		t.Fatalf("%d bytes stay reserved", b.m.transfers.reserved)
+	}
+
+	c := registryEnv(t, reg, "prof1")
+	c.m.DiskBudget = 1 << 30
+	c.m.fetchModelImage(ctx, v1alpha1.ImageFetch{Namespace: "ml", Pod: "llm-build-c", Reference: ref, Model: "llm"})
+	if tr := lastTransfer(c); tr.Phase != v1alpha1.TransferSucceeded {
+		t.Fatalf("fetch within the budget %+v", tr)
+	}
+	if c.m.transfers.reserved != 0 {
+		t.Fatalf("%d bytes stay reserved", c.m.transfers.reserved)
+	}
+}

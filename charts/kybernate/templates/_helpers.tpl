@@ -100,3 +100,53 @@ app.kubernetes.io/component: gateway
 {{- end }}
 {{- end }}
 {{- end }}
+
+{{/*
+Paths and RuntimeClasses of the Kubernetes distribution, as YAML. Values of
+the chart override them one by one, see the helpers below.
+*/}}
+{{- define "kybernate.distribution" -}}
+{{- $k3s := dict "containerdSocket" "/run/k3s/containerd/containerd.sock" "kubeletDir" "/var/lib/kubelet" "nriSocket" "/var/run/nri/nri.sock" "nvidiaRuntimeClasses" (list "nvidia" "nvidia-experimental") -}}
+{{- $all := dict
+  "k3s" $k3s
+  "rke2" $k3s
+  "kubeadm" (dict "containerdSocket" "/run/containerd/containerd.sock" "kubeletDir" "/var/lib/kubelet" "nriSocket" "/var/run/nri/nri.sock" "nvidiaRuntimeClasses" (list "nvidia"))
+  "k0s" (dict "containerdSocket" "/run/k0s/containerd.sock" "kubeletDir" "/var/lib/k0s/kubelet" "nriSocket" "/var/run/nri/nri.sock" "nvidiaRuntimeClasses" (list "nvidia"))
+  "microk8s" (dict "containerdSocket" "/var/snap/microk8s/common/run/containerd.sock" "kubeletDir" "/var/snap/microk8s/common/var/lib/kubelet" "nriSocket" "/var/run/nri/nri.sock" "nvidiaRuntimeClasses" (list "nvidia"))
+-}}
+{{- $d := .Values.distribution | default "k3s" -}}
+{{- if not (hasKey $all $d) -}}
+{{- fail (printf "distribution %q is unknown; use k3s, rke2, kubeadm, k0s or microk8s" $d) -}}
+{{- end -}}
+{{- toYaml (get $all $d) -}}
+{{- end -}}
+
+{{- define "kybernate.podResourcesPath" -}}
+{{- .Values.nodeAgent.kubeletPodResourcesPath | default (printf "%s/pod-resources" (include "kybernate.distribution" . | fromYaml).kubeletDir) -}}
+{{- end -}}
+
+{{- define "kybernate.devicePluginPath" -}}
+{{- .Values.nodeAgent.devicePlugin.path | default (printf "%s/device-plugins" (include "kybernate.distribution" . | fromYaml).kubeletDir) -}}
+{{- end -}}
+
+{{- define "kybernate.nriSocket" -}}
+{{- .Values.nodeAgent.leases.nriSocket | default (include "kybernate.distribution" . | fromYaml).nriSocket -}}
+{{- end -}}
+
+{{- define "kybernate.containerdSocket" -}}
+{{- .Values.nodeAgent.leases.disk.containerdSocket | default (include "kybernate.distribution" . | fromYaml).containerdSocket -}}
+{{- end -}}
+
+{{/* RuntimeClasses of the NVIDIA runtime, as JSON. */}}
+{{- define "kybernate.nvidiaRuntimeClasses" -}}
+{{- .Values.nodeAgent.devicePlugin.admissionPolicy.runtimeClasses | default (include "kybernate.distribution" . | fromYaml).nvidiaRuntimeClasses | toJson -}}
+{{- end -}}
+
+{{/* The Secret with the key for image signatures, if signing is on. */}}
+{{- define "kybernate.signing.secret" -}}
+{{- with .Values.registry }}
+{{- if and .repository .signing.enabled }}
+{{- .signing.secretName | default (printf "%s-image-signing" $.Release.Name | trunc 63 | trimSuffix "-") }}
+{{- end }}
+{{- end }}
+{{- end -}}

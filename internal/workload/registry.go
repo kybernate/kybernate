@@ -55,6 +55,8 @@ type transferState struct {
 	// bad are references whose fetch failed: a push of the same image
 	// replaces them rather than trusting them.
 	bad map[string]bool
+	// reserved is the disk space running fetches have taken in the budget.
+	reserved int64
 }
 
 func (m *Manager) profileHash() (string, error) {
@@ -247,10 +249,16 @@ func (m *Manager) fetch(ctx context.Context, ref, namespace, name string, adjust
 	defer func() { _ = os.RemoveAll(stage) }()
 	ctx, cancel := context.WithTimeout(ctx, transferTimeout)
 	defer cancel()
-	res, err := m.Registry.Pull(ctx, ref, stage, func(a map[string]string) error {
+	var reserved int64
+	defer func() { m.releaseDisk(reserved) }()
+	res, err := m.Registry.Pull(ctx, ref, stage, func(a map[string]string, size int64) error {
 		if p := a[registry.AnnotationProfile]; p != hash {
 			return fmt.Errorf("the image was written on a node with the profile %q, this node has %q", p, hash)
 		}
+		if err := m.reserveDisk(size); err != nil {
+			return err
+		}
+		reserved = size
 		return nil
 	})
 	t.Bytes = res.Transferred
@@ -288,6 +296,33 @@ func (m *Manager) fetch(ctx context.Context, ref, namespace, name string, adjust
 	m.record(t)
 	m.Log.Info("image fetched from the registry", "image", namespace+"/"+name, "reference", ref, "bytes", res.Size, "seconds", t.Seconds)
 	return nil
+}
+
+// reserveDisk takes room for a fetch of size bytes in the disk budget, so
+// that fetches never write more than the budget allows, also when several
+// run at once.
+func (m *Manager) reserveDisk(size int64) error {
+	if m.DiskBudget <= 0 {
+		return nil
+	}
+	// Walk the images outside the lock: the NRI handlers need it quickly.
+	used := dirSize(m.ImageDir)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if used+m.transfers.reserved+size > m.DiskBudget {
+		return fmt.Errorf("the image needs %s, but the disk budget of %s has only %s left", bytes(size), bytes(m.DiskBudget), bytes(max(0, m.DiskBudget-used-m.transfers.reserved)))
+	}
+	m.transfers.reserved += size
+	return nil
+}
+
+func (m *Manager) releaseDisk(size int64) {
+	if size == 0 {
+		return
+	}
+	m.mu.Lock()
+	m.transfers.reserved -= size
+	m.mu.Unlock()
 }
 
 // checkFetchBudget refuses a fetch while the disk budget is exhausted.

@@ -26,6 +26,16 @@ const ConditionDevicePluginReady = "DevicePluginReady"
 // ConditionCDIReady reports whether the CDI specifications describe every GPU.
 const ConditionCDIReady = "CDIReady"
 
+// ConditionRuntimeReady reports whether containerd is set up for the leases
+// and the disk tier: NRI, CDI and Kybernate's shim.
+const ConditionRuntimeReady = "RuntimeReady"
+
+// Reasons of the condition RuntimeReady.
+const (
+	ReasonRuntimeComplete   = "Complete"
+	ReasonRuntimeIncomplete = "Incomplete"
+)
+
 // Reasons of the condition CDIReady.
 const (
 	ReasonCDIComplete   = "Complete"

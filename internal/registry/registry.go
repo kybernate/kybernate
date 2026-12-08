@@ -9,7 +9,9 @@
 package registry
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -19,9 +21,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -47,6 +51,9 @@ const (
 	AnnotationProfile = "io.kybernate.profile"
 	// AnnotationMode on a layer is the file mode, octal.
 	AnnotationMode = "io.kybernate.mode"
+	// AnnotationSignature on the manifest is the HMAC-SHA256 of the image
+	// with the cluster's signing key, see Config.SigningKeyFile.
+	AnnotationSignature = "io.kybernate.signature"
 
 	maxManifest = 4 << 20
 )
@@ -62,12 +69,18 @@ type Config struct {
 	CredentialsFile string
 	// CAFile holds extra CA certificates in PEM.
 	CAFile string
+	// SigningKeyFile holds the cluster's key for image signatures. With it,
+	// pushed images are signed and pulled images must carry a valid
+	// signature, so that whoever may only push to the registry cannot
+	// smuggle images onto the nodes.
+	SigningKeyFile string
 }
 
 // Client talks to the registry.
 type Client struct {
 	cfg  Config
 	http remote.Client
+	key  []byte
 }
 
 // New returns a client, or nil if the configuration turns the registry off.
@@ -103,8 +116,48 @@ func New(cfg Config) (*Client, error) {
 		}
 		ac.Credential = credentials.Credential(store)
 	}
-	return &Client{cfg: cfg, http: ac}, nil
+	c := &Client{cfg: cfg, http: ac}
+	if cfg.SigningKeyFile != "" {
+		key, err := os.ReadFile(cfg.SigningKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("reading the signing key: %w", err)
+		}
+		if c.key = bytes.TrimSpace(key); len(c.key) < 32 {
+			return nil, fmt.Errorf("the signing key in %s is shorter than 32 bytes", cfg.SigningKeyFile)
+		}
+	}
+	return c, nil
 }
+
+// Signs reports whether the client signs and checks images.
+func (c *Client) Signs() bool { return len(c.key) > 0 }
+
+// signature is the HMAC-SHA256 of an image: the repository, Kybernate's
+// manifest annotations (io.kybernate.*) except the signature, and name,
+// digest, size and mode of every file. Annotations of others, such as the
+// creation time oras adds, are left out. The repository keeps a signed image of one model from being
+// passed off as another's.
+func (c *Client) signature(repository string, layers []ocispec.Descriptor, annotations map[string]string) string {
+	mac := hmac.New(sha256.New, c.key)
+	_, _ = fmt.Fprintf(mac, "kybernate image v1\nrepository %s\n", repository)
+	keys := make([]string, 0, len(annotations))
+	for k := range annotations {
+		if strings.HasPrefix(k, "io.kybernate.") && k != AnnotationSignature {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		_, _ = fmt.Fprintf(mac, "annotation %q %q\n", k, annotations[k])
+	}
+	for _, l := range layers {
+		_, _ = fmt.Fprintf(mac, "file %q %s %d %q\n", l.Annotations[ocispec.AnnotationTitle], l.Digest, l.Size, l.Annotations[AnnotationMode])
+	}
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// ErrUnsigned reports an image without a valid signature of this cluster.
+var ErrUnsigned = errors.New("not signed with the cluster's key")
 
 // Repository is the base of the references.
 func (c *Client) Repository() string { return c.cfg.Repository }
@@ -268,6 +321,13 @@ func (c *Client) Push(ctx context.Context, dir, ref string, annotations map[stri
 		}
 		res.Transferred += f.desc.Size
 	}
+	if c.Signs() {
+		annotations = maps.Clone(annotations)
+		if annotations == nil {
+			annotations = map[string]string{}
+		}
+		annotations[AnnotationSignature] = c.signature(name, layers, annotations)
+	}
 	desc, err := oras.PackManifest(ctx, r, oras.PackManifestVersion1_1, ArtifactType, oras.PackManifestOptions{
 		Layers: layers, ManifestAnnotations: annotations,
 	})
@@ -300,7 +360,7 @@ var ErrCorrupt = errors.New("corrupt")
 // the annotations of the manifest before any file is downloaded and may
 // refuse the artifact. On an error, dir may hold part of the files; the
 // caller removes it.
-func (c *Client) Pull(ctx context.Context, ref, dir string, check func(map[string]string) error) (Result, error) {
+func (c *Client) Pull(ctx context.Context, ref, dir string, check func(annotations map[string]string, size int64) error) (Result, error) {
 	name, tag, err := split(ref)
 	if err != nil {
 		return Result{}, err
@@ -326,8 +386,18 @@ func (c *Client) Pull(ctx context.Context, ref, dir string, check func(map[strin
 		return Result{}, fmt.Errorf("%s is not a Kybernate image but %q", ref, m.ArtifactType)
 	}
 	res := Result{Digest: desc.Digest.String(), Annotations: m.Annotations}
+	if c.Signs() {
+		want := c.signature(name, m.Layers, m.Annotations)
+		if got := m.Annotations[AnnotationSignature]; !hmac.Equal([]byte(got), []byte(want)) {
+			return res, fmt.Errorf("%s: %w", ref, ErrUnsigned)
+		}
+	}
+	var size int64
+	for _, l := range m.Layers {
+		size += l.Size
+	}
 	if check != nil {
-		if err := check(m.Annotations); err != nil {
+		if err := check(m.Annotations, size); err != nil {
 			return res, err
 		}
 	}

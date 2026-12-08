@@ -40,21 +40,45 @@ func (m *Manager) RunNRI(ctx context.Context, socket string) error {
 			return fmt.Errorf("creating the NRI plugin: %w", err)
 		}
 		if err := s.Start(ctx); err != nil {
+			m.setNRI(false, fmt.Sprintf("connecting to containerd's NRI socket %s failed: %v; NRI must be enabled in containerd", socket, err))
 			m.Log.Warn("connecting to containerd's NRI socket failed, retrying", "socket", socket, "error", err)
 			sleep(ctx, 5*time.Second)
 			continue
 		}
+		m.setNRI(true, "")
 		m.Log.Info("NRI plugin registered with containerd", "socket", socket)
 		select {
 		case <-ctx.Done():
 			s.Stop()
 		case <-closed:
+			m.setNRI(false, "the NRI connection to containerd closed, reconnecting")
 			m.Log.Warn("the NRI connection closed, reconnecting")
 			s.Stop()
 			sleep(ctx, time.Second)
 		}
 	}
 	return nil
+}
+
+// nriState is whether the NRI plugin is registered with containerd, and why
+// not.
+type nriState struct {
+	connected bool
+	problem   string
+}
+
+func (m *Manager) setNRI(connected bool, problem string) {
+	m.nri.Store(&nriState{connected: connected, problem: problem})
+}
+
+// NRIState reports whether the NRI plugin is registered with containerd and,
+// if not, why. Before the first attempt it reports a pending connection.
+func (m *Manager) NRIState() (bool, string) {
+	st := m.nri.Load()
+	if st == nil {
+		return false, "the NRI plugin has not connected to containerd yet"
+	}
+	return st.connected, st.problem
 }
 
 // Synchronize recovers the leases of running containers when the plugin

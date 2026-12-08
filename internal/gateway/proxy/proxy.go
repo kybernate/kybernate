@@ -1,4 +1,4 @@
-package gateway
+package proxy
 
 import (
 	"bytes"
@@ -18,13 +18,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kybernate/kybernate/internal/gateway/metrics"
+	"github.com/kybernate/kybernate/internal/gateway/router"
 )
 
 // Proxy serves the OpenAI-compatible API of all models. It reads the model
 // from the request, waits for a replica and forwards the request to it,
 // streaming the response.
 type Proxy struct {
-	Router *Router
+	Router *router.Router
 	Log    *slog.Logger
 	// MaxBody limits the size of a request body, 64 MiB by default.
 	MaxBody int64
@@ -39,7 +42,7 @@ type Proxy struct {
 	mu       sync.Mutex
 	inFlight int64
 	// Metrics records requests; nil records nothing.
-	Metrics *Metrics
+	Metrics *metrics.Metrics
 	// Transport is used towards the replicas; nil uses a default one.
 	Transport http.RoundTripper
 }
@@ -113,23 +116,35 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "the request names no model")
 		return
 	}
-	key, ok := p.Router.Lookup(name)
+	key, served, ok := p.Router.Lookup(name)
 	if !ok {
 		writeError(w, http.StatusNotFound, "model_not_found", fmt.Sprintf("the model %q does not exist", name))
 		return
+	}
+	if !p.Router.Authorize(key, bearer(r)) {
+		p.Metrics.ObserveRequest(name, http.StatusUnauthorized, time.Since(start), 0, false)
+		writeError(w, http.StatusUnauthorized, "invalid_api_key", "the API key is missing or not valid for this model")
+		return
+	}
+	// The server knows the model by its name without the namespace.
+	if served != name {
+		if body, err = withModel(r.Header.Get("Content-Type"), body, served); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "the request could not be read")
+			return
+		}
 	}
 	t, err := p.Router.Acquire(r.Context(), key)
 	if err != nil {
 		code, kind := http.StatusServiceUnavailable, "service_unavailable"
 		switch {
-		case errors.Is(err, ErrQueueFull):
+		case errors.Is(err, router.ErrQueueFull):
 			code, kind = http.StatusTooManyRequests, "rate_limit_exceeded"
-		case errors.Is(err, ErrUnknownModel):
+		case errors.Is(err, router.ErrUnknownModel):
 			code, kind = http.StatusNotFound, "model_not_found"
 		case errors.Is(err, context.Canceled):
 			return
 		}
-		p.Metrics.observeRequest(name, code, time.Since(start), 0, false)
+		p.Metrics.ObserveRequest(name, code, time.Since(start), 0, false)
 		writeError(w, code, kind, err.Error())
 		return
 	}
@@ -156,7 +171,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	if !rec.first.IsZero() {
 		ttfb = rec.first.Sub(start)
 	}
-	p.Metrics.observeRequest(name, rec.code, t.Queued, ttfb, t.Cold)
+	p.Metrics.ObserveRequest(name, rec.code, t.Queued, ttfb, t.Cold)
 }
 
 // modelOf reads the field model of a JSON or multipart request.
@@ -180,6 +195,61 @@ func modelOf(contentType string, body []byte) (string, error) {
 	}
 	err := json.Unmarshal(body, &req)
 	return req.Model, err
+}
+
+// bearer returns the token of the Authorization header.
+func bearer(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	if len(h) > 7 && strings.EqualFold(h[:7], "Bearer ") {
+		return strings.TrimSpace(h[7:])
+	}
+	return ""
+}
+
+// withModel replaces the field model of a JSON or multipart request.
+// Multipart bodies keep their boundary, so the Content-Type stays valid.
+func withModel(contentType string, body []byte, model string) ([]byte, error) {
+	mt, params, _ := mime.ParseMediaType(contentType)
+	if !strings.HasPrefix(mt, "multipart/") {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(body, &fields); err != nil {
+			return nil, err
+		}
+		name, _ := json.Marshal(model)
+		fields["model"] = name
+		return json.Marshal(fields)
+	}
+	var out bytes.Buffer
+	mw := multipart.NewWriter(&out)
+	if err := mw.SetBoundary(params["boundary"]); err != nil {
+		return nil, err
+	}
+	mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		pw, err := mw.CreatePart(part.Header)
+		if err != nil {
+			return nil, err
+		}
+		if part.FormName() == "model" {
+			_, err = io.WriteString(pw, model)
+		} else {
+			_, err = io.Copy(pw, part)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := mw.Close(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }
 
 // firstByte records the status and the time of the first byte of the body.

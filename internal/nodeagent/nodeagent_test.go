@@ -1,4 +1,4 @@
-package main
+package nodeagent
 
 import (
 	"errors"
@@ -27,5 +27,21 @@ func TestParseBudget(t *testing.T) {
 	}
 	if _, err := parseBudget("50%", func() (int64, error) { return 0, errors.New("no meminfo") }); err == nil {
 		t.Error("a share of an unknown total was accepted")
+	}
+}
+
+func TestValidate(t *testing.T) {
+	valid := Config{NodeName: "n1", DeviceStrategy: "cdi", DevicePlugin: true, Leases: true}
+	if err := valid.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]Config{
+		"no node name":          {DeviceStrategy: "cdi"},
+		"unknown strategy":      {NodeName: "n1", DeviceStrategy: "magic"},
+		"leases without plugin": {NodeName: "n1", DeviceStrategy: "cdi", Leases: true},
+	} {
+		if err := c.Validate(); err == nil {
+			t.Errorf("%s: no error", name)
+		}
 	}
 }

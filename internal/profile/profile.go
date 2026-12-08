@@ -33,8 +33,6 @@ type Reader struct {
 	// CUDACheckpoint is the path of cuda-checkpoint inside the agent's
 	// container, read directly.
 	CUDACheckpoint string
-	// Version of Kybernate.
-	Version string
 }
 
 func (r Reader) proc() string {
@@ -65,7 +63,7 @@ var hostPath = []string{"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/
 // Read returns the profile. driver is the driver version and chips the PCI
 // device IDs of the node's GPUs, both from the inventory.
 func (r Reader) Read(driver string, chips []string) v1alpha1.NodeProfile {
-	p := v1alpha1.NodeProfile{Driver: driver, Kybernate: r.Version}
+	p := v1alpha1.NodeProfile{Driver: driver, ImageFormat: ImageFormat}
 	var missing []string
 	miss := func(what string) { missing = append(missing, what) }
 
@@ -116,14 +114,18 @@ func (r Reader) Read(driver string, chips []string) v1alpha1.NodeProfile {
 	if p.CUDACheckpoint == "" {
 		miss("cudaCheckpoint")
 	}
-	if p.Kybernate == "" {
-		miss("kybernate")
-	}
 	p.Missing = missing
 	p.Complete = len(missing) == 0
 	p.Hash = Hash(p)
 	return p
 }
+
+// ImageFormat is the version of the format of the images Kybernate writes to
+// disk and pushes to the registry. Raise it when the shim or the node agent
+// can no longer restore images written by an older version; a node then
+// builds its images again. Releases that keep the format leave it alone, so
+// that images survive updates of Kybernate.
+const ImageFormat = 1
 
 // Hash identifies a profile: the first 12 hex digits of the SHA-256 of its
 // values.

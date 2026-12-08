@@ -1,4 +1,4 @@
-package gateway
+package metrics
 
 import (
 	"strconv"
@@ -21,7 +21,7 @@ type Metrics struct {
 var latencyBuckets = []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600}
 
 // NewMetrics creates the metrics and registers them.
-func NewMetrics(reg prometheus.Registerer) *Metrics {
+func New(reg prometheus.Registerer) *Metrics {
 	m := &Metrics{
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "kybernate_gateway_requests_total", Help: "Requests by model and HTTP status code.",
@@ -46,7 +46,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	return m
 }
 
-func (m *Metrics) observeRequest(model string, code int, queued, firstByte time.Duration, cold bool) {
+func (m *Metrics) ObserveRequest(model string, code int, queued, firstByte time.Duration, cold bool) {
 	if m == nil {
 		return
 	}
@@ -58,7 +58,7 @@ func (m *Metrics) observeRequest(model string, code int, queued, firstByte time.
 	}
 }
 
-func (m *Metrics) observeActivation(model, source string, d time.Duration) {
+func (m *Metrics) ObserveActivation(model, source string, d time.Duration) {
 	if m == nil {
 		return
 	}
@@ -66,7 +66,7 @@ func (m *Metrics) observeActivation(model, source string, d time.Duration) {
 	m.activation.WithLabelValues(model, source).Observe(d.Seconds())
 }
 
-func (m *Metrics) observeEviction(model string) {
+func (m *Metrics) ObserveEviction(model string) {
 	if m == nil {
 		return
 	}

@@ -10,15 +10,20 @@
 # namespace kybernate-acceptance.
 #
 # Environment:
-#   KUBECTL    kubectl command, for example "sudo k3s kubectl" (default kubectl)
+#   KUBECTL    kubectl command, for example "sudo k3s kubectl" or "k0s kubectl" (default kubectl)
 #   NS         namespace for the test pods (default kybernate-acceptance)
-#   IMAGE      PyTorch image with CUDA (default pytorch/pytorch:latest)
+#   IMAGE      PyTorch image with CUDA (default: the newest runtime image of pytorch/pytorch)
 set -uo pipefail
 
 NODE=${1:?usage: $0 <gpu-node>}
 KUBECTL=${KUBECTL:-kubectl}
 NS=${NS:-kybernate-acceptance}
-IMAGE=${IMAGE:-pytorch/pytorch:latest}
+latest_pytorch_image() { # the tag latest of pytorch/pytorch is years old
+	curl -fsSL 'https://hub.docker.com/v2/repositories/pytorch/pytorch/tags?page_size=100&ordering=last_updated&name=-runtime' |
+		grep -oE '"name": *"[0-9]+\.[0-9]+\.[0-9]+-cuda[0-9.]+-cudnn[0-9]+-runtime"' | cut -d'"' -f4 | sort -V | tail -1
+}
+IMAGE=${IMAGE:-pytorch/pytorch:$(latest_pytorch_image)}
+[[ "$IMAGE" == *: ]] && { echo "cannot find a PyTorch image, set IMAGE" >&2; exit 2; }
 RC=kybernate
 RES=kybernate.io/gpu
 
@@ -163,6 +168,9 @@ expect "a resumes" 120 is_phase a Running
 expect "its counter continues correctly" 60 continues a "$s1"
 
 echo "--- T04 two GPUs, two processes, launched as a cuda-checkpoint job"
+# a goes to disk, so that two GPUs are free also on a node with only two.
+state a Disk
+expect "a is on disk and frees its GPU" 300 is_phase a Disk
 workload t 2
 expect "pod t runs" 600 pod_ready t
 expect "both processes run" 60 bash -c "$KUBECTL -n $NS logs t -c main | grep -q 'gpu1 step' && $KUBECTL -n $NS logs t -c main | grep -q 'gpu0 step'"

@@ -625,3 +625,30 @@ func (m *Manager) Tiers() (v1alpha1.TierUsage, []v1alpha1.DiskImage) {
 	}
 	return usage, images
 }
+
+// ImageDirMarker is the file that marks the image directory for Kybernate's
+// shim. The shim restores only images below a directory with it; see
+// checkImagePath in the shim.
+const ImageDirMarker = ".kybernate-images"
+
+// MarkImageDir creates the image directory with the marker, writable only
+// by the agent's user.
+func MarkImageDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if fi.Mode().Perm()&0o022 != 0 {
+		if err := os.Chmod(dir, fi.Mode().Perm()&^0o022); err != nil {
+			return err
+		}
+	}
+	marker := filepath.Join(dir, ImageDirMarker)
+	if err := os.WriteFile(marker, []byte("Kybernate images, see https://github.com/kybernate/kybernate\n"), 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(marker, 0o600)
+}

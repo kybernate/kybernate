@@ -1,13 +1,18 @@
-package gateway
+package router
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"slices"
 	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/kybernate/kybernate/internal/gateway/demand"
 )
 
 // Errors of Acquire, which the proxy turns into HTTP status codes.
@@ -43,30 +48,47 @@ type route struct {
 	queueTimeout time.Duration
 	idleAfter    time.Duration
 	hasImage     bool
+	keys         [][sha256.Size]byte
 
 	endpoints map[string]*endpoint
 	queued    int
 	// changed is closed and replaced whenever an endpoint becomes ready,
 	// so that waiting requests look again.
 	changed chan struct{}
-	stats   *stats
+	stats   *demand.Stats
+}
+
+// binding is the model a requested name leads to, and the name the model's
+// server knows it by.
+type binding struct {
+	key    types.NamespacedName
+	served string
 }
 
 // Router keeps the replicas of all models and queues requests for models
 // without a ready replica. It asks the Activator for replicas.
+//
+// Every model is reachable as <namespace>/<name> for each of its served
+// names. The names alone are reachable too, for models in the namespaces
+// ShortNames allows.
 type Router struct {
 	mu     sync.Mutex
 	routes map[types.NamespacedName]*route
-	names  map[string]types.NamespacedName
+	names  map[string]binding
+	// ShortNames tells whether models of a namespace may serve their names
+	// without the namespace. Nil allows every namespace.
+	ShortNames func(namespace string) bool
+	// RequireKeys refuses requests for models without API keys.
+	RequireKeys bool
 	// Demand is called without the lock when a model needs a replica: first
 	// is true when it has none, false when its replicas are busy.
 	Demand func(key types.NamespacedName, first bool)
 	now    func() time.Time
 }
 
-// NewRouter returns an empty router.
-func NewRouter() *Router {
-	return &Router{routes: map[types.NamespacedName]*route{}, names: map[string]types.NamespacedName{}, now: time.Now}
+// New returns an empty router.
+func New() *Router {
+	return &Router{routes: map[types.NamespacedName]*route{}, names: map[string]binding{}, now: time.Now}
 }
 
 // ModelConfig is what the router needs to know about a model.
@@ -74,8 +96,13 @@ type ModelConfig struct {
 	Key types.NamespacedName
 	// Created orders models that serve the same name: the older one keeps
 	// it.
-	Created      time.Time
-	Names        []string
+	Created time.Time
+	// Names are the served names of the model, without its namespace.
+	Names []string
+	// KeyHashes are the SHA-256 hashes of the API keys of the model, hex
+	// encoded. Without any, the model takes requests without a key, unless
+	// the router requires keys.
+	KeyHashes    []string
 	PerReplica   int
 	MaxReplicas  int
 	MaxQueue     int
@@ -99,11 +126,11 @@ func (r *Router) SetModel(c ModelConfig, eps []Endpoint) (created bool) {
 	rt, ok := r.routes[c.Key]
 	if !ok {
 		created = true
-		rt = &route{key: c.Key, endpoints: map[string]*endpoint{}, changed: make(chan struct{}), stats: newStats(r.now())}
+		rt = &route{key: c.Key, endpoints: map[string]*endpoint{}, changed: make(chan struct{}), stats: demand.NewStats(r.now())}
 		r.routes[c.Key] = rt
 	}
 	for _, n := range rt.names {
-		if r.names[n] == c.Key {
+		if r.names[n].key == c.Key {
 			delete(r.names, n)
 		}
 	}
@@ -111,20 +138,35 @@ func (r *Router) SetModel(c ModelConfig, eps []Endpoint) (created bool) {
 	rt.created, rt.names, rt.conflicts = c.Created, nil, nil
 	rt.perReplica, rt.maxReplicas, rt.maxQueue = max(c.PerReplica, 1), max(c.MaxReplicas, 1), c.MaxQueue
 	rt.queueTimeout, rt.idleAfter, rt.hasImage = c.QueueTimeout, c.IdleAfter, c.HasImage
-	for _, n := range c.Names {
-		if owner, ok := r.names[n]; ok && owner != c.Key {
-			if o := r.routes[owner]; o != nil && !c.Created.Before(o.created) {
-				rt.conflicts = append(rt.conflicts, n)
-				continue
-			}
-			// This model is older and takes the name over.
-			if o := r.routes[owner]; o != nil {
-				o.names = slices.DeleteFunc(o.names, func(x string) bool { return x == n })
-				o.conflicts = append(o.conflicts, n)
-			}
+	rt.keys = rt.keys[:0]
+	for _, h := range c.KeyHashes {
+		var sum [sha256.Size]byte
+		if b, err := hex.DecodeString(h); err == nil && len(b) == sha256.Size {
+			copy(sum[:], b)
+			rt.keys = append(rt.keys, sum)
 		}
-		r.names[n] = c.Key
-		rt.names = append(rt.names, n)
+	}
+	short := r.ShortNames == nil || r.ShortNames(c.Key.Namespace)
+	for _, served := range c.Names {
+		names := []string{c.Key.Namespace + "/" + served}
+		if short {
+			names = append(names, served)
+		}
+		for _, n := range names {
+			if owner, ok := r.names[n]; ok && owner.key != c.Key {
+				if o := r.routes[owner.key]; o != nil && !c.Created.Before(o.created) {
+					rt.conflicts = append(rt.conflicts, n)
+					continue
+				}
+				// This model is older and takes the name over.
+				if o := r.routes[owner.key]; o != nil {
+					o.names = slices.DeleteFunc(o.names, func(x string) bool { return x == n })
+					o.conflicts = append(o.conflicts, n)
+				}
+			}
+			r.names[n] = binding{key: c.Key, served: served}
+			rt.names = append(rt.names, n)
+		}
 	}
 	seen := map[string]bool{}
 	becameReady := false
@@ -165,7 +207,7 @@ func (r *Router) RemoveModel(key types.NamespacedName) {
 		return
 	}
 	for _, n := range rt.names {
-		if r.names[n] == key {
+		if r.names[n].key == key {
 			delete(r.names, n)
 		}
 	}
@@ -183,12 +225,34 @@ func (r *Router) Conflicts(key types.NamespacedName) []string {
 	return nil
 }
 
-// Lookup returns the model that serves a name.
-func (r *Router) Lookup(name string) (types.NamespacedName, bool) {
+// Lookup returns the model that serves a name, and the name its server knows
+// it by: the requested name without the namespace.
+func (r *Router) Lookup(name string) (key types.NamespacedName, served string, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	k, ok := r.names[name]
-	return k, ok
+	b, ok := r.names[name]
+	return b.key, b.served, ok
+}
+
+// Authorize tells whether a request with the bearer token may use the
+// model: the token is one of its API keys, or the model has none and the
+// router does not require keys.
+func (r *Router) Authorize(key types.NamespacedName, token string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rt, ok := r.routes[key]
+	if !ok {
+		return false
+	}
+	if len(rt.keys) == 0 {
+		return !r.RequireKeys
+	}
+	sum := sha256.Sum256([]byte(token))
+	match := 0
+	for _, k := range rt.keys {
+		match |= subtle.ConstantTimeCompare(sum[:], k[:])
+	}
+	return token != "" && match == 1
 }
 
 // Names lists all served names.
@@ -227,7 +291,7 @@ func (r *Router) Acquire(ctx context.Context, key types.NamespacedName) (*Ticket
 		r.mu.Unlock()
 		return nil, ErrUnknownModel
 	}
-	rt.stats.request(start)
+	rt.stats.Request(start)
 	var timeout <-chan time.Time
 	queued, cold := false, false
 	defer func() {
@@ -471,8 +535,8 @@ func (rt *route) inflightTotal() int {
 	return n
 }
 
-// withStats runs f with the statistics of a model under the lock.
-func (r *Router) withStats(key types.NamespacedName, f func(*stats)) {
+// WithStats runs f with the statistics of a model under the lock.
+func (r *Router) WithStats(key types.NamespacedName, f func(*demand.Stats)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if rt, ok := r.routes[key]; ok {

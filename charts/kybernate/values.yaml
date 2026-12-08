@@ -1,5 +1,13 @@
 # Default values for the Kybernate chart.
 
+# Kubernetes distribution of the cluster: k3s, rke2, kubeadm, k0s or
+# microk8s. It sets the paths of containerd, NRI and the kubelet and the
+# RuntimeClasses of the NVIDIA runtime; the values below override them one by
+# one. kubeadm stands for a containerd installed on the host with its default
+# paths, as with kind. The paths of rke2, k0s and microk8s are taken from
+# their documentation and not tested yet.
+distribution: k3s
+
 nodeAgent:
   # Deploy the node agent on every GPU node.
   enabled: true
@@ -23,8 +31,9 @@ nodeAgent:
 
   # Directory of the kubelet's PodResources socket. The agent reads from it
   # which containers the kubelet has allocated GPUs to: a GPU held by a regular
-  # pod counts as blocked, even if no process currently runs on it.
-  kubeletPodResourcesPath: /var/lib/kubelet/pod-resources
+  # pod counts as blocked, even if no process currently runs on it. Empty
+  # takes the path of the distribution.
+  kubeletPodResourcesPath: ""
 
   # Device plugin resources that allocate whole GPUs.
   gpuResources:
@@ -56,8 +65,9 @@ nodeAgent:
     # The agent reports in the condition CDIReady whether it describes every
     # GPU.
     cdiSpecPath: /var/run/cdi
-    # The kubelet's device plugin directory.
-    path: /var/lib/kubelet/device-plugins
+    # The kubelet's device plugin directory. Empty takes the path of the
+    # distribution.
+    path: ""
 
     # A pod with the RuntimeClass nvidia can still reach any GPU, reserved or
     # not, by setting NVIDIA_VISIBLE_DEVICES itself. This admission policy
@@ -66,10 +76,11 @@ nodeAgent:
     # because with envvar regular GPU pods need the RuntimeClass.
     admissionPolicy:
       enabled: true
-      # RuntimeClasses whose handler is the NVIDIA runtime. K3s creates
-      # nvidia and nvidia-experimental when it finds the NVIDIA Container
-      # Toolkit. Check with: kubectl get runtimeclass
-      runtimeClasses: [nvidia, nvidia-experimental]
+      # RuntimeClasses whose handler is the NVIDIA runtime. Empty takes those
+      # of the distribution: K3s and RKE2 create nvidia and
+      # nvidia-experimental when they find the NVIDIA Container Toolkit.
+      # Check with: kubectl get runtimeclass
+      runtimeClasses: []
       # The release namespace is always exempt, the node agent needs the
       # RuntimeClass to read all GPUs.
       exemptNamespaces: [kube-system]
@@ -82,11 +93,12 @@ nodeAgent:
     enabled: true
     # RuntimeClass of Kybernate workloads, created by the chart.
     runtimeClassName: kybernate
-    # containerd handler of the RuntimeClass. runc is the default handler of
-    # containerd and K3s. The disk tier needs Kybernate's containerd shim:
-    # register it in containerd as the handler "kybernate" on every GPU node
-    # and set this to kybernate, see the installation guide.
-    runtimeHandler: runc
+    # containerd handler of the RuntimeClass: Kybernate's containerd shim,
+    # registered in containerd as the handler "kybernate" on every GPU node,
+    # see the installation guide. The node agent reports in the condition
+    # RuntimeReady of its GPUNode whether containerd knows it. Without the
+    # disk tier, runc works as well.
+    runtimeHandler: kybernate
     # Extended resource the pods request GPUs with.
     resourceName: kybernate.io/gpu
     # Scheduling slots of the resource per pool GPU. With more than 1, more
@@ -94,7 +106,8 @@ nodeAgent:
     # all taken waits until another one is suspended.
     slotsPerGPU: 4
     # containerd's NRI socket. NRI is enabled by default in containerd 2.
-    nriSocket: /var/run/nri/nri.sock
+    # Empty takes the path of the distribution.
+    nriSocket: ""
     # NVIDIA's cuda-checkpoint on the host, see the host prerequisites.
     cudaCheckpointPath: /usr/local/bin/cuda-checkpoint
     # Launch containers with two or more GPUs through cuda-checkpoint
@@ -107,15 +120,20 @@ nodeAgent:
     # restored from there, and new pods start from images on disk. Needs
     # Kybernate's containerd shim as the handler of the RuntimeClass.
     disk:
-      enabled: false
-      # containerd's socket. K3s: /run/k3s/containerd/containerd.sock
-      containerdSocket: /run/containerd/containerd.sock
+      enabled: true
+      # containerd's socket. Empty takes the path of the distribution.
+      containerdSocket: ""
       # Directory of the images on every GPU node. Keep it off the disk of
       # etcd: writing an image can take the disk's whole bandwidth.
       imageDir: /var/lib/kybernate/images
       # Limit for the size of all images on a node, for example 1Ti, or a
       # share of the file system of imageDir such as 80%.
       diskBudget: ""
+    # The annotation kybernate.io/isolation: migratable shows a container
+    # every GPU of the pool. With requireNamespaceLabel, an admission
+    # policy allows it only in namespaces labelled kybernate.io/migratable=true.
+    migratable:
+      requireNamespaceLabel: false
     # Limit for the host memory of suspended workloads on a node, for example
     # 200Gi, or a share of the node's host memory such as 50%, which suits
     # nodes of different sizes. With the disk tier, the workloads suspended longest move to disk
@@ -164,6 +182,28 @@ gateway:
   # as 30%. Without either, the planner keeps only the
   # minStandby of each model.
   defaultRamBudget: ""
+  # Clients reach every model as <namespace>/<name>. Models in these
+  # namespaces are reachable by their names alone, too; * allows every
+  # namespace, [] none. With several namespaces, the older model keeps a
+  # name both serve.
+  shortNames:
+    namespaces: ["*"]
+  # Refuse requests for models without API keys (Model spec.access.apiKeys).
+  # Models with keys always need one of them.
+  requireAPIKeys: false
+  # NetworkPolicies, for CNIs that enforce them:
+  #   - the gateway keeps the NetworkPolicy kybernate-models in every
+  #     namespace with Models, so that only the gateway and modelsFrom reach
+  #     their pods and nobody skips the API keys;
+  #   - with from, only those peers reach the API of the gateway.
+  networkPolicy:
+    enabled: false
+    # NetworkPolicyPeers that may call the gateway's API, for example the
+    # namespace of your ingress controller. Empty leaves the API open.
+    from: []
+    # Further NetworkPolicyPeers that may reach the pods of models, for
+    # example Prometheus scraping vLLM.
+    modelsFrom: []
   # Interval of the standby planner.
   planInterval: 1m
   # How long a replica may finish its requests before it ends for another
@@ -197,6 +237,14 @@ registry:
   secretName: ""
   # Secret with the key ca.crt: extra CA certificates of the registry.
   caSecretName: ""
+  # Sign images with a key of the cluster. Nodes then fetch only images that
+  # one of the cluster's node agents pushed, not ones pushed by others with
+  # access to the registry. Clusters that share images need the same key.
+  signing:
+    enabled: false
+    # Secret with the key "key", at least 32 bytes. Empty creates one once,
+    # which stays when the chart is uninstalled.
+    secretName: ""
   # Talk HTTP instead of HTTPS, only for test registries.
   plainHTTP: false
 
@@ -210,5 +258,14 @@ crds:
 
 rbac:
   # Add the kybernate-viewer and kybernate-editor roles to the built-in
-  # view and edit roles.
+  # view and edit roles. Turn it off to grant Kybernate's roles one by one.
   aggregateToDefaultRoles: true
+  # Admission policies that narrow what Kybernate's own components and its
+  # users may change, beyond what RBAC can express:
+  #   - a node agent changes only the GPUNode of its node and the
+  #     GPUWorkloads on it (needs Kubernetes 1.32 or later, whose service
+  #     account tokens name the node of the pod);
+  #   - the gateway creates only pods of Models;
+  #   - only the node agents and the gateway set spec.fetchImages and
+  #     spec.cachedImages of GPUNodes.
+  strict: false

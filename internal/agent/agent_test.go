@@ -467,6 +467,30 @@ func TestSyncReportsDevicePluginAndCDI(t *testing.T) {
 	}
 }
 
+func TestSyncReportsTheRuntime(t *testing.T) {
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-node-1", UID: "node-uid"}}
+	c := newClient(t, node)
+	a := newAgent(c, fakeSource{node: twoGPUs()}, &fakeAllocations{})
+	problems := []string{`containerd has no runtime handler "kybernate"`}
+	a.Runtime = func(context.Context) []string { return problems }
+
+	if err := a.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	cond := meta.FindStatusCondition(getGPUNode(t, c).Status.Conditions, ConditionRuntimeReady)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ReasonRuntimeIncomplete || !strings.Contains(cond.Message, "kybernate") {
+		t.Fatalf("RuntimeReady = %+v", cond)
+	}
+
+	problems = nil
+	if err := a.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !meta.IsStatusConditionTrue(getGPUNode(t, c).Status.Conditions, ConditionRuntimeReady) {
+		t.Fatal("RuntimeReady is not true without problems")
+	}
+}
+
 type fakeHolders map[string]v1alpha1.PodReference
 
 func (f fakeHolders) LeaseHolders() map[string]v1alpha1.PodReference { return f }
