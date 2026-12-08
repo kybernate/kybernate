@@ -11,7 +11,7 @@
 # OpenAI-compatible server of phase6.sh.
 #
 # Environment:
-#   KUBECTL    kubectl command, for example "sudo k3s kubectl" or "k0s kubectl" (default kubectl)
+#   KUBECTL    kubectl command, for example "sudo k3s kubectl" (default kubectl)
 #   NS         namespace for the models (default kybernate-acceptance-8)
 #   IMAGE      PyTorch image with CUDA (default: the newest runtime image of pytorch/pytorch)
 #   GPUS       GPUs per replica (default 1)

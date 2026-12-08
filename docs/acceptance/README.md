@@ -29,6 +29,6 @@ Every test runs on every supported Kubernetes distribution. The scripts know not
 | [`hack/acceptance/phase7.sh`](../../hack/acceptance/phase7.sh), [`phase8.sh`](../../hack/acceptance/phase8.sh), [`phase9.sh`](../../hack/acceptance/phase9.sh) | against the cluster, with two GPU nodes | replicas on several nodes, readiness and actions, registry and migration |
 | [`hack/e2e/chart.sh`](../../hack/e2e/chart.sh) | in CI on k3d (`k3s`) and kind (`kubeadm`), without GPUs | installation, CRD fields, admission policies including the optional ones, uninstall and reinstall |
 
-Set `KUBECTL` for distributions whose kubectl has another name, for example `KUBECTL="sudo k3s kubectl"` or `KUBECTL="k0s kubectl"`.
+Set `KUBECTL` for distributions whose kubectl has another name, for example `KUBECTL="sudo k3s kubectl"`.
 
 Tests that need special hardware, such as NVLink or MIG, run only where that hardware exists. Their logic is also covered by unit tests.

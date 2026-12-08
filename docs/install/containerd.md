@@ -22,8 +22,6 @@ The chart value `distribution` tells the node agent where containerd, NRI and th
 | `k3s` (default) | `/run/k3s/containerd/containerd.sock` | `/var/lib/kubelet` | yes |
 | `rke2` | `/run/k3s/containerd/containerd.sock` | `/var/lib/kubelet` | yes |
 | `kubeadm`, containerd on the host, also kind | `/run/containerd/containerd.sock` | `/var/lib/kubelet` | yes, and in CI on kind |
-| `k0s` | `/run/k0s/containerd.sock` | `/var/lib/k0s/kubelet` | with phase 12 |
-| `microk8s` | `/var/snap/microk8s/common/run/containerd.sock` | `/var/snap/microk8s/common/var/lib/kubelet` | with phase 13 |
 
 Each path can be set on its own as well, see `values.yaml` of the chart.
 
@@ -86,7 +84,7 @@ EOF
 sudo systemctl restart containerd
 ```
 
-This works the same with the containerd of the Ubuntu archive and with Docker's `containerd.io`. Restarting containerd does not stop running containers. The guides for k0s and MicroK8s follow with their phases of the [roadmap](../../ROADMAP.md).
+This works the same with the containerd of the Ubuntu archive and with Docker's `containerd.io`. Restarting containerd does not stop running containers.
 
 ### CRIU options
 

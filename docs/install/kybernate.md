@@ -17,7 +17,7 @@ The cluster is set up with one of the [installation guides](README.md). In parti
 - The RuntimeClass `nvidia` exists: `kubectl get runtimeclass nvidia`. The node agent uses it to read all GPUs.
 - The node carries the label `nvidia.com/gpu.present=true`. The node agent runs only on these nodes.
 - `cuda-checkpoint` is installed at `/usr/local/bin/cuda-checkpoint`, as in the host prerequisites.
-- containerd is set up for Kybernate as described in [containerd for Kybernate](containerd.md): NRI, CDI, the runtime handler `kybernate` of Kybernate's shim and the CRIU options. The chart value `distribution` (`k3s` by default; `rke2`, `kubeadm`, `k0s` or `microk8s`) tells the node agent where containerd and the kubelet of your distribution are.
+- containerd is set up for Kybernate as described in [containerd for Kybernate](containerd.md): NRI, CDI, the runtime handler `kybernate` of Kybernate's shim and the CRIU options. The chart value `distribution` (`k3s` by default, `rke2` or `kubeadm`) tells the node agent where containerd and the kubelet of your distribution are.
 - The NVIDIA Container Toolkit has generated the CDI specification of the GPUs: `nvidia-ctk cdi list` shows `nvidia.com/gpu=<uuid>` for every GPU. The node agent hands GPUs to containers as CDI devices, which needs containerd 2 with CDI, as shipped by K3s.
 - **No NVIDIA device plugin runs.** Kybernate brings its own device plugin. If the NVIDIA device plugin is installed, see [Upgrading from 0.1.0](#upgrading-from-010).
 - **The NVIDIA runtime is not containerd's default runtime**, for example through the K3s option `--default-runtime nvidia`. Otherwise every container runs through the NVIDIA runtime, and an image that sets `NVIDIA_VISIBLE_DEVICES=all`, as the CUDA images do, sees every GPU of the node, reserved or not.
@@ -50,7 +50,7 @@ For the [warm tier](#5-run-workloads-on-the-kybernate-pool), `cuda-checkpoint` m
 ```bash
 helm install kybernate oci://ghcr.io/kybernate/charts/kybernate \
   --namespace kybernate-system --create-namespace \
-  --set distribution=kubeadm    # k3s (default), rke2, kubeadm, k0s or microk8s
+  --set distribution=kubeadm    # k3s (default), rke2 or kubeadm
 ```
 
 ### With the Helm controller of K3s or RKE2

@@ -15,9 +15,8 @@ Kybernate is built in phases. Each phase ends with documented, reproducible acce
 | 9 | Registry for snapshots between nodes with the same profile, and migration of stateful workloads | `kybernate`, `dashboard` | done in `v0.9.0`, see [acceptance](docs/acceptance/phase-9.md) |
 | 10 | RKE2 | `kybernate` | done |
 | 11 | Kubernetes vanilla (kubeadm) | `kybernate` | done |
-| 12 | k0s | `kybernate` | planned |
-| 13 | MicroK8s | `kybernate` | planned |
-| 14 | RHEL and related distributions | `kybernate` | planned |
+
+Kybernate supports Ubuntu LTS with K3s, RKE2 and kubeadm. Further Kubernetes distributions, such as k0s and MicroK8s, and further Linux distributions, such as RHEL and its rebuilds, are not planned.
 
 ## Phase 1 – Foundation: Ubuntu LTS and K3s
 
@@ -163,35 +162,6 @@ Since 0.10 the chart value `distribution` holds the paths of each distribution, 
 - Control plane as static pods, with stacked etcd for multi node, control plane nodes without taints, and workers.
 - Nodes join through the IP address of the first control-plane node. HA endpoint options are linked from the guide.
 - No Helm controller and no NVIDIA RuntimeClass: the Helm CLI and the RuntimeClass are part of the guide. Swap stays on with `failSwapOn: false`.
-
-### Phase 12 – k0s
-
-- containerd and runc are shipped and managed by k0s. Kybernate's runtime is added as a drop-in under `/etc/k0s/containerd.d/`.
-- Paths: socket `/run/k0s/containerd.sock`, kubelet directory `/var/lib/k0s/kubelet`.
-- Controllers run no workloads by default. Multi node uses controllers with `--enable-worker` to get hybrid nodes.
-
-### Phase 13 – MicroK8s
-
-- Installed as a snap. containerd and runc run inside the snap and are configured through `containerd-template.toml`.
-- Paths: socket `/var/snap/microk8s/common/run/containerd.sock`, kubelet directory `/var/snap/microk8s/common/var/lib/kubelet`.
-- Classic confinement is required, so that the shim, CRIU and `cuda-checkpoint` are reachable from the snap's containerd.
-- Multi node with dqlite, which becomes highly available automatically from three nodes on.
-
-## Phase 14 – RHEL and related distributions
-
-RHEL and compatible distributions such as Rocky Linux and AlmaLinux, in their current major release.
-
-- Host prerequisites for the RHEL family:
-  - NVIDIA driver from the RHEL-compatible sources
-  - NVIDIA Container Toolkit
-  - CRIU in a current release
-  - `cuda-checkpoint`
-- **SELinux in enforcing mode:** policies and labels for the shim, CRIU and runc, including restoring the SELinux labels of containers.
-- **Guides:** for every Kubernetes distribution that is supported on the RHEL family, as a single node and as a multi node.
-  - RKE2 and K3s come first, because they ship SELinux packages.
-  - MicroK8s is not a target on RHEL.
-  - kubeadm is supported with containerd only. CRI-O stays under evaluation.
-- **Runtime profile:** It includes the operating system and kernel. A checkpoint does not move between an Ubuntu node and a RHEL node.
 
 ## Under evaluation
 

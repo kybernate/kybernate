@@ -3,7 +3,7 @@
 # prerequisites and a Kubernetes distribution (phase 1). Read only: nothing
 # is changed.
 #
-#   sudo hack/acceptance/host-check.sh [k3s|rke2|kubeadm|k0s|microk8s]
+#   sudo hack/acceptance/host-check.sh [k3s|rke2|kubeadm]
 #
 # Without an argument the distribution is detected.
 # Prints one line per check and exits non-zero if a check failed.
