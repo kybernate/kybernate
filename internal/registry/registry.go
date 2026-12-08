@@ -139,7 +139,7 @@ func (c *Client) Signs() bool { return len(c.key) > 0 }
 // passed off as another's.
 func (c *Client) signature(repository string, layers []ocispec.Descriptor, annotations map[string]string) string {
 	mac := hmac.New(sha256.New, c.key)
-	fmt.Fprintf(mac, "kybernate image v1\nrepository %s\n", repository)
+	_, _ = fmt.Fprintf(mac, "kybernate image v1\nrepository %s\n", repository)
 	keys := make([]string, 0, len(annotations))
 	for k := range annotations {
 		if strings.HasPrefix(k, "io.kybernate.") && k != AnnotationSignature {
@@ -148,10 +148,10 @@ func (c *Client) signature(repository string, layers []ocispec.Descriptor, annot
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
-		fmt.Fprintf(mac, "annotation %q %q\n", k, annotations[k])
+		_, _ = fmt.Fprintf(mac, "annotation %q %q\n", k, annotations[k])
 	}
 	for _, l := range layers {
-		fmt.Fprintf(mac, "file %q %s %d %q\n", l.Annotations[ocispec.AnnotationTitle], l.Digest, l.Size, l.Annotations[AnnotationMode])
+		_, _ = fmt.Fprintf(mac, "file %q %s %d %q\n", l.Annotations[ocispec.AnnotationTitle], l.Digest, l.Size, l.Annotations[AnnotationMode])
 	}
 	return hex.EncodeToString(mac.Sum(nil))
 }

@@ -634,7 +634,7 @@ const ImageDirMarker = ".kybernate-images"
 // MarkImageDir creates the image directory with the marker, writable only
 // by the agent's user.
 func MarkImageDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 	fi, err := os.Stat(dir)
@@ -647,8 +647,8 @@ func MarkImageDir(dir string) error {
 		}
 	}
 	marker := filepath.Join(dir, ImageDirMarker)
-	if err := os.WriteFile(marker, []byte("Kybernate images, see https://github.com/kybernate/kybernate\n"), 0o644); err != nil {
+	if err := os.WriteFile(marker, []byte("Kybernate images, see https://github.com/kybernate/kybernate\n"), 0o600); err != nil {
 		return err
 	}
-	return os.Chmod(marker, 0o644)
+	return os.Chmod(marker, 0o600)
 }
