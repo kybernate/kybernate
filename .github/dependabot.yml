@@ -1,6 +1,7 @@
 # Keeps the Go modules, the base images and the GitHub Actions at their latest
-# versions. Pull request titles follow the Conventional Commits check
-# ("build(deps): bump …"), so updates alone do not trigger a release.
+# versions. Pull request titles are Conventional Commits of the types build
+# and ci ("build(deps): Bump …"), so updates alone do not trigger a release.
+# The title check accepts Dependabot's capital "Bump".
 version: 2
 updates:
   - package-ecosystem: gomod

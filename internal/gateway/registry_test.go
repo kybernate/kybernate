@@ -222,3 +222,27 @@ func TestAModelCreatedAgainKeepsItsImages(t *testing.T) {
 		t.Fatalf("tags of an existing model %v", tags)
 	}
 }
+
+func TestADeletedModelForgetsTheAnswersOfTheRegistry(t *testing.T) {
+	m := testModel("a", 1)
+	ctl, c, rc, _ := registryController(t, m)
+	ref := rc.ModelRef(m.Namespace, m.Name, templateHash(m), "p1")
+	// Asked before the image was pushed: the registry has none.
+	if d := ctl.resolve(context.Background(), ref); d != "" {
+		t.Fatalf("digest before the push %q", d)
+	}
+	pushImage(t, rc, m, "p1")
+	if d := ctl.resolve(context.Background(), ref); d != "" {
+		t.Fatal("the answer was not kept for a minute")
+	}
+	if err := c.Delete(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	ctl.forgetModel(client.ObjectKeyFromObject(m))
+	ctl.mu.Lock()
+	n := len(ctl.resolved)
+	ctl.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d answers of the registry kept for a deleted model", n)
+	}
+}
