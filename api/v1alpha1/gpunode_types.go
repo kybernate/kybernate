@@ -331,9 +331,11 @@ type NodeProfile struct {
 	Runc string `json:"runc,omitempty"`
 	// +optional
 	CUDACheckpoint string `json:"cudaCheckpoint,omitempty"`
-	// Kybernate is the version of the node agent and the shim.
+	// ImageFormat is the version of the format Kybernate writes images in.
+	// It changes only when images of older versions can no longer be
+	// restored, not with every release of Kybernate.
 	// +optional
-	Kybernate string `json:"kybernate,omitempty"`
+	ImageFormat int32 `json:"imageFormat,omitempty"`
 }
 
 // TransferDirection tells whether an image went to or came from the registry.

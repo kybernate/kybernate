@@ -170,7 +170,7 @@ func Run(ctx context.Context, log *slog.Logger, c Config) error {
 			}
 			return problems
 		}
-		a.Profile = &profile.Reader{Proc: c.ProcRoot, CUDACheckpoint: c.CUDACheckpoint, Version: version.Version}
+		a.Profile = &profile.Reader{Proc: c.ProcRoot, CUDACheckpoint: c.CUDACheckpoint}
 		workloads.Profile = a.CurrentProfile
 		if workloads.ImageDir != "" {
 			reg, err := registry.New(c.Registry)

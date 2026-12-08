@@ -490,12 +490,15 @@ spec:
                     description: Hash identifies the profile; equal hashes mean equal
                       profiles.
                     type: string
+                  imageFormat:
+                    description: |-
+                      ImageFormat is the version of the format Kybernate writes images in.
+                      It changes only when images of older versions can no longer be
+                      restored, not with every release of Kybernate.
+                    format: int32
+                    type: integer
                   kernel:
                     description: Kernel release.
-                    type: string
-                  kybernate:
-                    description: Kybernate is the version of the node agent and the
-                      shim.
                     type: string
                   missing:
                     description: Missing lists the values that could not be read.
