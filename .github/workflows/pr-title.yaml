@@ -30,6 +30,8 @@ jobs:
             chore
             revert
           requireScope: false
-          subjectPattern: ^[a-z].+[^.]$
+          # Dependabot writes "build(deps): Bump …" and cannot be told
+          # otherwise; its type is checked all the same.
+          subjectPattern: ${{ github.event.pull_request.user.login == 'dependabot[bot]' && '^.+$' || '^[a-z].+[^.]$' }}
           subjectPatternError: |
             The subject "{subject}" must start with a lowercase letter and must not end with a period.
