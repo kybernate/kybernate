@@ -84,7 +84,7 @@ flowchart TB
             end
         end
 
-        registry["Checkpoint registry<br/>planned"]
+        registry["Checkpoint registry<br/>optional"]
     end
 
     clients -->|requests| proxy
@@ -108,15 +108,15 @@ flowchart TB
     classDef warm fill:#f0913f,stroke:#d2732a,color:#1d2347
     classDef cold fill:#6f7bb8,stroke:#4b5690,color:#ffffff
     classDef kyb fill:#2e365f,stroke:#2e365f,color:#ffffff
-    classDef planned stroke-dasharray: 5 5
+    classDef optional stroke-dasharray: 5 5
     class pool hot
     class ram warm
     class disk cold
     class operator,proxy,agent,shim,deviceplugin kyb
-    class dashboard,registry planned
+    class dashboard,registry optional
 ```
 
-The red, orange and blue boxes show where a model's state lives: hot in VRAM, warm in RAM, cold on disk. Dashed boxes are optional or planned.
+The red, orange and blue boxes show where a model's state lives: hot in VRAM, warm in RAM, cold on disk. Dashed boxes are optional.
 
 
 | Component | Role |

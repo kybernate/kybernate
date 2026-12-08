@@ -16,8 +16,6 @@ Kybernate is built in phases. Each phase ends with documented, reproducible acce
 | 10 | RKE2 | `kybernate` | done |
 | 11 | Kubernetes vanilla (kubeadm) | `kybernate` | done |
 
-Kybernate supports Ubuntu LTS with K3s, RKE2 and kubeadm. Further Kubernetes distributions, such as k0s and MicroK8s, and further Linux distributions, such as RHEL and its rebuilds, are not planned.
-
 ## Phase 1 – Foundation: Ubuntu LTS and K3s
 
 - Latest Ubuntu LTS point release with the highest NVIDIA driver branch from the Ubuntu archive.
@@ -136,18 +134,16 @@ Every node still builds its own snapshot of a model. A registry makes that a fal
 
 **Planned acceptance.** Recreate a model with the same template: the node fetches its snapshot from the registry instead of building it and serves requests. A node with another profile builds its own. A corrupt snapshot in the registry is never used, and the node builds instead. Export a stateful workload, continue it in a new pod and check its state; a second pod and the old pod are fenced off. A test cluster without two nodes of the same profile can only verify migration and fetching onto the same node.
 
-## Phases 10 to 13 – More Kubernetes distributions
+## Phases 10 and 11 – RKE2 and kubeadm
 
-Each distribution gets its own phase:
+Each distribution has its own phase:
 
 - installation guides for Ubuntu LTS as a single node and as a multi node
 - integration of the shim into the distribution's containerd
-- the distribution's paths for the containerd socket, the kubelet directory and the runc it ships
-- the full acceptance tests of phases 2 to 7
+- the distribution's paths for the containerd socket, the kubelet directory and the runc it uses
+- the full acceptance tests
 
-The order follows how close each distribution is to the K3s code path.
-
-Since 0.10 the chart value `distribution` holds the paths of each distribution, the node agent reports in the condition `RuntimeReady` whether containerd is set up for Kybernate, and the acceptance scripts take the distribution as a parameter. A new distribution adds its paths there, a section in [containerd for Kybernate](docs/install/containerd.md), its installation guides and a run of all acceptance tests.
+The chart value `distribution` holds the paths of each distribution, the node agent reports in the condition `RuntimeReady` whether containerd is set up for Kybernate, and the acceptance scripts take the distribution as a parameter.
 
 ### Phase 10 – RKE2
 
@@ -169,6 +165,5 @@ Since 0.10 the chart value `distribution` holds the paths of each distribution, 
 
 - **MIG:** A MIG partition could become the unit of a Kybernate pool, so that small models are switched on a share of a large GPU with hardware isolation. A prerequisite is a test on MIG hardware showing that `cuda-checkpoint` checkpoints a process on a MIG partition and restores it on another partition with the same profile. Then the reservation, the inventory and the device plugin would handle MIG devices. Time-slicing and MPS are not planned: they share a GPU without isolating its memory, which works against exclusive GPU leases.
 
-- **CRI-O and OpenShift:** The warm tier works without changes to the runtime. The cold tier needs a different integration path than the containerd shim.
 - **NCCL with the cuMem API:** NCCL allocates the buffers it shares between ranks through the cuMem API by default. `cuda-checkpoint` does not yet support memory shared through `cuMemExportToShareableHandle()`, so Kybernate requires `NCCL_CUMEM_ENABLE=0` for tensor-parallel workloads. This also turns off NCCL features that need the cuMem API, such as NVLS on NVSwitch systems. NVIDIA plans the support for a later driver release, without changes to `cuda-checkpoint` itself. Then the node agent recognizes the capability from the driver version of the node's runtime profile, and the restriction falls away on such nodes.
 - **CRIU's own CUDA plugin:** It gained GPU device mapping on restore in CRIU 4.3. It could replace parts of the orchestration that Kybernate does itself today.
