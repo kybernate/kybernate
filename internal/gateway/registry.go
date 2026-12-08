@@ -344,10 +344,18 @@ func (c *Controller) forgetModel(key types.NamespacedName) {
 	if c.Registry == nil {
 		return
 	}
+	repo := c.Registry.ModelRepository(key.Namespace, key.Name)
 	c.mu.Lock()
 	delete(c.pruned, key)
+	// The registry's answers for the model are stale now. A model of the
+	// same name created soon after must ask again, also for an image that
+	// was not there a minute ago.
+	for ref := range c.resolved {
+		if strings.HasPrefix(ref, repo+":") {
+			delete(c.resolved, ref)
+		}
+	}
 	c.mu.Unlock()
-	repo := c.Registry.ModelRepository(key.Namespace, key.Name)
 	go func() {
 		ctx, cancel := context.WithTimeout(c.ctx, 5*time.Minute)
 		defer cancel()
