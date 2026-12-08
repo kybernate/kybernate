@@ -70,7 +70,7 @@ func TestPushAndPull(t *testing.T) {
 	}
 
 	dst := filepath.Join(t.TempDir(), "copy")
-	got, err := c.Pull(ctx, ref, dst, func(a map[string]string) error {
+	got, err := c.Pull(ctx, ref, dst, func(a map[string]string, _ int64) error {
 		if a[AnnotationProfile] != "abcdef012345" {
 			return errors.New("wrong profile")
 		}
@@ -136,7 +136,7 @@ func TestPullChecksBeforeDownloading(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst := filepath.Join(t.TempDir(), "copy")
-	_, err := c.Pull(ctx, ref, dst, func(map[string]string) error { return errors.New("other profile") })
+	_, err := c.Pull(ctx, ref, dst, func(map[string]string, int64) error { return errors.New("other profile") })
 	if err == nil || err.Error() != "other profile" {
 		t.Fatalf("check: %v", err)
 	}

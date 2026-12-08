@@ -300,7 +300,7 @@ var ErrCorrupt = errors.New("corrupt")
 // the annotations of the manifest before any file is downloaded and may
 // refuse the artifact. On an error, dir may hold part of the files; the
 // caller removes it.
-func (c *Client) Pull(ctx context.Context, ref, dir string, check func(map[string]string) error) (Result, error) {
+func (c *Client) Pull(ctx context.Context, ref, dir string, check func(annotations map[string]string, size int64) error) (Result, error) {
 	name, tag, err := split(ref)
 	if err != nil {
 		return Result{}, err
@@ -326,8 +326,12 @@ func (c *Client) Pull(ctx context.Context, ref, dir string, check func(map[strin
 		return Result{}, fmt.Errorf("%s is not a Kybernate image but %q", ref, m.ArtifactType)
 	}
 	res := Result{Digest: desc.Digest.String(), Annotations: m.Annotations}
+	var size int64
+	for _, l := range m.Layers {
+		size += l.Size
+	}
 	if check != nil {
-		if err := check(m.Annotations); err != nil {
+		if err := check(m.Annotations, size); err != nil {
 			return res, err
 		}
 	}
