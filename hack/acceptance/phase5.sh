@@ -163,6 +163,9 @@ expect "a resumes" 120 is_phase a Running
 expect "its counter continues correctly" 60 continues a "$s1"
 
 echo "--- T04 two GPUs, two processes, launched as a cuda-checkpoint job"
+# a goes to disk, so that two GPUs are free also on a node with only two.
+state a Disk
+expect "a is on disk and frees its GPU" 300 is_phase a Disk
 workload t 2
 expect "pod t runs" 600 pod_ready t
 expect "both processes run" 60 bash -c "$KUBECTL -n $NS logs t -c main | grep -q 'gpu1 step' && $KUBECTL -n $NS logs t -c main | grep -q 'gpu0 step'"
