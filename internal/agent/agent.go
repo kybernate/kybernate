@@ -103,6 +103,9 @@ type Agent struct {
 	// CDI, if set, checks that the CDI specifications describe every GPU and
 	// reports the result as the condition CDIReady.
 	CDI *CDISpecs
+	// Runtime, if set, lists what containerd lacks for the leases and the
+	// disk tier; the agent reports it as the condition RuntimeReady.
+	Runtime func(ctx context.Context) []string
 	// Leases, if set, receives the Kybernate pool after every refresh: the
 	// reserved GPUs that no regular pod holds.
 	Leases *lease.Manager
@@ -205,6 +208,11 @@ func (a *Agent) Sync(ctx context.Context) error {
 		cdiMissing, cdiErr = a.CDI.Missing(inv.GPUs)
 	}
 
+	var runtimeProblems []string
+	if a.Runtime != nil {
+		runtimeProblems = a.Runtime(ctx)
+	}
+
 	gpuNode, err := a.ensureGPUNode(ctx)
 	if err != nil {
 		return err
@@ -225,6 +233,7 @@ func (a *Agent) Sync(ctx context.Context) error {
 			gpuNode.Status = BuildStatus(inv, allocs, gpuNode.Spec, gpuNode.Status, metav1.NewTime(a.now()))
 		}
 		a.setConditions(&gpuNode.Status, collectErr == nil, cdiMissing, cdiErr)
+		a.setRuntimeCondition(&gpuNode.Status, runtimeProblems)
 		a.setLeases(&gpuNode.Status)
 		if a.Tiers != nil {
 			if c, ok := a.Tiers.(ImageCacher); ok {
@@ -304,6 +313,20 @@ func (a *Agent) setLeases(status *v1alpha1.GPUNodeStatus) {
 			status.LeasedCount++
 		}
 	}
+}
+
+// setRuntimeCondition adds RuntimeReady, if the agent checks it.
+func (a *Agent) setRuntimeCondition(status *v1alpha1.GPUNodeStatus, problems []string) {
+	if a.Runtime == nil {
+		meta.RemoveStatusCondition(&status.Conditions, ConditionRuntimeReady)
+		return
+	}
+	cond := metav1.Condition{Type: ConditionRuntimeReady, Status: metav1.ConditionTrue, Reason: ReasonRuntimeComplete,
+		Message: "containerd is set up for Kybernate."}
+	if len(problems) > 0 {
+		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, ReasonRuntimeIncomplete, strings.Join(problems, "; ")
+	}
+	meta.SetStatusCondition(&status.Conditions, cond)
 }
 
 // setConditions adds DevicePluginReady and CDIReady, if the agent checks them.

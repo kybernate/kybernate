@@ -29,6 +29,7 @@ import (
 	"github.com/kybernate/kybernate/internal/lease"
 	"github.com/kybernate/kybernate/internal/profile"
 	"github.com/kybernate/kybernate/internal/registry"
+	"github.com/kybernate/kybernate/internal/runtimecheck"
 	"github.com/kybernate/kybernate/internal/version"
 	"github.com/kybernate/kybernate/internal/workload"
 )
@@ -149,6 +150,25 @@ func Run(ctx context.Context, log *slog.Logger, c Config) error {
 			defer func() { _ = tasks.Close() }()
 			workloads.Parker, workloads.ImageDir, workloads.ShimHandler = tasks, c.ImageDir, c.ShimHandler
 			log.Info("disk tier enabled", "images", c.ImageDir, "containerd", c.ContainerdSocket)
+		}
+		want := runtimecheck.Want{CDI: strategy == deviceplugin.StrategyCDI}
+		if workloads.ImageDir != "" {
+			want.Handler = c.ShimHandler
+		}
+		a.Runtime = func(ctx context.Context) []string {
+			var problems []string
+			if ok, why := workloads.NRIState(); !ok {
+				problems = append(problems, why)
+			}
+			if c.ContainerdSocket != "" {
+				st, err := runtimecheck.Query(ctx, c.ContainerdSocket)
+				if err != nil {
+					problems = append(problems, err.Error())
+				} else {
+					problems = append(problems, runtimecheck.Problems(st, want)...)
+				}
+			}
+			return problems
 		}
 		a.Profile = &profile.Reader{Proc: c.ProcRoot, CUDACheckpoint: c.CUDACheckpoint, Version: version.Version}
 		workloads.Profile = a.CurrentProfile
