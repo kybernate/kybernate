@@ -18,7 +18,7 @@ spec:
   validations:
     - expression: >-
         !has(object.spec.runtimeClassName) ||
-        !(object.spec.runtimeClassName in {{ toJson .admissionPolicy.runtimeClasses }})
+        !(object.spec.runtimeClassName in {{ include "kybernate.nvidiaRuntimeClasses" $ }})
       message: >-
         GPUs are allocated by Kybernate. Request nvidia.com/gpu instead of using
         the RuntimeClass of the NVIDIA runtime.
