@@ -161,9 +161,11 @@ data:
             self.reply({"count": int(count.item()), "memory": "ok" if float(mem.sum()) == 3.0 * mem.numel() else "CORRUPT"})
     ThreadingHTTPServer(("0.0.0.0", 8000), H).serve_forever()
   registry.py: |
-    # Talks to the registry: tags <repository>, and break <repository:tag>,
+    # Talks to the registry: tags <repository>; break <repository:tag>,
     # which declares the largest layer of an image one byte longer than it
-    # is, so that the image no longer matches its manifest.
+    # is, so that the image no longer matches its manifest; save and restore
+    # <repository:tag>, which keep the manifest of an image in the pod and
+    # push it again, as if another cluster had pushed the image.
     import json, os, sys, urllib.request
     base = os.environ["REG_URL"]
     def call(method, path, body=None, headers={}):
@@ -183,6 +185,17 @@ data:
         big = max(m["layers"], key=lambda l: l["size"])
         big["size"] += 1
         code, body, _ = call("PUT", f"/v2/{repo}/manifests/{tag}", json.dumps(m).encode(), {"Content-Type": mt})
+        print(code)
+    elif cmd in ("save", "restore"):
+        repo, tag = arg.rsplit(":", 1)
+        mt = "application/vnd.oci.image.manifest.v1+json"
+        f = "/tmp/manifest-" + tag
+        if cmd == "save":
+            code, body, _ = call("GET", f"/v2/{repo}/manifests/{tag}", headers={"Accept": mt})
+            if code == 200:
+                open(f, "wb").write(body)
+        else:
+            code, body, _ = call("PUT", f"/v2/{repo}/manifests/{tag}", open(f, "rb").read(), {"Content-Type": mt})
         print(code)
     elif cmd == "call":
         with urllib.request.urlopen(urllib.request.Request(arg, data=b"{}", method="POST"), timeout=60) as r:
@@ -265,7 +278,16 @@ check "the registry lists the tag $HASH1-$PA" has_tag "$HASH1-$PA"
 
 # --- T03 Fetch instead of build ---------------------------------------------
 echo "--- T03 the model created again: $NA fetches its image instead of building"
+# The gateway deletes the images of a deleted model from the registry. The
+# manifest is kept and pushed again afterwards, as if another cluster had
+# pushed the image; its files stay in the registry until a garbage collection.
+saved() { [[ $(tool save "$REG_PATH/models/$NS/$M:$HASH1-$PA") == 200 ]]; }
+check "the manifest of the image is saved" saved
 k -n "$NS" delete model "$M" --wait=true >/dev/null
+no_tags() { [[ -z $(tags) ]]; }
+expect "the gateway deletes the images of the deleted model" 120 no_tags
+restored() { [[ $(tool restore "$REG_PATH/models/$NS/$M:$HASH1-$PA") == 201 ]]; }
+check "the image is pushed again" restored
 model "$NA" OnDemand one
 seen_build=0
 fetched_ready() { (( $(builds) == 0 )) || seen_build=1; ready_on "$NA"; }
@@ -288,7 +310,10 @@ fi
 
 # --- T05 A broken image -----------------------------------------------------
 echo "--- T05 an image that no longer matches its manifest is never used"
+check "the manifest of the image is saved" saved
 k -n "$NS" delete model "$M" --wait=true >/dev/null
+expect "the gateway deletes the images of the deleted model" 120 no_tags
+check "the image is pushed again" restored
 broken() { [[ $(tool break "$REG_PATH/models/$NS/$M:$HASH1-$PA") == 201 ]]; }
 check "a layer of the image of $NA is changed in the registry" broken
 model "$NA" OnDemand one
