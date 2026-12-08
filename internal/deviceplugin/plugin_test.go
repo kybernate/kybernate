@@ -273,8 +273,8 @@ func TestStateChangesAreReported(t *testing.T) {
 
 func TestAllocateTellsTheCount(t *testing.T) {
 	p := New(nil)
-	p.Strategy, p.CountEnv = StrategyNone, "KYBERNATE_GPU_COUNT"
-	if got := p.containerResponse([]string{"a", "b"}).Envs["KYBERNATE_GPU_COUNT"]; got != "2" {
+	p.Strategy, p.CountAnnotation = StrategyNone, "kybernate.io/gpu-count"
+	if got := p.containerResponse([]string{"a", "b"}).Annotations["kybernate.io/gpu-count"]; got != "2" {
 		t.Fatalf("count %q", got)
 	}
 }

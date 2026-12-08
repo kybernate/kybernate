@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -330,6 +331,39 @@ func (c *Controller) pruneRegistry(m *v1alpha1.Model, hash string) {
 				continue
 			}
 			c.Log.Info("image of an older template deleted from the registry", "model", key.String(), "tag", t)
+		}
+	}()
+}
+
+// forgetModel deletes the images of a deleted model from the registry. It
+// stops as soon as a model of the same name exists again, whose images
+// pruneRegistry then looks after. If the gateway is not running when a model
+// is deleted, its images stay; a retention rule of the registry covers them.
+func (c *Controller) forgetModel(key types.NamespacedName) {
+	if c.Registry == nil {
+		return
+	}
+	c.mu.Lock()
+	delete(c.pruned, key)
+	c.mu.Unlock()
+	repo := c.Registry.ModelRepository(key.Namespace, key.Name)
+	go func() {
+		ctx, cancel := context.WithTimeout(c.ctx, 5*time.Minute)
+		defer cancel()
+		tags, err := c.Registry.Tags(ctx, repo)
+		if err != nil {
+			c.Log.Warn("listing the images of a deleted model in the registry failed", "model", key.String(), "error", err)
+			return
+		}
+		for _, t := range tags {
+			if err := c.Client.Get(ctx, key, &v1alpha1.Model{}); !apierrors.IsNotFound(err) {
+				return
+			}
+			if err := c.Registry.Delete(ctx, repo+":"+t); err != nil {
+				c.Log.Info("deleting the image of a deleted model from the registry failed", "model", key.String(), "tag", t, "error", err)
+				continue
+			}
+			c.Log.Info("image of a deleted model deleted from the registry", "model", key.String(), "tag", t)
 		}
 	}()
 }

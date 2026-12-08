@@ -2,3 +2,19 @@ version: "2"
 
 linters:
   default: standard
+  enable:
+    - gosec
+  settings:
+    gosec:
+      excludes:
+        # Integer conversions of bounded values: GPU counts, NVML values,
+        # device numbers.
+        - G115
+        # File paths come from flags, procfs or the agent's own image
+        # directory; untrusted names are confined before use.
+        - G304
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec

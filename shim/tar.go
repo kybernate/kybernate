@@ -8,66 +8,29 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"syscall"
+	"slices"
+	"time"
 
-	securejoin "github.com/cyphar/filepath-securejoin"
+	"golang.org/x/sys/unix"
 )
 
 // tarDir writes the regular files, directories and symlinks below root.
-// Overlay whiteouts and other special files are skipped.
+// Overlay whiteouts and other special files are skipped. Other processes
+// may change the tree meanwhile, so every entry is opened without following
+// symlinks and described by the handle that is read.
 func tarDir(root, dst string) error {
 	out, err := os.Create(dst)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = out.Close() }() // closed below on success
-	tw := tar.NewWriter(out)
-	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(root, p)
-		if rel == "." {
-			return nil
-		}
-		fi, err := d.Info()
-		if err != nil {
-			return err
-		}
-		var link string
-		switch {
-		case fi.Mode().IsRegular(), fi.IsDir():
-		case fi.Mode()&fs.ModeSymlink != 0:
-			if link, err = os.Readlink(p); err != nil {
-				return err
-			}
-		default:
-			return nil
-		}
-		h, err := tar.FileInfoHeader(fi, link)
-		if err != nil {
-			return err
-		}
-		h.Name = rel
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-			h.Uid, h.Gid = int(st.Uid), int(st.Gid)
-		}
-		h.Uname, h.Gname = "", ""
-		if err := tw.WriteHeader(h); err != nil {
-			return err
-		}
-		if fi.Mode().IsRegular() {
-			f, err := os.Open(p)
-			if err != nil {
-				return err
-			}
-			_, err = io.Copy(tw, f)
-			_ = f.Close() // read only
-			return err
-		}
-		return nil
-	})
+	dir, err := os.OpenFile(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	tw := tar.NewWriter(out)
+	if err := tarTree(tw, dir, ""); err != nil {
 		return err
 	}
 	if err := tw.Close(); err != nil {
@@ -76,6 +39,119 @@ func tarDir(root, dst string) error {
 	return out.Close()
 }
 
+// gone reports errors of an entry that was removed or replaced meanwhile.
+func gone(err error) bool {
+	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR)
+}
+
+func tarTree(tw *tar.Writer, dir *os.File, prefix string) error {
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return err
+	}
+	slices.Sort(names)
+	dfd := int(dir.Fd())
+	for _, n := range names {
+		rel := filepath.Join(prefix, n)
+		var st unix.Stat_t
+		if err := unix.Fstatat(dfd, n, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if gone(err) {
+				continue
+			}
+			return err
+		}
+		switch st.Mode & unix.S_IFMT {
+		case unix.S_IFDIR:
+			fd, err := unix.Openat(dfd, n, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			if err != nil {
+				if gone(err) {
+					continue
+				}
+				return err
+			}
+			sub := os.NewFile(uintptr(fd), rel)
+			err = unix.Fstat(fd, &st)
+			if err == nil {
+				err = tw.WriteHeader(header(&st, rel, tar.TypeDir, ""))
+			}
+			if err == nil {
+				err = tarTree(tw, sub, rel)
+			}
+			_ = sub.Close()
+			if err != nil {
+				return err
+			}
+		case unix.S_IFREG:
+			// O_NONBLOCK: a FIFO swapped in meanwhile must not block the open.
+			fd, err := unix.Openat(dfd, n, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+			if err != nil {
+				if gone(err) {
+					continue
+				}
+				return err
+			}
+			f := os.NewFile(uintptr(fd), rel)
+			err = unix.Fstat(fd, &st)
+			if err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG {
+				if err = tw.WriteHeader(header(&st, rel, tar.TypeReg, "")); err == nil {
+					_, err = io.CopyN(tw, f, st.Size)
+				}
+			}
+			_ = f.Close() // read only
+			if err != nil {
+				return fmt.Errorf("%s: %w", rel, err)
+			}
+		case unix.S_IFLNK:
+			link, err := readlinkAt(dfd, n)
+			if err != nil {
+				if gone(err) || errors.Is(err, unix.EINVAL) {
+					continue
+				}
+				return err
+			}
+			if err := tw.WriteHeader(header(&st, rel, tar.TypeSymlink, link)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func readlinkAt(dfd int, name string) (string, error) {
+	for size := 256; ; size *= 2 {
+		b := make([]byte, size)
+		n, err := unix.Readlinkat(dfd, name, b)
+		if err != nil {
+			return "", err
+		}
+		if n < size {
+			return string(b[:n]), nil
+		}
+	}
+}
+
+func header(st *unix.Stat_t, name string, typ byte, link string) *tar.Header {
+	h := &tar.Header{
+		Typeflag:   typ,
+		Name:       name,
+		Linkname:   link,
+		Mode:       int64(st.Mode & 0o7777),
+		Uid:        int(st.Uid),
+		Gid:        int(st.Gid),
+		ModTime:    time.Unix(st.Mtim.Unix()),
+		AccessTime: time.Unix(st.Atim.Unix()),
+		ChangeTime: time.Unix(st.Ctim.Unix()),
+	}
+	if typ == tar.TypeReg {
+		h.Size = st.Size
+	}
+	return h
+}
+
+// untarIfPresent extracts the archive src into root. Symlinks in root are
+// resolved inside it, as if root were /: an image may link /var/run to
+// /run, which must not reach the host's /run. An entry replaces what is in
+// its place, and its last component is never followed.
 func untarIfPresent(src, root string) error {
 	in, err := os.Open(src)
 	if errors.Is(err, os.ErrNotExist) {
@@ -85,6 +161,11 @@ func untarIfPresent(src, root string) error {
 		return err
 	}
 	defer func() { _ = in.Close() }()
+	r, err := openRoot(root)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = r.Close() }()
 	tr := tar.NewReader(in)
 	for {
 		h, err := tr.Next()
@@ -94,48 +175,79 @@ func untarIfPresent(src, root string) error {
 		if err != nil {
 			return err
 		}
-		// Resolve symlinks of the target tree inside root: an image may link
-		// /var/run to /run, which must not reach the host's /run.
-		p, err := securejoin.SecureJoin(root, h.Name)
-		if err != nil {
-			return fmt.Errorf("%s: %w", h.Name, err)
-		}
-		if p == filepath.Clean(root) {
-			continue
-		}
-		mode := fs.FileMode(h.Mode).Perm()
 		switch h.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(p, mode); err != nil {
-				return err
-			}
-		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-				return err
-			}
-			f, err := os.OpenFile(p, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
-			if err != nil {
-				return err
-			}
-			_, err = io.Copy(f, tr)
-			if cerr := f.Close(); err == nil {
-				err = cerr
-			}
-			if err != nil {
-				return err
-			}
-		case tar.TypeSymlink:
-			_ = os.Remove(p)
-			if err := os.Symlink(h.Linkname, p); err != nil {
-				return err
-			}
+		case tar.TypeDir, tar.TypeReg, tar.TypeSymlink:
 		default:
 			continue
 		}
-		_ = os.Lchown(p, h.Uid, h.Gid)
-		if h.Typeflag != tar.TypeSymlink {
-			_ = os.Chmod(p, mode)
-			_ = os.Chtimes(p, h.AccessTime, h.ModTime)
+		if filepath.Clean("/"+h.Name) == "/" {
+			continue
+		}
+		if err := untarEntry(r, h, tr); err != nil {
+			return fmt.Errorf("%s: %w", h.Name, err)
 		}
 	}
+}
+
+func untarEntry(root *os.File, h *tar.Header, content io.Reader) error {
+	mode := uint32(fs.FileMode(h.Mode).Perm())
+	if h.Typeflag == tar.TypeDir {
+		// Symlinks are followed inside the root, also for the directory
+		// itself, and its metadata is set through the handle.
+		d, err := openDir(root, h.Name, true, fs.FileMode(mode))
+		if err != nil {
+			return err
+		}
+		defer func() { _ = d.Close() }()
+		_ = d.Chown(h.Uid, h.Gid)
+		_ = d.Chmod(fs.FileMode(mode))
+		if !h.ModTime.IsZero() {
+			atime := h.AccessTime
+			if atime.IsZero() {
+				atime = h.ModTime
+			}
+			_ = unix.Futimes(int(d.Fd()), []unix.Timeval{unix.NsecToTimeval(atime.UnixNano()), unix.NsecToTimeval(h.ModTime.UnixNano())})
+		}
+		return nil
+	}
+	dirName, name, err := splitPath(h.Name)
+	if err != nil {
+		return err
+	}
+	dir, err := openDir(root, dirName, true, 0o755)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	dfd := int(dir.Fd())
+	switch h.Typeflag {
+	case tar.TypeReg:
+		_ = unix.Unlinkat(dfd, name, 0)
+		fd, err := unix.Openat(dfd, name, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, mode)
+		if err != nil {
+			return err
+		}
+		f := os.NewFile(uintptr(fd), name)
+		_, err = io.Copy(f, content)
+		_ = f.Chown(h.Uid, h.Gid)
+		_ = f.Chmod(fs.FileMode(mode))
+		if err == nil && !h.ModTime.IsZero() {
+			atime := h.AccessTime
+			if atime.IsZero() {
+				atime = h.ModTime
+			}
+			_ = unix.Futimes(fd, []unix.Timeval{unix.NsecToTimeval(atime.UnixNano()), unix.NsecToTimeval(h.ModTime.UnixNano())})
+		}
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		return err
+	case tar.TypeSymlink:
+		_ = unix.Unlinkat(dfd, name, 0)
+		if err := unix.Symlinkat(h.Linkname, dfd, name); err != nil {
+			return err
+		}
+		_ = unix.Fchownat(dfd, name, h.Uid, h.Gid, unix.AT_SYMLINK_NOFOLLOW)
+	}
+	return nil
 }

@@ -441,7 +441,7 @@ func TestSynchronizeDetectsContainersWithoutGPUs(t *testing.T) {
 	pod := e.pod("model", 1, "")
 	sandbox := &api.PodSandbox{Id: "sb1", Namespace: "ml", Name: "model", Uid: string(pod.UID)}
 	missed := &api.Container{Id: "c1", PodSandboxId: "sb1", Name: "main", State: api.ContainerState_CONTAINER_RUNNING,
-		Env: []string{EnvGPUCount + "=1"}}
+		Annotations: map[string]string{AnnotationGPUCount: "1"}}
 	if _, err := e.m.Synchronize(context.Background(), []*api.PodSandbox{sandbox}, []*api.Container{missed}); err != nil {
 		t.Fatal(err)
 	}
@@ -483,17 +483,40 @@ func TestCreateContainerReadsThePodFromTheCache(t *testing.T) {
 
 // With the GPU count from the device plugin in its environment, a container
 // gets its GPUs without any call to the API server.
-func TestCreateContainerNeedsNoAPIWithTheCountInTheEnvironment(t *testing.T) {
+func TestCreateContainerNeedsNoAPIWithTheCountInTheAnnotation(t *testing.T) {
 	e := newEnv(t, "GPU-a", "GPU-b")
 	e.m.Client = slowReader{e.c}
 	adj, _, err := e.m.CreateContainer(context.Background(),
 		&api.PodSandbox{Namespace: "ml", Name: "model", Uid: "uid-model", RuntimeHandler: e.handler(),
 			Annotations: map[string]string{AnnotationIsolation: "migratable"}},
-		&api.Container{Id: "ctr-model-main", Name: "main", Env: []string{"PATH=/bin", EnvGPUCount + "=2"}})
+		&api.Container{Id: "ctr-model-main", Name: "main", Annotations: map[string]string{AnnotationGPUCount: "2"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if adj == nil || len(adj.GetCDIDevices()) == 0 {
 		t.Fatalf("no GPUs injected: %+v", adj)
+	}
+}
+
+// A pod that sets the old count variable itself, without the runtime class
+// and without requesting the resource, gets no GPUs.
+func TestTheEnvironmentDoesNotRequestGPUs(t *testing.T) {
+	e := newEnv(t, "GPU-a", "GPU-b")
+	plain := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "plain", UID: "uid-plain"},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}}}
+	if err := e.c.Create(context.Background(), plain); err != nil {
+		t.Fatal(err)
+	}
+	adj, _, err := e.m.CreateContainer(context.Background(),
+		&api.PodSandbox{Namespace: "ml", Name: "plain", Uid: "uid-plain"},
+		&api.Container{Id: "ctr-plain-main", Name: "main", Env: []string{"KYBERNATE_GPU_COUNT=2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adj != nil && len(adj.GetCDIDevices()) > 0 {
+		t.Fatalf("GPUs injected into a plain pod: %+v", adj)
+	}
+	if free := e.m.Leases.Free(); len(free) != 2 {
+		t.Fatalf("free = %v", free)
 	}
 }

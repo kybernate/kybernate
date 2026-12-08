@@ -377,20 +377,15 @@ func (m *Manager) slow(what string, sandbox *api.PodSandbox, ctr *api.Container,
 	}
 }
 
-// requestOf reads the GPU request of a container from the environment the
+// requestOf reads the GPU request of a container from the annotation the
 // device plugin set, and returns the pod as far as the sandbox describes it:
 // name, UID and annotations. It returns no pod for containers without that
-// variable, which were created before the device plugin set it.
+// annotation, which were created before the device plugin set it.
 func (m *Manager) requestOf(sandbox *api.PodSandbox, ctr *api.Container) (*corev1.Pod, int, v1alpha1.Isolation, error) {
-	prefix := EnvGPUCount + "="
-	for _, e := range ctr.GetEnv() {
-		v, ok := strings.CutPrefix(e, prefix)
-		if !ok {
-			continue
-		}
+	if v, ok := ctr.GetAnnotations()[AnnotationGPUCount]; ok {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 0 {
-			return nil, 0, "", fmt.Errorf("invalid %s %q", EnvGPUCount, v)
+			return nil, 0, "", fmt.Errorf("invalid %s %q", AnnotationGPUCount, v)
 		}
 		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 			Namespace: sandbox.GetNamespace(), Name: sandbox.GetName(), UID: types.UID(sandbox.GetUid()),

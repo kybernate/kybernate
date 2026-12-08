@@ -184,7 +184,13 @@ func (m *Manager) runTransfers(ctx context.Context) {
 // fetchModelImage fetches the image of a model unless it is on the disk or
 // its fetch failed before.
 func (m *Manager) fetchModelImage(ctx context.Context, f v1alpha1.ImageFetch) {
-	if !namePattern.MatchString(f.Namespace) || !namePattern.MatchString(f.Pod) {
+	if !namePattern.MatchString(f.Namespace) || !namePattern.MatchString(f.Pod) || !namePattern.MatchString(f.Model) {
+		return
+	}
+	// Only images of the model itself: whoever may write the GPUNode must not
+	// plant images of another repository or namespace.
+	if !strings.HasPrefix(f.Reference, m.Registry.ModelRepository(f.Namespace, f.Model)+":") {
+		m.Log.Warn("refusing to fetch an image from outside the repository of its model", "image", f.Namespace+"/"+f.Pod, "reference", f.Reference)
 		return
 	}
 	dst := filepath.Join(m.ImageDir, f.Namespace, f.Pod)

@@ -48,13 +48,13 @@ func main() {
 		fmt.Fprintln(os.Stderr, "kybernate-launch:", err)
 		os.Exit(127)
 	}
-	err = syscall.Exec(path, os.Args[1:], os.Environ())
+	err = syscall.Exec(path, os.Args[1:], os.Environ()) // #nosec G204 G702 -- runs the container's own command
 	fmt.Fprintln(os.Stderr, "kybernate-launch:", err)
 	os.Exit(126)
 }
 
 func copyJobFile(src string) (string, error) {
-	in, err := os.Open(src)
+	in, err := os.Open(src) // #nosec G703 -- the job file named by cuda-checkpoint
 	if err != nil {
 		return "", err
 	}

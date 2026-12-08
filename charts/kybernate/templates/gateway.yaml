@@ -140,6 +140,7 @@ spec:
             - --metrics-listen=:9090
             - --health-listen=:8081
             - --max-body-bytes={{ int64 .Values.gateway.maxBodyBytes }}
+            - --max-body-bytes-in-flight={{ int64 .Values.gateway.maxBodyBytesInFlight }}
             - --plan-interval={{ .Values.gateway.planInterval }}
             - --drain-timeout={{ .Values.gateway.drainTimeout }}
             - --ready-timeout={{ .Values.gateway.readyTimeout }}

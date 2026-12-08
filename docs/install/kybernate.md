@@ -295,7 +295,7 @@ The pod annotation `kybernate.io/isolation` decides which GPUs a container sees:
 
 A process ignoring `CUDA_VISIBLE_DEVICES` could use every pool GPU in a `migratable` container. Use it only for workloads you trust. The pool GPUs a `migratable` container sees are those of the pool when it was created.
 
-The device plugin of `kybernate.io/gpu` sets `KYBERNATE_GPU_COUNT` in every container to the number of GPUs it requested. The node agent reads it when containerd creates the container, so that it needs no call to the API server there: containerd gives a plugin two seconds, and the API server may be slower while etcd is busy.
+The device plugin of `kybernate.io/gpu` sets the container annotation `kybernate.io/gpu-count` to the number of GPUs a container requested. The node agent reads it when containerd creates the container, so that it needs no call to the API server there: containerd gives a plugin two seconds, and the API server may be slower while etcd is busy. A pod cannot set annotations of its containers, so only containers that requested `kybernate.io/gpu` get GPUs this way. Containers without the annotation, created before Kybernate 0.9.2, are checked against their pod's runtime class and resources.
 
 ### Limitations
 
@@ -698,7 +698,7 @@ Nodes of the same cloud instance type with the same image of the operating syste
 
 The profile also guards the images on a node's own disk. Every image records the profile it was written on, and a node restores only images of its current profile. When an update changes the profile, for example a new driver after a reboot, a new kernel or a new version of Kybernate, the node agent drops the images of the old profile from `status.images` and deletes them. A model's nodes then build their images anew, or fetch them from the registry. Only the image of a pod that still runs stays: a workload suspended to disk without a reboot reads its own image back. Images written before Kybernate 0.9.1 record no profile and are deleted the same way. With an incomplete profile, the node keeps and restores its images as before.
 
-Pin the NVIDIA driver on GPU nodes, for example with `apt-mark hold`, or keep it out of unattended upgrades. An update of the driver packages without a reboot leaves the running kernel module behind the libraries, and CUDA fails on the node until it reboots.
+Keep the NVIDIA driver out of unattended upgrades on GPU nodes, as described in [host prerequisites](ubuntu/host-basis.md#2-nvidia-driver). An update of the driver packages without a reboot leaves the running kernel module behind the libraries, and CUDA fails on the node until it reboots. The new driver also changes the node's profile, so its images are built anew.
 
 ### Images of models
 
@@ -712,7 +712,7 @@ A node with the same profile also waits while another node builds the image, rat
 
 A fetch writes into `.fetch` below the image directory first and moves the image into place only after all checks have passed. An incomplete or damaged copy is therefore never used. `status.transfers` of a GPUNode lists the recent pushes and fetches.
 
-When the current template of a model is ready on a node, the gateway deletes the images of older templates from the registry. This needs a registry that allows deletes. Images of deleted models stay there; a retention policy of the registry removes them.
+When the current template of a model is ready on a node, the gateway deletes the images of older templates from the registry. When a model is deleted, the gateway deletes all its images. Both need a registry that allows deletes. Images of models deleted while the gateway was not running stay; a retention policy of the registry removes them.
 
 ### Moving a stateful workload
 
@@ -741,7 +741,7 @@ The Lease belongs to the new pod and goes with it. To move the workload again, e
 
 - Moving between two different nodes is only as good as the profile. Nodes with equal profiles that differ in something the profile does not cover may fail to restore. A model's node then builds after all; a moved workload fails to start and stays exported.
 - An exported workload keeps its connections only within the pod. Clients reconnect to the new pod.
-- The registry is not cleaned of images of deleted models.
+- Images of models deleted while the gateway was not running stay in the registry.
 
 ## Update
 

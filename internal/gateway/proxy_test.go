@@ -265,3 +265,42 @@ func TestRouterNameConflicts(t *testing.T) {
 		t.Fatalf("after the older model is gone: llm goes to %v, conflicts %v", k, r.Conflicts(young))
 	}
 }
+
+func TestProxyLimitsTheBodiesInFlight(t *testing.T) {
+	p := &Proxy{Router: NewRouter(), Log: quiet(), MaxBody: 100, MaxBodyInFlight: 150}
+	if !p.reserve(100) {
+		t.Fatal("first body refused")
+	}
+	if p.reserve(100) {
+		t.Fatal("second body accepted beyond the budget")
+	}
+	p.release(100)
+	if !p.reserve(145) {
+		t.Fatal("body refused after the release")
+	}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status %d with the budget taken", resp.StatusCode)
+	}
+}
+
+func TestProxyRefusesUncleanPaths(t *testing.T) {
+	srv := httptest.NewServer(&Proxy{Router: NewRouter(), Log: quiet()})
+	defer srv.Close()
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/x/../../admin", strings.NewReader(`{"model":"m"}`))
+	req.URL.Opaque = "/v1/x/../../admin"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+}

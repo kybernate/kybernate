@@ -294,7 +294,8 @@ func (b *Builder) get(ctx context.Context, url string, into any) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("GET %s: %s", url, resp.Status)
 	}
-	return json.NewDecoder(resp.Body).Decode(into)
+	// The build pod answers; it runs the image of the model's owner.
+	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(into)
 }
 
 func (b *Builder) post(ctx context.Context, url string, body []byte) error {

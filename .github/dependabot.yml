@@ -1,0 +1,34 @@
+# Keeps the Go modules, the base images and the GitHub Actions at their latest
+# versions. Pull request titles follow the Conventional Commits check
+# ("build(deps): bump …"), so updates alone do not trigger a release.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directories: ["/", "/shim"]
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      go-modules:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
+      include: scope
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      actions:
+        patterns: ["*"]

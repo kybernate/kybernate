@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
 	"github.com/kybernate/kybernate/internal/registry"
@@ -182,5 +183,40 @@ func TestPruneRegistryDeletesOlderTemplates(t *testing.T) {
 	}
 	if tags := reg.Tags("kyb/models/ml/a"); len(tags) != 1 || !strings.HasPrefix(tags[0], templateHash(m)) {
 		t.Fatalf("tags after pruning %v", tags)
+	}
+}
+
+func waitForTags(reg *registrytest.Registry, repo string, n int) []string {
+	deadline := time.Now().Add(5 * time.Second)
+	for len(reg.Tags(repo)) != n && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	return reg.Tags(repo)
+}
+
+func TestADeletedModelLeavesNoImagesInTheRegistry(t *testing.T) {
+	m := testModel("a", 1)
+	ctl, c, rc, reg := registryController(t, m)
+	pushImage(t, rc, m, "p1")
+	pushImage(t, rc, m, "p2")
+	if err := c.Delete(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctl.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(m)}); err != nil {
+		t.Fatal(err)
+	}
+	if tags := waitForTags(reg, "kyb/models/ml/a", 0); len(tags) != 0 {
+		t.Fatalf("tags after deleting the model %v", tags)
+	}
+}
+
+func TestAModelCreatedAgainKeepsItsImages(t *testing.T) {
+	m := testModel("a", 1)
+	ctl, _, rc, reg := registryController(t, m)
+	pushImage(t, rc, m, "p1")
+	ctl.forgetModel(client.ObjectKeyFromObject(m))
+	time.Sleep(200 * time.Millisecond)
+	if tags := reg.Tags("kyb/models/ml/a"); len(tags) != 1 {
+		t.Fatalf("tags of an existing model %v", tags)
 	}
 }

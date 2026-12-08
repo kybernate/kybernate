@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -40,7 +41,10 @@ const (
 	// continues the export of a pod of its own name.
 	MigrateFromSelf = "self"
 
-	// Annotations of the migration Lease.
+	// Annotations of the migration Lease. The namespace's own users can
+	// change them, so the agent uses only the source UID and the profile, and
+	// derives the reference from the namespace, the source pod and its UID:
+	// a pod continues only exports of its own namespace.
 	annotationReference = "kybernate.io/reference"
 	annotationDigest    = "kybernate.io/digest"
 	annotationProfile   = "kybernate.io/profile"
@@ -52,6 +56,8 @@ const (
 
 	// leaseCall bounds the API calls during CreateContainer.
 	leaseCall = 2 * time.Second
+	// registryCall bounds deleting an artifact in the registry.
+	registryCall = time.Minute
 )
 
 // migration is a workload continued from an export.
@@ -75,6 +81,15 @@ func MigrationLeaseName(pod string) string {
 // fetches it.
 func exportImageName(pod, uid string) string {
 	return pod + "-" + shortUID(uid)
+}
+
+// uidPattern is what a pod UID may contain; it keeps a source UID read from
+// a migration Lease out of paths and references.
+var uidPattern = regexp.MustCompile(`^[a-zA-Z0-9-]{1,64}$`)
+
+// exportRef is the reference of the export of a pod with the given UID.
+func (m *Manager) exportRef(namespace, pod, uid string) string {
+	return m.Registry.WorkloadRef(namespace, pod, shortUID(uid))
 }
 
 func shortUID(uid string) string {
@@ -112,7 +127,7 @@ func (m *Manager) export(ctx context.Context, key podKey, cs []*container) {
 			m.Kick()
 		}()
 		start := m.now()
-		ref := m.Registry.WorkloadRef(key.Namespace, key.Name, shortUID(uid))
+		ref := m.exportRef(key.Namespace, key.Name, uid)
 		podDir := filepath.Join(m.ImageDir, key.Namespace, key.Name)
 		res, err := m.push(ctx, podDir, ref, key.Namespace, key.Name, map[string]string{registry.AnnotationProfile: hash})
 		if err == nil {
@@ -185,8 +200,13 @@ func (m *Manager) takeBack(ctx context.Context, key podKey, cs []*container) boo
 			return false
 		}
 		_ = m.Client.Delete(ctx, l)
-		if ref := l.Annotations[annotationReference]; ref != "" && m.Registry != nil {
-			go func() { _ = m.Registry.Delete(context.Background(), ref) }()
+		if m.Registry != nil {
+			ref := m.exportRef(key.Namespace, key.Name, uid)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), registryCall)
+				defer cancel()
+				_ = m.Registry.Delete(ctx, ref)
+			}()
 		}
 	}
 	m.mu.Lock()
@@ -270,8 +290,15 @@ func (m *Manager) migrateFrom(ctx context.Context, pod *corev1.Pod, c *container
 		}
 		m.Log.Info("took an exported workload", "pod", pod.Namespace+"/"+pod.Name, "from", from)
 	}
-	ref := l.Annotations[annotationReference]
-	name := exportImageName(from, l.Annotations[annotationSourceUID])
+	source := l.Annotations[annotationSourceUID]
+	if !uidPattern.MatchString(source) {
+		return true, fmt.Errorf("invalid source UID %q in the migration Lease of pod %s/%s", source, pod.Namespace, from)
+	}
+	ref := m.exportRef(pod.Namespace, from, source)
+	name := exportImageName(from, source)
+	if !namePattern.MatchString(name) {
+		return true, fmt.Errorf("invalid image name %q for the workload of pod %s/%s", name, pod.Namespace, from)
+	}
 	if _, err := readImageMeta(m.imageDir(pod.Namespace, name, c.Name)); err != nil {
 		m.fetchExport(pod, ref, name)
 		return true, fmt.Errorf("fetching the workload of pod %s/%s from the registry; the kubelet tries again", pod.Namespace, from)
@@ -322,7 +349,9 @@ func (m *Manager) migrationDone(key podKey) {
 		return
 	}
 	go func() {
-		if err := m.Registry.Delete(context.Background(), ref); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), registryCall)
+		defer cancel()
+		if err := m.Registry.Delete(ctx, ref); err != nil {
 			m.Log.Info("the artifact of a migrated workload stays in the registry", "reference", ref, "error", err)
 		}
 	}()
