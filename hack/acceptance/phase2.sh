@@ -112,6 +112,9 @@ fi
 # A namespace of an earlier run may still be terminating.
 until [[ "$(k get namespace "$NS" -o jsonpath='{.status.phase}' 2>/dev/null)" != Terminating ]]; do sleep 2; done
 k create namespace "$NS" >/dev/null 2>&1 || true
+# Clusters with a hardened Pod Security default, such as RKE2 with the CIS
+# profile, admit the test pods only with this label.
+k label namespace "$NS" pod-security.kubernetes.io/enforce=privileged --overwrite >/dev/null
 for g in "${gpus[@]}"; do
 	expect "GPU $g is Free" 15 is_state "$g" Free || exit 2
 done

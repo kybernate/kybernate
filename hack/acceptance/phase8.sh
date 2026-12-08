@@ -117,6 +117,9 @@ for n in "$N1" "$N2"; do
 	k patch gpunode "$n" --type merge -p "{\"spec\":{\"reservedGPUs\":[${all%,}]}}" >/dev/null
 done
 k create namespace "$NS" >/dev/null 2>&1
+# Clusters with a hardened Pod Security default, such as RKE2 with the CIS
+# profile, admit the test pods only with this label.
+k label namespace "$NS" pod-security.kubernetes.io/enforce=privileged --overwrite >/dev/null
 
 k -n "$NS" apply -f - >/dev/null <<'EOF'
 apiVersion: v1
