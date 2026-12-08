@@ -151,7 +151,7 @@ On every node, extend the host inventory as in [step 4 of the single-node guide]
 
 ## Next step
 
-The cluster is ready for Kybernate: [Installing Kybernate](../../kybernate.md).
+Set up containerd for Kybernate on every GPU node, the K3s section of [containerd for Kybernate](../../containerd.md), then the cluster is ready for Kybernate: [Installing Kybernate](../../kybernate.md).
 
 ## Updates
 

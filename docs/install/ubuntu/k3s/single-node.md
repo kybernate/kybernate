@@ -97,7 +97,7 @@ cat /etc/kybernate/host-inventory.yaml
 
 ## Next step
 
-The cluster is ready for Kybernate: [Installing Kybernate](../../kybernate.md). It also tests a first GPU pod.
+Set up containerd for Kybernate on every GPU node, the K3s section of [containerd for Kybernate](../../containerd.md), then the cluster is ready for Kybernate: [Installing Kybernate](../../kybernate.md). It also tests a first GPU pod.
 
 ## Paths used by Kybernate
 

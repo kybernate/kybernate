@@ -5,10 +5,10 @@ The nodes are set up with the [Ubuntu host prerequisites](../install/ubuntu/host
 ## On every node
 
 ```bash
-sudo hack/acceptance/host-check.sh
+sudo hack/acceptance/host-check.sh        # or: host-check.sh k3s
 ```
 
-The script prints one line per check and exits non-zero if a check failed. It changes nothing.
+The script detects the Kubernetes distribution or takes it as its argument. It prints one line per check and exits non-zero if a check failed. It changes nothing.
 
 | Check | Expected |
 | --- | --- |
@@ -20,8 +20,8 @@ The script prints one line per check and exits non-zero if a check failed. It ch
 | `criu check` | `Looks good.` |
 | `cuda-checkpoint` | installed |
 | Host inventory | `/etc/kybernate/host-inventory.yaml` exists |
-| containerd of K3s | knows the runtime `nvidia`, which is not the default runtime |
-| runc of K3s | present |
+| containerd of the distribution | knows the runtime `nvidia`, which is not the default runtime; a missing runtime `kybernate` is a warning, the disk tier needs it |
+| runc of the distribution | present |
 | NVIDIA device plugin | does not run, Kybernate brings its own |
 
 ## On the cluster
