@@ -231,6 +231,12 @@ func (m *Manager) CreateContainer(ctx context.Context, sandbox *api.PodSandbox, 
 		return nil, nil, fmt.Errorf("kybernate: %w", err)
 	}
 	if pod == nil {
+		// Static pods, such as the API server and etcd of RKE2 or kubeadm,
+		// get no GPUs from the pool. Asking the API server about them could
+		// keep the API server itself from starting.
+		if staticPod(sandbox) {
+			return nil, nil, nil
+		}
 		pod, err = m.getPod(ctx, sandbox.GetNamespace(), sandbox.GetName(), types.UID(sandbox.GetUid()))
 		if d := m.now().Sub(start); d > slowNRI {
 			m.Log.Warn("reading the pod for NRI was slow", "pod", sandbox.GetNamespace()+"/"+sandbox.GetName(), "seconds", d.Seconds())
@@ -239,7 +245,12 @@ func (m *Manager) CreateContainer(ctx context.Context, sandbox *api.PodSandbox, 
 			if apierrors.IsNotFound(err) {
 				return nil, nil, nil
 			}
-			return nil, nil, fmt.Errorf("kybernate: reading pod %s/%s: %w", sandbox.GetNamespace(), sandbox.GetName(), err)
+			// Containers that requested pool GPUs carry the count from the
+			// device plugin, so this one most likely needs none. Refusing it
+			// while the API server is away could block the control plane.
+			m.Log.Warn("cannot read the pod of a container without a GPU count, starting it without GPUs",
+				"pod", sandbox.GetNamespace()+"/"+sandbox.GetName(), "container", ctr.GetName(), "error", err)
+			return nil, nil, nil
 		}
 		count, isolation, err = m.gpuRequest(pod, ctr.GetName())
 		if err != nil {
@@ -426,6 +437,11 @@ func (m *Manager) requestOf(sandbox *api.PodSandbox, ctr *api.Container) (*corev
 		return pod, n, isolation, nil
 	}
 	return nil, 0, "", nil
+}
+
+// staticPod reports a pod the kubelet runs from a file, a static pod.
+func staticPod(sandbox *api.PodSandbox) bool {
+	return sandbox.GetAnnotations()["kubernetes.io/config.source"] == "file"
 }
 
 // visibleDevices is CUDA_VISIBLE_DEVICES of a container. A strict container

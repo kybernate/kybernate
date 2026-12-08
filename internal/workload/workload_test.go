@@ -544,3 +544,23 @@ func TestMarkImageDir(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The control plane of RKE2 and kubeadm runs as static pods. Their containers
+// must start while the API server is away, for example the API server itself.
+func TestCreateContainerNeverBlocksTheControlPlane(t *testing.T) {
+	e := newEnv(t, "GPU-a")
+	e.m.Client = slowReader{e.c}
+	for name, sb := range map[string]*api.PodSandbox{
+		"static pod": {Namespace: "kube-system", Name: "kube-apiserver-n1", Uid: "uid-api",
+			Annotations: map[string]string{"kubernetes.io/config.source": "file"}},
+		"pod the API cannot tell": {Namespace: "kube-system", Name: "coredns-1", Uid: "uid-dns"},
+	} {
+		adj, _, err := e.m.CreateContainer(context.Background(), sb, &api.Container{Id: "ctr-" + sb.Name, Name: "main"})
+		if err != nil {
+			t.Fatalf("%s: refused while the API server is away: %v", name, err)
+		}
+		if adj != nil && len(adj.GetCDIDevices()) > 0 {
+			t.Fatalf("%s: got GPUs: %+v", name, adj)
+		}
+	}
+}
