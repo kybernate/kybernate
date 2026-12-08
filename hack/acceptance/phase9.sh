@@ -17,7 +17,7 @@
 # manifest. The registry must be reachable from pods and allow deletes.
 #
 # Environment:
-#   KUBECTL    kubectl command, for example "sudo k3s kubectl" (default kubectl)
+#   KUBECTL    kubectl command, for example "sudo k3s kubectl" or "k0s kubectl" (default kubectl)
 #   NS         namespace for the test (default kybernate-acceptance-9)
 #   IMAGE      PyTorch image with CUDA (default pytorch/pytorch:latest)
 #   GPUS       GPUs per replica (default 1)

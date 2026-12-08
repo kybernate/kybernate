@@ -14,7 +14,7 @@
 # asked to.
 #
 # Environment:
-#   KUBECTL    kubectl command, for example "sudo k3s kubectl" (default kubectl)
+#   KUBECTL    kubectl command, for example "sudo k3s kubectl" or "k0s kubectl" (default kubectl)
 #   NS         namespace for the models (default kybernate-acceptance)
 #   IMAGE      PyTorch image with CUDA (default pytorch/pytorch:latest)
 #   GATEWAY    namespace/service of the gateway (default kybernate-system/kybernate-gateway)
