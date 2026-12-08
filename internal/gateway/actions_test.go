@@ -17,7 +17,9 @@ import (
 // actionEnv is a controller with model a on n1 and an empty n2.
 func actionEnv(t *testing.T, a *v1alpha1.Model, objs ...client.Object) (*Controller, client.Client, context.Context) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Generous: under -race on a loaded machine, placing a replica can take
+	// seconds. Tests wait for outcomes, not for the deadline.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 	objs = append(objs, a, gpuNode("n1", 2, 0), gpuNode("n2", 2, 0), readyNode("n2"))
 	c := newClient(t, objs...)
@@ -79,12 +81,24 @@ func TestActionWakeStartsAReplica(t *testing.T) {
 	if !act.Succeeded || act.Kind != v1alpha1.ActionWake {
 		t.Fatalf("wake: %+v", act)
 	}
-	for ctl.Activator.queued("n1") == 0 {
+	// The start may already have run when the test looks, so a replica pod
+	// on n1 counts as much as a queued start.
+	for ctl.Activator.queued("n1") == 0 && !replicaOn(t, c, "n1") {
 		if ctx.Err() != nil {
-			t.Fatal("no start queued on n1, the node with the image")
+			t.Fatal("no start on n1, the node with the image")
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+func replicaOn(t *testing.T, c client.Client, node string) bool {
+	t.Helper()
+	for _, p := range pods(t, c) {
+		if p.Spec.NodeName == node && p.Labels[LabelRole] == string(v1alpha1.RoleReplica) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestActionWakeWithoutImage(t *testing.T) {
