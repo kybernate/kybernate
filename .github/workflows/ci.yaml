@@ -57,6 +57,23 @@ jobs:
       - name: Install the chart and check it
         run: hack/e2e/chart.sh
 
+  # The same on kind, whose containerd runs with the default paths of a
+  # host installation, as with kubeadm. Catches assumptions about K3s.
+  e2e-kind:
+    name: Chart on kind
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+      - name: Create a cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: e2e
+      - name: Install the chart and check it
+        run: hack/e2e/chart.sh
+        env:
+          DISTRIBUTION: kubeadm
+
   # After a merge to main: derive the next version from the Conventional
   # Commit messages, tag it and create a GitHub release. For a tag pushed by
   # hand: create the GitHub release for it. Tags created here do not trigger
@@ -64,7 +81,7 @@ jobs:
   release:
     name: Release
     if: github.event_name == 'push'
-    needs: [go, helm, e2e]
+    needs: [go, helm, e2e, e2e-kind]
     runs-on: ubuntu-latest
     permissions:
       contents: write

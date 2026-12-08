@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end test of the Helm chart on a Kubernetes cluster without GPUs, for
-# example k3d in CI. It covers what unit tests and `helm template` cannot:
+# example k3d or kind in CI. It covers what unit tests and `helm template` cannot:
 #
 #   - the CRD is installed and keeps every status field of the API (fields
 #     missing from the CRD would be pruned silently)
@@ -13,11 +13,14 @@
 #   KUBECTL  kubectl command (default kubectl)
 #   HELM     helm command (default helm)
 #   CHART    path of the chart to test (default charts/kybernate)
+#   DISTRIBUTION  value distribution of the chart (default k3s); kind is
+#            kubeadm
 set -uo pipefail
 
 KUBECTL=${KUBECTL:-kubectl}
 HELM=${HELM:-helm}
 CHART=${CHART:-charts/kybernate}
+DISTRIBUTION=${DISTRIBUTION:-k3s}
 NS=kybernate-system
 REL=kybernate
 
@@ -41,7 +44,7 @@ die() { echo "FATAL $*" >&2; exit 1; }
 crd_has() { k get crd gpunodes.kybernate.io -o json | grep -q "\"$1\""; }
 
 echo "--- install $CHART"
-h install "$REL" "$CHART" --namespace "$NS" --create-namespace --wait --timeout 3m >/dev/null || die "installing the chart failed"
+h install "$REL" "$CHART" --namespace "$NS" --create-namespace --set distribution="$DISTRIBUTION" --wait --timeout 3m >/dev/null || die "installing the chart failed"
 k wait --for=condition=Established crd/gpunodes.kybernate.io --timeout=60s >/dev/null || die "CRD not established"
 ok "the chart installs"
 check "the CRD carries helm.sh/resource-policy: keep" bash -c "$KUBECTL get crd gpunodes.kybernate.io -o jsonpath='{.metadata.annotations.helm\.sh/resource-policy}' | grep -qx keep"
@@ -150,7 +153,11 @@ spec:"
 rejected() { ! pod "$@"; }
 # The API server needs a moment to load a new policy.
 eventually "a pod with RuntimeClass nvidia is rejected" 60 rejected e2e nvidia -
-check "a pod with RuntimeClass nvidia-experimental is rejected" rejected e2e nvidia-experimental -
+# K3s and RKE2 create nvidia-experimental as well, so only their policy
+# covers it.
+if [[ $DISTRIBUTION == k3s || $DISTRIBUTION == rke2 ]]; then
+	check "a pod with RuntimeClass nvidia-experimental is rejected" rejected e2e nvidia-experimental -
+fi
 check "a pod setting NVIDIA_VISIBLE_DEVICES is rejected" rejected e2e - NVIDIA_VISIBLE_DEVICES
 check "a regular pod is admitted" pod e2e - -
 lease_pod() { # lease_pod <runtimeClass|-> <resource> <isolation|->
@@ -179,7 +186,7 @@ echo "--- uninstall, then install again without the admission policy"
 h uninstall "$REL" --namespace "$NS" --wait >/dev/null
 check "the CRD stays after uninstall" k get crd gpunodes.kybernate.io
 check "the GPUNode stays after uninstall" k get gpunode e2e-node
-if h install "$REL" "$CHART" --namespace "$NS" --set nodeAgent.devicePlugin.admissionPolicy.enabled=false --wait --timeout 3m >/dev/null; then
+if h install "$REL" "$CHART" --namespace "$NS" --set distribution="$DISTRIBUTION" --set nodeAgent.devicePlugin.admissionPolicy.enabled=false --wait --timeout 3m >/dev/null; then
 	ok "a new install adopts the kept CRD"
 else
 	bad "a new install fails on the kept CRD"
