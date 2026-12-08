@@ -73,6 +73,15 @@ func servedNames(m *v1alpha1.Model) []string {
 	return out
 }
 
+// keyHashes are the hashes of the model's API keys.
+func keyHashes(m *v1alpha1.Model) []string {
+	out := make([]string, 0, len(m.Spec.Access.APIKeys))
+	for _, k := range m.Spec.Access.APIKeys {
+		out = append(out, k.SHA256)
+	}
+	return out
+}
+
 // buildPodName is the name of the build pod on a node and thus of the
 // node's image. It contains the model's UID, so that a later model of the
 // same name and template never takes the image of an earlier one, and a

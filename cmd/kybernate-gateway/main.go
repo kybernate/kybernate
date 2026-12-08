@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -52,6 +53,10 @@ func main() {
 		debug                          bool
 		maxBuilds                      int
 		reg                            registry.Config
+		shortNames                     string
+		requireKeys                    bool
+		netpol                         bool
+		netpolLabels, netpolFrom       string
 	)
 	flag.StringVar(&listen, "listen", ":8080", "address of the OpenAI-compatible API")
 	flag.StringVar(&metricsAddr, "metrics-listen", ":9090", "address of the Prometheus metrics")
@@ -70,6 +75,11 @@ func main() {
 	flag.BoolVar(&reg.PlainHTTP, "registry-plain-http", false, "talk HTTP to the registry, for test registries")
 	flag.StringVar(&reg.CredentialsFile, "registry-credentials", "", "Docker config.json with the credentials of the registry")
 	flag.StringVar(&reg.CAFile, "registry-ca", "", "PEM file with extra CA certificates of the registry")
+	flag.StringVar(&shortNames, "short-names-from", "*", "comma-separated namespaces whose models also serve their names without the namespace; * allows all, empty none")
+	flag.BoolVar(&requireKeys, "require-api-keys", false, "refuse requests for models without API keys")
+	flag.BoolVar(&netpol, "network-policy", false, "keep a NetworkPolicy in every namespace with Models that lets only the gateway reach their pods")
+	flag.StringVar(&netpolLabels, "network-policy-gateway-labels", "", "labels of the gateway's pods for the NetworkPolicy, as key=value,…")
+	flag.StringVar(&netpolFrom, "network-policy-from", "", "further peers that may reach the pods of models, as a JSON list of NetworkPolicyPeer")
 	flag.Parse()
 
 	level := slog.LevelInfo
@@ -89,6 +99,8 @@ func main() {
 		listen: listen, metrics: metricsAddr, probe: probeAddr, maxBody: maxBody, maxBodyInFlight: maxBodyInFlight, budget: budget, budgetPercent: budgetPercent,
 		planInterval: planInterval, drainTimeout: drainTimeout, readyTimeout: readyTimeout,
 		leaderElection: leaderElection, leaderNamespace: leaderNamespace, maxBuilds: maxBuilds, registry: reg,
+		shortNames: shortNames, requireKeys: requireKeys,
+		netpol: netpol, netpolLabels: netpolLabels, netpolFrom: netpolFrom,
 	}); err != nil {
 		log.Error("the gateway failed", "error", err)
 		os.Exit(1)
@@ -106,6 +118,10 @@ type options struct {
 	leaderNamespace            string
 	maxBuilds                  int
 	registry                   registry.Config
+	shortNames                 string
+	requireKeys                bool
+	netpol                     bool
+	netpolLabels, netpolFrom   string
 }
 
 func run(log *slog.Logger, o options) error {
@@ -145,6 +161,7 @@ func run(log *slog.Logger, o options) error {
 	}
 	metrics := metrics.New(crmetrics.Registry)
 	router := router.New()
+	router.ShortNames, router.RequireKeys = namespaceFilter(o.shortNames), o.requireKeys
 	act := &gateway.Activator{
 		Client: mgr.GetClient(), Router: router, Log: log.With("component", "activator"), Metrics: metrics,
 		DrainTimeout: o.drainTimeout, ReadyTimeout: o.readyTimeout, MaxBuilds: o.maxBuilds,
@@ -152,6 +169,13 @@ func run(log *slog.Logger, o options) error {
 	ctl := &gateway.Controller{
 		Client: mgr.GetClient(), Router: router, Activator: act, Log: log.With("component", "controller"),
 		Builder: &build.Builder{Client: mgr.GetClient(), Log: log.With("component", "build"), HTTP: &http.Client{Timeout: 15 * time.Minute}, Poll: 2 * time.Second},
+	}
+	if o.netpol {
+		pol, err := modelPolicy(o)
+		if err != nil {
+			return err
+		}
+		ctl.ModelPolicy = pol
 	}
 	reg, err := registry.New(o.registry)
 	if err != nil {
@@ -232,4 +256,41 @@ func parseBudget(s string) (bytes int64, percent float64, err error) {
 		return 0, 0, err
 	}
 	return q.Value(), 0, nil
+}
+
+// namespaceFilter turns a comma-separated list of namespaces into a filter:
+// * allows all, an empty list none.
+func namespaceFilter(list string) func(string) bool {
+	allowed := map[string]bool{}
+	for _, n := range strings.Split(list, ",") {
+		if n = strings.TrimSpace(n); n == "*" {
+			return nil
+		} else if n != "" {
+			allowed[n] = true
+		}
+	}
+	return func(ns string) bool { return allowed[ns] }
+}
+
+// modelPolicy is the NetworkPolicy of the models from the flags.
+func modelPolicy(o options) (*gateway.ModelPolicy, error) {
+	if o.leaderNamespace == "" {
+		return nil, errors.New("--network-policy needs --leader-election-namespace, the gateway's namespace")
+	}
+	labels := map[string]string{}
+	for _, kv := range strings.Split(o.netpolLabels, ",") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(kv), "="); ok && k != "" {
+			labels[k] = v
+		}
+	}
+	if len(labels) == 0 {
+		return nil, errors.New("--network-policy needs --network-policy-gateway-labels")
+	}
+	pol := &gateway.ModelPolicy{Namespace: o.leaderNamespace, Labels: labels}
+	if o.netpolFrom != "" {
+		if err := json.Unmarshal([]byte(o.netpolFrom), &pol.From); err != nil {
+			return nil, fmt.Errorf("--network-policy-from: %w", err)
+		}
+	}
+	return pol, nil
 }

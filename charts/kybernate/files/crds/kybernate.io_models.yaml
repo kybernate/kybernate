@@ -63,6 +63,37 @@ spec:
           spec:
             description: ModelSpec is the desired state of a model.
             properties:
+              access:
+                description: Access controls who may use the model through the gateway.
+                properties:
+                  apiKeys:
+                    description: |-
+                      APIKeys are the keys clients send as "Authorization: Bearer <key>".
+                      Only the SHA-256 hash of each key is stored. Without keys the model
+                      takes requests without a key, unless the gateway requires keys.
+                    items:
+                      description: APIKey is one API key of a model.
+                      properties:
+                        name:
+                          description: Name tells the keys apart, for example by the
+                            client that uses it.
+                          minLength: 1
+                          type: string
+                        sha256:
+                          description: |-
+                            SHA256 is the SHA-256 hash of the key, hex encoded in lower case,
+                            for example from: printf %s "$KEY" | sha256sum
+                          pattern: ^[0-9a-f]{64}$
+                          type: string
+                      required:
+                      - name
+                      - sha256
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                type: object
               build:
                 description: Build tells how the server is warmed up before its image
                   is written.
@@ -209,7 +240,10 @@ spec:
               servedNames:
                 description: |-
                   ServedNames are the names clients send in the field model of their
-                  requests. The name of the Model is always served.
+                  requests. The name of the Model is always served. Clients reach every
+                  name as <namespace>/<name>, and as the name alone if the gateway
+                  allows short names for the namespace. The gateway hands the server
+                  the name without the namespace.
                 items:
                   type: string
                 type: array

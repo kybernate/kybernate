@@ -44,6 +44,12 @@ rules:
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["create", "patch"]
+  {{- if .Values.gateway.networkPolicy.enabled }}
+  # The NetworkPolicy kybernate-models in every namespace with Models.
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -149,6 +155,23 @@ spec:
             {{- with .Values.gateway.defaultRamBudget }}
             - --default-ram-budget={{ . }}
             {{- end }}
+            - --short-names-from={{ join "," .Values.gateway.shortNames.namespaces }}
+            {{- if .Values.gateway.requireAPIKeys }}
+            - --require-api-keys
+            {{- end }}
+            {{- with .Values.gateway.networkPolicy }}
+            {{- if .enabled }}
+            - --network-policy
+            {{- $labels := list }}
+            {{- range $k, $v := include "kybernate.gateway.selectorLabels" $ | fromYaml }}
+            {{- $labels = append $labels (printf "%s=%s" $k $v) }}
+            {{- end }}
+            - --network-policy-gateway-labels={{ join "," $labels }}
+            {{- with .modelsFrom }}
+            - {{ printf "--network-policy-from=%s" (toJson .) | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- include "kybernate.registry.args" . | nindent 12 }}
           {{- with include "kybernate.registry.mounts" . }}
           volumeMounts:
@@ -191,4 +214,29 @@ spec:
   ports:
     - { name: http, port: {{ .Values.gateway.service.port }}, targetPort: http }
     - { name: metrics, port: 9090, targetPort: metrics }
+{{- with .Values.gateway.networkPolicy }}
+{{- if and .enabled .from }}
+---
+# Only the peers in gateway.networkPolicy.from reach the API of the gateway.
+# Metrics and probes stay reachable.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kybernate.gateway.name" $ }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "kybernate.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "kybernate.gateway.selectorLabels" $ | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{ port: http }]
+      from:
+        {{- toYaml .from | nindent 8 }}
+    - ports: [{ port: metrics }, { port: health }]
+{{- end }}
+{{- end }}
 {{- end }}

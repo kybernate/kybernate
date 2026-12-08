@@ -45,6 +45,9 @@ type Controller struct {
 	// Registry, if set, holds images of models: nodes with the profile of a
 	// node that built an image fetch it instead of building.
 	Registry *registry.Client
+	// ModelPolicy, if set, keeps a NetworkPolicy in every namespace with
+	// Models that lets only the gateway reach their pods.
+	ModelPolicy *ModelPolicy
 
 	ctx    context.Context
 	mu     sync.Mutex
@@ -129,7 +132,7 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		if apierrors.IsNotFound(err) {
 			c.Router.RemoveModel(req.NamespacedName)
 			c.forgetModel(req.NamespacedName)
-			return reconcile.Result{}, nil
+			return reconcile.Result{}, c.dropPolicy(ctx, req.Namespace)
 		}
 		return reconcile.Result{}, err
 	}
@@ -142,6 +145,9 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if err := validate(m); err != nil {
 		m.Status.Phase, m.Status.Message = v1alpha1.ModelFailed, err.Error()
 		return reconcile.Result{}, c.writeStatus(ctx, orig, m)
+	}
+	if err := c.ensurePolicy(ctx, m.Namespace); err != nil {
+		return reconcile.Result{}, err
 	}
 	hash := templateHash(m)
 	m.Status.TemplateHash = hash
@@ -172,7 +178,7 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 	}
 	if created := c.Router.SetModel(router.ModelConfig{
-		Key: key, Created: m.CreationTimestamp.Time, Names: servedNames(m),
+		Key: key, Created: m.CreationTimestamp.Time, Names: servedNames(m), KeyHashes: keyHashes(m),
 		PerReplica: int(max(m.Spec.RequestsPerReplica, 1)), MaxReplicas: int(max(m.Spec.MaxReplicas, 1)),
 		MaxQueue: int(m.Spec.MaxQueue), QueueTimeout: m.Spec.QueueTimeout.Duration, IdleAfter: m.Spec.IdleAfter.Duration,
 		HasImage: hasImage,

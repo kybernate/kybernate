@@ -177,6 +177,28 @@ gateway:
   # as 30%. Without either, the planner keeps only the
   # minStandby of each model.
   defaultRamBudget: ""
+  # Clients reach every model as <namespace>/<name>. Models in these
+  # namespaces are reachable by their names alone, too; * allows every
+  # namespace, [] none. With several namespaces, the older model keeps a
+  # name both serve.
+  shortNames:
+    namespaces: ["*"]
+  # Refuse requests for models without API keys (Model spec.access.apiKeys).
+  # Models with keys always need one of them.
+  requireAPIKeys: false
+  # NetworkPolicies, for CNIs that enforce them:
+  #   - the gateway keeps the NetworkPolicy kybernate-models in every
+  #     namespace with Models, so that only the gateway and modelsFrom reach
+  #     their pods and nobody skips the API keys;
+  #   - with from, only those peers reach the API of the gateway.
+  networkPolicy:
+    enabled: false
+    # NetworkPolicyPeers that may call the gateway's API, for example the
+    # namespace of your ingress controller. Empty leaves the API open.
+    from: []
+    # Further NetworkPolicyPeers that may reach the pods of models, for
+    # example Prometheus scraping vLLM.
+    modelsFrom: []
   # Interval of the standby planner.
   planInterval: 1m
   # How long a replica may finish its requests before it ends for another

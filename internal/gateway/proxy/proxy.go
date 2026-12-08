@@ -116,10 +116,22 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "the request names no model")
 		return
 	}
-	key, ok := p.Router.Lookup(name)
+	key, served, ok := p.Router.Lookup(name)
 	if !ok {
 		writeError(w, http.StatusNotFound, "model_not_found", fmt.Sprintf("the model %q does not exist", name))
 		return
+	}
+	if !p.Router.Authorize(key, bearer(r)) {
+		p.Metrics.ObserveRequest(name, http.StatusUnauthorized, time.Since(start), 0, false)
+		writeError(w, http.StatusUnauthorized, "invalid_api_key", "the API key is missing or not valid for this model")
+		return
+	}
+	// The server knows the model by its name without the namespace.
+	if served != name {
+		if body, err = withModel(r.Header.Get("Content-Type"), body, served); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "the request could not be read")
+			return
+		}
 	}
 	t, err := p.Router.Acquire(r.Context(), key)
 	if err != nil {
@@ -183,6 +195,61 @@ func modelOf(contentType string, body []byte) (string, error) {
 	}
 	err := json.Unmarshal(body, &req)
 	return req.Model, err
+}
+
+// bearer returns the token of the Authorization header.
+func bearer(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	if len(h) > 7 && strings.EqualFold(h[:7], "Bearer ") {
+		return strings.TrimSpace(h[7:])
+	}
+	return ""
+}
+
+// withModel replaces the field model of a JSON or multipart request.
+// Multipart bodies keep their boundary, so the Content-Type stays valid.
+func withModel(contentType string, body []byte, model string) ([]byte, error) {
+	mt, params, _ := mime.ParseMediaType(contentType)
+	if !strings.HasPrefix(mt, "multipart/") {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(body, &fields); err != nil {
+			return nil, err
+		}
+		name, _ := json.Marshal(model)
+		fields["model"] = name
+		return json.Marshal(fields)
+	}
+	var out bytes.Buffer
+	mw := multipart.NewWriter(&out)
+	if err := mw.SetBoundary(params["boundary"]); err != nil {
+		return nil, err
+	}
+	mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		pw, err := mw.CreatePart(part.Header)
+		if err != nil {
+			return nil, err
+		}
+		if part.FormName() == "model" {
+			_, err = io.WriteString(pw, model)
+		} else {
+			_, err = io.Copy(pw, part)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := mw.Close(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }
 
 // firstByte records the status and the time of the first byte of the body.

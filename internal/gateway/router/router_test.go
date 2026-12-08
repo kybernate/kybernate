@@ -2,6 +2,8 @@ package router
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -109,10 +111,10 @@ func TestRouterNameConflicts(t *testing.T) {
 	t0 := time.Now()
 	r.SetModel(ModelConfig{Key: young, Created: t0, Names: []string{"llm", "llm-b"}}, nil)
 	r.SetModel(ModelConfig{Key: old, Created: t0.Add(-time.Hour), Names: []string{"llm"}}, nil)
-	if k, _ := r.Lookup("llm"); k != old {
+	if k, _, _ := r.Lookup("llm"); k != old {
 		t.Fatalf("llm goes to %v, want the older model", k)
 	}
-	if k, _ := r.Lookup("llm-b"); k != young {
+	if k, _, _ := r.Lookup("llm-b"); k != young {
 		t.Fatalf("llm-b goes to %v", k)
 	}
 	if c := r.Conflicts(young); len(c) != 1 || c[0] != "llm" {
@@ -120,12 +122,64 @@ func TestRouterNameConflicts(t *testing.T) {
 	}
 	// A later update of the younger model does not take the name back.
 	r.SetModel(ModelConfig{Key: young, Created: t0, Names: []string{"llm", "llm-b"}}, nil)
-	if k, _ := r.Lookup("llm"); k != old {
+	if k, _, _ := r.Lookup("llm"); k != old {
 		t.Fatalf("llm moved to %v", k)
 	}
 	r.RemoveModel(old)
 	r.SetModel(ModelConfig{Key: young, Created: t0, Names: []string{"llm", "llm-b"}}, nil)
-	if k, _ := r.Lookup("llm"); k != young || len(r.Conflicts(young)) != 0 {
+	if k, _, _ := r.Lookup("llm"); k != young || len(r.Conflicts(young)) != 0 {
 		t.Fatalf("after the older model is gone: llm goes to %v, conflicts %v", k, r.Conflicts(young))
+	}
+}
+
+func TestRouterServesNamesWithTheNamespace(t *testing.T) {
+	r := New()
+	a := types.NamespacedName{Namespace: "team-a", Name: "llm"}
+	b := types.NamespacedName{Namespace: "team-b", Name: "llm"}
+	r.ShortNames = func(ns string) bool { return ns == "team-a" }
+	r.SetModel(ModelConfig{Key: a, Names: []string{"llm", "Qwen/Qwen3-8B"}, Created: time.Unix(1, 0)}, nil)
+	r.SetModel(ModelConfig{Key: b, Names: []string{"llm"}, Created: time.Unix(0, 0)}, nil)
+
+	for name, want := range map[string]struct {
+		key    types.NamespacedName
+		served string
+	}{
+		"team-a/llm":           {a, "llm"},
+		"team-a/Qwen/Qwen3-8B": {a, "Qwen/Qwen3-8B"},
+		"Qwen/Qwen3-8B":        {a, "Qwen/Qwen3-8B"},
+		"team-b/llm":           {b, "llm"},
+		// team-b is older but may not serve short names, so team-a keeps it.
+		"llm": {a, "llm"},
+	} {
+		key, served, ok := r.Lookup(name)
+		if !ok || key != want.key || served != want.served {
+			t.Errorf("%s: %v %q %v", name, key, served, ok)
+		}
+	}
+	if len(r.Conflicts(a)) != 0 || len(r.Conflicts(b)) != 0 {
+		t.Fatalf("conflicts %v %v", r.Conflicts(a), r.Conflicts(b))
+	}
+}
+
+func TestRouterAuthorizesWithAPIKeys(t *testing.T) {
+	r := New()
+	open := types.NamespacedName{Namespace: "ml", Name: "open"}
+	closed := types.NamespacedName{Namespace: "ml", Name: "closed"}
+	sum := sha256.Sum256([]byte("s3cret"))
+	r.SetModel(ModelConfig{Key: open, Names: []string{"open"}}, nil)
+	r.SetModel(ModelConfig{Key: closed, Names: []string{"closed"}, KeyHashes: []string{hex.EncodeToString(sum[:])}}, nil)
+
+	if !r.Authorize(open, "") || !r.Authorize(open, "anything") {
+		t.Fatal("a model without keys refused a request")
+	}
+	if r.Authorize(closed, "") || r.Authorize(closed, "wrong") || !r.Authorize(closed, "s3cret") {
+		t.Fatal("API keys are not checked")
+	}
+	r.RequireKeys = true
+	if r.Authorize(open, "anything") {
+		t.Fatal("a model without keys took a request although keys are required")
+	}
+	if r.Authorize(types.NamespacedName{Namespace: "ml", Name: "gone"}, "s3cret") {
+		t.Fatal("an unknown model was authorized")
 	}
 }
