@@ -148,6 +148,8 @@ Each distribution gets its own phase:
 
 The order follows how close each distribution is to the K3s code path.
 
+Since 0.10 the chart value `distribution` holds the paths of each distribution, the node agent reports in the condition `RuntimeReady` whether containerd is set up for Kybernate, and the acceptance scripts take the distribution as a parameter. A new distribution adds its paths there, a section in [containerd for Kybernate](docs/install/containerd.md), its installation guides and a run of all acceptance tests.
+
 ### Phase 10 – RKE2
 
 - Same integration path as K3s: embedded containerd configured through `config.toml.tmpl`, runc shipped by RKE2.
