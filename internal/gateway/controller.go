@@ -26,6 +26,10 @@ import (
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
 	"github.com/kybernate/kybernate/internal/build"
+	"github.com/kybernate/kybernate/internal/gateway/demand"
+	"github.com/kybernate/kybernate/internal/gateway/metrics"
+	"github.com/kybernate/kybernate/internal/gateway/proxy"
+	"github.com/kybernate/kybernate/internal/gateway/router"
 	"github.com/kybernate/kybernate/internal/registry"
 )
 
@@ -34,7 +38,7 @@ import (
 // replicas, tells the router about the replicas and writes the status.
 type Controller struct {
 	Client    client.Client
-	Router    *Router
+	Router    *router.Router
 	Activator *Activator
 	Log       *slog.Logger
 	// Builder warms up build pods and writes their images.
@@ -194,20 +198,20 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	c.pruneRegistry(m, hash)
 	hasImage := len(imageNodes(m)) > 0
 
-	var eps []Endpoint
+	var eps []router.Endpoint
 	for i := range pods.Items {
 		p := &pods.Items[i]
 		if roleOf(p) == v1alpha1.RoleReplica && !podGone(p) {
-			eps = append(eps, Endpoint{Pod: p.Name, Node: p.Spec.NodeName, Addr: podAddr(p, port(m)), Ready: podReady(p)})
+			eps = append(eps, router.Endpoint{Pod: p.Name, Node: p.Spec.NodeName, Addr: podAddr(p, port(m)), Ready: podReady(p)})
 		}
 	}
-	if created := c.Router.SetModel(ModelConfig{
+	if created := c.Router.SetModel(router.ModelConfig{
 		Key: key, Created: m.CreationTimestamp.Time, Names: servedNames(m),
 		PerReplica: int(max(m.Spec.RequestsPerReplica, 1)), MaxReplicas: int(max(m.Spec.MaxReplicas, 1)),
 		MaxQueue: int(m.Spec.MaxQueue), QueueTimeout: m.Spec.QueueTimeout.Duration, IdleAfter: m.Spec.IdleAfter.Duration,
 		HasImage: hasImage,
 	}, eps); created {
-		c.Router.withStats(key, func(s *stats) { s.load(m.Status.Stats, time.Now()) })
+		c.Router.WithStats(key, func(s *demand.Stats) { s.Load(m.Status.Stats, time.Now()) })
 	}
 	// An action changes the model; the status follows in the next round.
 	if c.handleAction(ctx, m, pods.Items, nodes) {
@@ -479,7 +483,7 @@ func (c *Controller) build(m *v1alpha1.Model, hash, node, pod string) {
 		c.mu.Unlock()
 	} else {
 		c.Log.Info("image built", "model", key.String(), "node", node, "image", res.Image, "warmUpSeconds", int(res.WarmUp.Seconds()), "parkSeconds", res.ParkSeconds)
-		c.Router.withStats(key, func(s *stats) { s.built(node, time.Since(start).Seconds()) })
+		c.Router.WithStats(key, func(s *demand.Stats) { s.Built(node, time.Since(start).Seconds()) })
 	}
 	if perr := retry.OnError(apiBackoff, func(err error) bool { return transient(err) || apierrors.IsConflict(err) }, func() error {
 		cur := &v1alpha1.Model{}
@@ -673,7 +677,7 @@ func (c *Controller) endIdle(ctx context.Context, m *v1alpha1.Model, now bool) [
 	}
 	// The least recently used go first.
 	pods := slices.Clone(u.Pods)
-	slices.SortFunc(pods, func(a, b Usage) int { return a.LastUsed.Compare(b.LastUsed) })
+	slices.SortFunc(pods, func(a, b router.Usage) int { return a.LastUsed.Compare(b.LastUsed) })
 	var ended []string
 	for _, p := range pods {
 		if serving <= int(m.Spec.MinReplicas) {
@@ -773,10 +777,10 @@ func (c *Controller) fillStatus(ctx context.Context, m *v1alpha1.Model, pods []c
 	last := c.wrote[key]
 	c.mu.Unlock()
 	if time.Since(last) >= interval {
-		c.Router.withStats(key, func(s *stats) {
-			s.tick(time.Now())
-			if s.dirty || m.Status.Stats.UpdateTime == nil {
-				m.Status.Stats = s.export(time.Now())
+		c.Router.WithStats(key, func(s *demand.Stats) {
+			s.Tick(time.Now())
+			if s.Changed() || m.Status.Stats.UpdateTime == nil {
+				m.Status.Stats = s.Export(time.Now())
 			}
 		})
 		c.mu.Lock()
@@ -813,6 +817,6 @@ func (c *Controller) writeStatus(ctx context.Context, orig, m *v1alpha1.Model) e
 }
 
 // Handler returns the HTTP handler of the proxy.
-func Handler(r *Router, log *slog.Logger, metrics *Metrics, maxBody, maxBodyInFlight int64) http.Handler {
-	return &Proxy{Router: r, Log: log, Metrics: metrics, MaxBody: maxBody, MaxBodyInFlight: maxBodyInFlight}
+func Handler(r *router.Router, log *slog.Logger, metrics *metrics.Metrics, maxBody, maxBodyInFlight int64) http.Handler {
+	return &proxy.Proxy{Router: r, Log: log, Metrics: metrics, MaxBody: maxBody, MaxBodyInFlight: maxBodyInFlight}
 }

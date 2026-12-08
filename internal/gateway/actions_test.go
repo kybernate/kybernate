@@ -12,6 +12,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
+	"github.com/kybernate/kybernate/internal/gateway/router"
 )
 
 // actionEnv is a controller with model a on n1 and an empty n2.
@@ -23,8 +24,8 @@ func actionEnv(t *testing.T, a *v1alpha1.Model, objs ...client.Object) (*Control
 	t.Cleanup(cancel)
 	objs = append(objs, a, gpuNode("n1", 2, 0), gpuNode("n2", 2, 0), readyNode("n2"))
 	c := newClient(t, objs...)
-	r := NewRouter()
-	r.SetModel(ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 2, HasImage: true}, nil)
+	r := router.New()
+	r.SetModel(router.ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 2, HasImage: true}, nil)
 	act := &Activator{Client: c, Router: r, Log: quiet(), Poll: 5 * time.Millisecond, DrainTimeout: time.Second}
 	ctl := &Controller{Client: c, Router: r, Activator: act, Log: quiet(), ctx: ctx,
 		builds: map[buildKey]string{}, failed: map[buildKey]*buildFailure{}, events: make(chan event.GenericEvent, 8)}
@@ -114,8 +115,8 @@ func TestActionEndReplicaKeepsMinReplicas(t *testing.T) {
 	a := testModel("a", 1)
 	a.Spec.MinReplicas = 1
 	ctl, c, _ := actionEnv(t, a, podOf(a, "a-1", v1alpha1.RoleReplica, true))
-	ctl.Router.SetModel(ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 2, HasImage: true},
-		[]Endpoint{{Pod: "a-1", Node: "n1", Addr: "x:1", Ready: true}})
+	ctl.Router.SetModel(router.ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 2, HasImage: true},
+		[]router.Endpoint{{Pod: "a-1", Node: "n1", Addr: "x:1", Ready: true}})
 	if act := handle(t, ctl, c, AnnotationEndReplica, "a-1"); act.Succeeded {
 		t.Fatalf("ended the last replica below minReplicas: %+v", act)
 	}
@@ -145,8 +146,8 @@ func TestActionEndReplicaKeepsMinReplicas(t *testing.T) {
 func TestActionEndIdle(t *testing.T) {
 	a := testModel("a", 1)
 	ctl, c, _ := actionEnv(t, a, podOf(a, "a-1", v1alpha1.RoleReplica, true), podOf(a, "a-2", v1alpha1.RoleReplica, true))
-	ctl.Router.SetModel(ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 2, HasImage: true},
-		[]Endpoint{{Pod: "a-1", Node: "n1", Addr: "x:1", Ready: true}, {Pod: "a-2", Node: "n1", Addr: "x:2", Ready: true}})
+	ctl.Router.SetModel(router.ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 2, HasImage: true},
+		[]router.Endpoint{{Pod: "a-1", Node: "n1", Addr: "x:1", Ready: true}, {Pod: "a-2", Node: "n1", Addr: "x:2", Ready: true}})
 	busy, err := ctl.Router.Acquire(context.Background(), keyA)
 	if err != nil {
 		t.Fatal(err)

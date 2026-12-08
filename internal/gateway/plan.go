@@ -13,6 +13,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
+	"github.com/kybernate/kybernate/internal/gateway/demand"
+	"github.com/kybernate/kybernate/internal/gateway/router"
 	"github.com/kybernate/kybernate/internal/planner"
 )
 
@@ -22,7 +24,7 @@ import (
 // node into the status of the Model and the cached images into the GPUNode.
 type Planner struct {
 	Client   client.Client
-	Router   *Router
+	Router   *router.Router
 	Log      *slog.Logger
 	Settings planner.Settings
 	// Interval between planning rounds, one minute by default.
@@ -223,15 +225,12 @@ func (p *Planner) planNode(ctx context.Context, node string, models []*v1alpha1.
 		}
 		pm.StandbyBytes, pm.ImageBytes = img.SizeBytes, img.SizeBytes
 		ours += int64(ns.Standbys) * img.SizeBytes
-		p.Router.withStats(key, func(s *stats) {
-			pm.DemandRate = s.expected(now)
-			for _, c := range s.rampUp {
-				pm.RampUp = append(pm.RampUp, int(c))
-			}
-			pm.RampRequests = s.rampRequests
-			pm.StandbySeconds, pm.CachedSeconds, pm.DiskSeconds, _ = s.timesOn(node)
+		p.Router.WithStats(key, func(s *demand.Stats) {
+			pm.DemandRate = s.Expected(now)
+			pm.RampUp, pm.RampRequests = s.RampUp()
+			pm.StandbySeconds, pm.CachedSeconds, pm.DiskSeconds, _ = s.TimesOn(node)
 			if img.SizeBytes > 0 {
-				s.standbyBytes = img.SizeBytes
+				s.SetStandbyBytes(img.SizeBytes)
 			}
 		})
 		in.Models = append(in.Models, pm)

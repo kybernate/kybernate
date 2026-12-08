@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
+	"github.com/kybernate/kybernate/internal/gateway/demand"
 )
 
 // The registry. A node whose profile equals that of a node that built the
@@ -188,7 +189,7 @@ func (c *Controller) fetched(ctx context.Context, m *v1alpha1.Model, node string
 	c.mu.Unlock()
 	if t := c.transfer(ctx, node, img.Namespace, img.Pod, img.Registry.Reference); t != nil && t.Phase == v1alpha1.TransferSucceeded {
 		if sec, err := strconv.ParseFloat(t.Seconds, 64); err == nil && sec > 0 {
-			c.Router.withStats(key, func(s *stats) { s.fetched(sec) })
+			c.Router.WithStats(key, func(s *demand.Stats) { s.Fetched(sec) })
 		}
 	}
 	c.setFetch(ctx, node, v1alpha1.ImageFetch{Namespace: img.Namespace, Pod: img.Pod}, false)

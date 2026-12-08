@@ -19,6 +19,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
+	"github.com/kybernate/kybernate/internal/gateway/demand"
+	"github.com/kybernate/kybernate/internal/gateway/metrics"
+	"github.com/kybernate/kybernate/internal/gateway/router"
 	"github.com/kybernate/kybernate/internal/scheduler"
 )
 
@@ -31,10 +34,10 @@ import (
 // different nodes run in parallel.
 type Activator struct {
 	Client client.Client
-	Router *Router
+	Router *router.Router
 	Log    *slog.Logger
 	// Metrics records activations; nil records nothing.
-	Metrics *Metrics
+	Metrics *metrics.Metrics
 	// Poll is the interval of status checks, 500 ms by default.
 	Poll time.Duration
 	// DrainTimeout is how long a replica may take to finish its requests
@@ -471,15 +474,15 @@ func (a *Activator) schedulerInput(ctx context.Context, m *v1alpha1.Model, pods 
 	count := int(gpuCount(&m.Spec.Template))
 	first := kind == taskFirst
 	in := scheduler.Input{GPUs: count, AllowBuild: m.Spec.Placement.Images != v1alpha1.ImagesEverywhere && len(building) == 0}
-	a.Router.withStats(key, func(s *stats) {
-		in.Times.Standby, in.Times.Cache, in.Times.Disk = s.times()
-		in.Times.Build, in.Times.Fetch = s.build, s.fetch
+	a.Router.WithStats(key, func(s *demand.Stats) {
+		in.Times.Standby, in.Times.Cache, in.Times.Disk = s.Times()
+		in.Times.Build, in.Times.Fetch = s.Build, s.Fetch
 	})
 	evict := map[string][]string{}
 	for _, n := range nodes {
 		sn := scheduler.Node{Name: n.Name, Unavailable: n.Unavailable}
-		a.Router.withStats(key, func(s *stats) {
-			sn.Times.Standby, sn.Times.Cache, sn.Times.Disk, sn.Times.Build = s.timesOn(n.Name)
+		a.Router.WithStats(key, func(s *demand.Stats) {
+			sn.Times.Standby, sn.Times.Cache, sn.Times.Disk, sn.Times.Build = s.TimesOn(n.Name)
 		})
 		if n.Unavailable != "" {
 			in.Nodes = append(in.Nodes, sn)
@@ -650,7 +653,7 @@ func (a *Activator) activate(ctx context.Context, node string, key types.Namespa
 	a.unforce(key)
 	start := time.Now()
 	if !forced {
-		a.Router.withStats(key, func(s *stats) { s.demandEvent(start, first) })
+		a.Router.WithStats(key, func(s *demand.Stats) { s.DemandEvent(start, first) })
 	}
 
 	count := gpuCount(&m.Spec.Template)
@@ -708,13 +711,13 @@ func (a *Activator) activate(ctx context.Context, node string, key types.Namespa
 	}
 	d := time.Since(start)
 	a.Log.Info("replica ready", "model", key.String(), "node", node, "pod", pod.Name, "source", source, "seconds", d.Seconds())
-	a.Metrics.observeActivation(key.String(), string(source), d)
-	a.Router.withStats(key, func(s *stats) { s.activated(node, source, cached, d.Seconds()) })
+	a.Metrics.ObserveActivation(key.String(), string(source), d)
+	a.Router.WithStats(key, func(s *demand.Stats) { s.Activated(node, source, cached, d.Seconds()) })
 	if a.OnStarted != nil {
 		a.OnStarted(key)
 	}
 	return a.recordActivation(ctx, key, v1alpha1.ModelActivation{
-		Time: metav1.NewTime(start), Node: node, Source: source, Seconds: formatFloat(d.Seconds()), Evicted: evicted,
+		Time: metav1.NewTime(start), Node: node, Source: source, Seconds: demand.FormatFloat(d.Seconds()), Evicted: evicted,
 	})
 }
 
@@ -929,7 +932,7 @@ func (a *Activator) makeRoom(ctx context.Context, node string, key types.Namespa
 			return ended, err
 		}
 		ended = append(ended, v.model.Namespace+"/"+v.pod)
-		a.Metrics.observeEviction(v.model.String())
+		a.Metrics.ObserveEviction(v.model.String())
 		a.Log.Info("ended a replica for another model", "node", node, "pod", v.model.Namespace+"/"+v.pod, "for", key.String())
 	}
 	return ended, nil

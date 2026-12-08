@@ -33,6 +33,8 @@ import (
 	"github.com/kybernate/kybernate/api/v1alpha1"
 	"github.com/kybernate/kybernate/internal/build"
 	"github.com/kybernate/kybernate/internal/gateway"
+	"github.com/kybernate/kybernate/internal/gateway/metrics"
+	"github.com/kybernate/kybernate/internal/gateway/router"
 	"github.com/kybernate/kybernate/internal/planner"
 	"github.com/kybernate/kybernate/internal/registry"
 	"github.com/kybernate/kybernate/internal/version"
@@ -141,8 +143,8 @@ func run(log *slog.Logger, o options) error {
 	}); err != nil {
 		return err
 	}
-	metrics := gateway.NewMetrics(crmetrics.Registry)
-	router := gateway.NewRouter()
+	metrics := metrics.New(crmetrics.Registry)
+	router := router.New()
 	act := &gateway.Activator{
 		Client: mgr.GetClient(), Router: router, Log: log.With("component", "activator"), Metrics: metrics,
 		DrainTimeout: o.drainTimeout, ReadyTimeout: o.readyTimeout, MaxBuilds: o.maxBuilds,

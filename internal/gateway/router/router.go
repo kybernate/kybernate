@@ -1,4 +1,4 @@
-package gateway
+package router
 
 import (
 	"context"
@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/kybernate/kybernate/internal/gateway/demand"
 )
 
 // Errors of Acquire, which the proxy turns into HTTP status codes.
@@ -49,7 +51,7 @@ type route struct {
 	// changed is closed and replaced whenever an endpoint becomes ready,
 	// so that waiting requests look again.
 	changed chan struct{}
-	stats   *stats
+	stats   *demand.Stats
 }
 
 // Router keeps the replicas of all models and queues requests for models
@@ -64,8 +66,8 @@ type Router struct {
 	now    func() time.Time
 }
 
-// NewRouter returns an empty router.
-func NewRouter() *Router {
+// New returns an empty router.
+func New() *Router {
 	return &Router{routes: map[types.NamespacedName]*route{}, names: map[string]types.NamespacedName{}, now: time.Now}
 }
 
@@ -99,7 +101,7 @@ func (r *Router) SetModel(c ModelConfig, eps []Endpoint) (created bool) {
 	rt, ok := r.routes[c.Key]
 	if !ok {
 		created = true
-		rt = &route{key: c.Key, endpoints: map[string]*endpoint{}, changed: make(chan struct{}), stats: newStats(r.now())}
+		rt = &route{key: c.Key, endpoints: map[string]*endpoint{}, changed: make(chan struct{}), stats: demand.NewStats(r.now())}
 		r.routes[c.Key] = rt
 	}
 	for _, n := range rt.names {
@@ -227,7 +229,7 @@ func (r *Router) Acquire(ctx context.Context, key types.NamespacedName) (*Ticket
 		r.mu.Unlock()
 		return nil, ErrUnknownModel
 	}
-	rt.stats.request(start)
+	rt.stats.Request(start)
 	var timeout <-chan time.Time
 	queued, cold := false, false
 	defer func() {
@@ -471,8 +473,8 @@ func (rt *route) inflightTotal() int {
 	return n
 }
 
-// withStats runs f with the statistics of a model under the lock.
-func (r *Router) withStats(key types.NamespacedName, f func(*stats)) {
+// WithStats runs f with the statistics of a model under the lock.
+func (r *Router) WithStats(key types.NamespacedName, f func(*demand.Stats)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if rt, ok := r.routes[key]; ok {

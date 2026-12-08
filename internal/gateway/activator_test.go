@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
+	"github.com/kybernate/kybernate/internal/gateway/router"
 )
 
 func testModel(name string, gpus int64) *v1alpha1.Model {
@@ -137,10 +138,10 @@ func TestActivationEndsAnIdleReplicaAndResumesAStandby(t *testing.T) {
 	defer cancel()
 	go simulate(ctx, c)
 
-	r := NewRouter()
-	r.SetModel(ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 1, QueueTimeout: 10 * time.Second, HasImage: true}, nil)
+	r := router.New()
+	r.SetModel(router.ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 1, QueueTimeout: 10 * time.Second, HasImage: true}, nil)
 	keyB := types.NamespacedName{Namespace: "ml", Name: "b"}
-	r.SetModel(ModelConfig{Key: keyB, Names: []string{"b"}, PerReplica: 4, MaxReplicas: 1, HasImage: true}, []Endpoint{{Pod: "b-1", Node: "n1", Addr: "x:1", Ready: true}})
+	r.SetModel(router.ModelConfig{Key: keyB, Names: []string{"b"}, PerReplica: 4, MaxReplicas: 1, HasImage: true}, []router.Endpoint{{Pod: "b-1", Node: "n1", Addr: "x:1", Ready: true}})
 	go func() { _, _ = r.Acquire(ctx, keyA) }()
 	for need, _ := r.NeedsReplica(keyA); !need; need, _ = r.NeedsReplica(keyA) {
 		time.Sleep(time.Millisecond)
@@ -174,8 +175,8 @@ func TestActivationRestoresFromTheImage(t *testing.T) {
 	c := newClient(t, a, node)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	r := NewRouter()
-	r.SetModel(ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 1, QueueTimeout: 10 * time.Second, HasImage: true}, nil)
+	r := router.New()
+	r.SetModel(router.ModelConfig{Key: keyA, Names: []string{"a"}, PerReplica: 4, MaxReplicas: 1, QueueTimeout: 10 * time.Second, HasImage: true}, nil)
 	go func() { _, _ = r.Acquire(ctx, keyA) }()
 	for need, _ := r.NeedsReplica(keyA); !need; need, _ = r.NeedsReplica(keyA) {
 		time.Sleep(time.Millisecond)
@@ -223,10 +224,10 @@ func TestMakeRoomPrefersIdleReplicas(t *testing.T) {
 	c := newClient(t, b, d, node,
 		podOf(b, "b-1", v1alpha1.RoleReplica, true), workloadOf("b-1", v1alpha1.PhaseRunning, "GPU-0"),
 		podOf(d, "d-1", v1alpha1.RoleReplica, true), workloadOf("d-1", v1alpha1.PhaseRunning, "GPU-1"))
-	r := NewRouter()
+	r := router.New()
 	keyB, keyD := types.NamespacedName{Namespace: "ml", Name: "b"}, types.NamespacedName{Namespace: "ml", Name: "d"}
-	r.SetModel(ModelConfig{Key: keyB, Names: []string{"b"}, PerReplica: 4, MaxReplicas: 1}, []Endpoint{{Pod: "b-1", Node: "n1", Addr: "x:1", Ready: true}})
-	r.SetModel(ModelConfig{Key: keyD, Names: []string{"d"}, PerReplica: 4, MaxReplicas: 1}, []Endpoint{{Pod: "d-1", Node: "n1", Addr: "x:2", Ready: true}})
+	r.SetModel(router.ModelConfig{Key: keyB, Names: []string{"b"}, PerReplica: 4, MaxReplicas: 1}, []router.Endpoint{{Pod: "b-1", Node: "n1", Addr: "x:1", Ready: true}})
+	r.SetModel(router.ModelConfig{Key: keyD, Names: []string{"d"}, PerReplica: 4, MaxReplicas: 1}, []router.Endpoint{{Pod: "d-1", Node: "n1", Addr: "x:2", Ready: true}})
 	ctx := context.Background()
 	busy, _ := r.Acquire(ctx, keyB)
 	defer busy.Done()
@@ -279,7 +280,7 @@ func TestActivationWaitsForSlots(t *testing.T) {
 	c := newClient(t, a, node, ending)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	act := &Activator{Client: c, Router: NewRouter(), Log: quiet(), Poll: 5 * time.Millisecond}
+	act := &Activator{Client: c, Router: router.New(), Log: quiet(), Poll: 5 * time.Millisecond}
 	if ok, _ := act.slotsFree(ctx, "n1", 2); ok {
 		t.Fatal("15 of 16 slots taken, yet 2 reported free")
 	}

@@ -1,4 +1,4 @@
-package gateway
+package proxy
 
 import (
 	"bytes"
@@ -18,13 +18,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kybernate/kybernate/internal/gateway/metrics"
+	"github.com/kybernate/kybernate/internal/gateway/router"
 )
 
 // Proxy serves the OpenAI-compatible API of all models. It reads the model
 // from the request, waits for a replica and forwards the request to it,
 // streaming the response.
 type Proxy struct {
-	Router *Router
+	Router *router.Router
 	Log    *slog.Logger
 	// MaxBody limits the size of a request body, 64 MiB by default.
 	MaxBody int64
@@ -39,7 +42,7 @@ type Proxy struct {
 	mu       sync.Mutex
 	inFlight int64
 	// Metrics records requests; nil records nothing.
-	Metrics *Metrics
+	Metrics *metrics.Metrics
 	// Transport is used towards the replicas; nil uses a default one.
 	Transport http.RoundTripper
 }
@@ -122,14 +125,14 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		code, kind := http.StatusServiceUnavailable, "service_unavailable"
 		switch {
-		case errors.Is(err, ErrQueueFull):
+		case errors.Is(err, router.ErrQueueFull):
 			code, kind = http.StatusTooManyRequests, "rate_limit_exceeded"
-		case errors.Is(err, ErrUnknownModel):
+		case errors.Is(err, router.ErrUnknownModel):
 			code, kind = http.StatusNotFound, "model_not_found"
 		case errors.Is(err, context.Canceled):
 			return
 		}
-		p.Metrics.observeRequest(name, code, time.Since(start), 0, false)
+		p.Metrics.ObserveRequest(name, code, time.Since(start), 0, false)
 		writeError(w, code, kind, err.Error())
 		return
 	}
@@ -156,7 +159,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	if !rec.first.IsZero() {
 		ttfb = rec.first.Sub(start)
 	}
-	p.Metrics.observeRequest(name, rec.code, t.Queued, ttfb, t.Cold)
+	p.Metrics.ObserveRequest(name, rec.code, t.Queued, ttfb, t.Cold)
 }
 
 // modelOf reads the field model of a JSON or multipart request.
