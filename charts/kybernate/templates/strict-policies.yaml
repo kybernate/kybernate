@@ -1,0 +1,170 @@
+{{- /*
+Optional admission policies: migratable only in labelled namespaces
+(nodeAgent.leases.migratable.requireNamespaceLabel) and the strict scope of
+Kybernate's components (rbac.strict).
+*/ -}}
+{{- if and (include "kybernate.leases" .) .Values.nodeAgent.leases.migratable.requireNamespaceLabel }}
+{{- $name := printf "%s-migratable" .Release.Name | trunc 63 | trimSuffix "-" }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  validations:
+    - expression: >-
+        !has(object.metadata.annotations) || !('kybernate.io/isolation' in object.metadata.annotations) ||
+        object.metadata.annotations['kybernate.io/isolation'] != 'migratable' ||
+        (has(namespaceObject.metadata.labels) && 'kybernate.io/migratable' in namespaceObject.metadata.labels &&
+         namespaceObject.metadata.labels['kybernate.io/migratable'] == 'true')
+      message: >-
+        kybernate.io/isolation: migratable shows a container every GPU of the pool. It is allowed only
+        in namespaces labelled kybernate.io/migratable=true.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+{{- end }}
+{{- if .Values.rbac.strict }}
+{{- $agent := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "kybernate.nodeAgent.name" .) }}
+{{- $gateway := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "kybernate.gateway.name" .) }}
+{{- $name := printf "%s-node-agent-scope" .Release.Name | trunc 63 | trimSuffix "-" }}
+---
+# A node agent changes only the GPUNode of its node and the GPUWorkloads on
+# it. The node comes from its service account token.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kybernate.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["gpunodes", "gpunodes/status", "gpuworkloads", "gpuworkloads/status"]
+  matchConditions:
+    - name: node-agent
+      expression: request.userInfo.username == '{{ $agent }}'
+  variables:
+    - name: node
+      expression: >-
+        has(request.userInfo.extra) && 'authentication.kubernetes.io/node-name' in request.userInfo.extra ?
+        request.userInfo.extra['authentication.kubernetes.io/node-name'][0] : ''
+  validations:
+    - expression: variables.node != ''
+      message: >-
+        The token of the node agent names no node; rbac.strict needs Kubernetes 1.32 or later.
+    - expression: request.resource.resource != 'gpunodes' || object.metadata.name == variables.node
+      messageExpression: "'the node agent of ' + variables.node + ' may only change the GPUNode of its node'"
+    - expression: >-
+        request.resource.resource != 'gpuworkloads' ||
+        ((!has(object.status) || !has(object.status.nodeName) || object.status.nodeName == variables.node) &&
+         (oldObject == null || !has(oldObject.status) || !has(oldObject.status.nodeName) || oldObject.status.nodeName == variables.node))
+      messageExpression: "'the node agent of ' + variables.node + ' may only change GPUWorkloads on its node'"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+{{- $name = printf "%s-gateway-scope" .Release.Name | trunc 63 | trimSuffix "-" }}
+---
+# The gateway creates only pods of Models.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: gateway
+      expression: request.userInfo.username == '{{ $gateway }}'
+  validations:
+    - expression: >-
+        has(object.metadata.labels) && 'kybernate.io/model' in object.metadata.labels &&
+        has(object.metadata.ownerReferences) &&
+        object.metadata.ownerReferences.exists(o, o.kind == 'Model' && o.apiVersion.startsWith('kybernate.io/') &&
+          o.name == object.metadata.labels['kybernate.io/model'])
+      message: The gateway may only create pods of Models.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+{{- $name = printf "%s-gpunode-images" .Release.Name | trunc 63 | trimSuffix "-" }}
+---
+# Which images a node fetches and keeps cached is up to the node agents and
+# the gateway, not to users who may edit GPUNodes.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kybernate.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["gpunodes"]
+  matchConditions:
+    - name: not-kybernate
+      expression: >-
+        request.userInfo.username != '{{ $agent }}' && request.userInfo.username != '{{ $gateway }}'
+  validations:
+    - expression: >-
+        (has(object.spec.fetchImages) ? object.spec.fetchImages : []) ==
+        (oldObject != null && has(oldObject.spec.fetchImages) ? oldObject.spec.fetchImages : [])
+      message: spec.fetchImages is set by the gateway.
+    - expression: >-
+        (has(object.spec.cachedImages) ? object.spec.cachedImages : []) ==
+        (oldObject != null && has(oldObject.spec.cachedImages) ? oldObject.spec.cachedImages : [])
+      message: spec.cachedImages is set by the gateway's standby planner.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+{{- end }}

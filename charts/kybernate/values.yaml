@@ -129,6 +129,11 @@ nodeAgent:
       # Limit for the size of all images on a node, for example 1Ti, or a
       # share of the file system of imageDir such as 80%.
       diskBudget: ""
+    # The annotation kybernate.io/isolation: migratable shows a container
+    # every GPU of the pool. With requireNamespaceLabel, an admission
+    # policy allows it only in namespaces labelled kybernate.io/migratable=true.
+    migratable:
+      requireNamespaceLabel: false
     # Limit for the host memory of suspended workloads on a node, for example
     # 200Gi, or a share of the node's host memory such as 50%, which suits
     # nodes of different sizes. With the disk tier, the workloads suspended longest move to disk
@@ -245,5 +250,14 @@ crds:
 
 rbac:
   # Add the kybernate-viewer and kybernate-editor roles to the built-in
-  # view and edit roles.
+  # view and edit roles. Turn it off to grant Kybernate's roles one by one.
   aggregateToDefaultRoles: true
+  # Admission policies that narrow what Kybernate's own components and its
+  # users may change, beyond what RBAC can express:
+  #   - a node agent changes only the GPUNode of its node and the
+  #     GPUWorkloads on it (needs Kubernetes 1.32 or later, whose service
+  #     account tokens name the node of the pod);
+  #   - the gateway creates only pods of Models;
+  #   - only the node agents and the gateway set spec.fetchImages and
+  #     spec.cachedImages of GPUNodes.
+  strict: false

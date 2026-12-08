@@ -182,6 +182,30 @@ check "a Kybernate pod is admitted" lease_pod kybernate kybernate.io/gpu migrata
 check "the namespace kube-system is exempt" pod kube-system nvidia -
 check "the release namespace is exempt" pod "$NS" nvidia -
 
+echo "--- optional policies"
+h upgrade "$REL" "$CHART" --namespace "$NS" --reuse-values --set rbac.strict=true \
+	--set nodeAgent.leases.migratable.requireNamespaceLabel=true --wait --timeout 3m >/dev/null || die "enabling the optional policies failed"
+# The API server checks the CEL expressions of a policy in the background and
+# reports mistakes as warnings in its status. gpu-access is left out: the type
+# checker cannot see the fields of container resources, whose schema is an
+# allOf reference, and warns about them although they work.
+typed() {
+	[[ -n $(k get validatingadmissionpolicy "$1" -o jsonpath='{.status.observedGeneration}') ]] &&
+		[[ -z $(k get validatingadmissionpolicy "$1" -o jsonpath='{.status.typeChecking.expressionWarnings}') ]]
+}
+for p in gpu-access-ephemeral migratable node-agent-scope gpunode-images; do
+	eventually "the policy $REL-$p has no type errors" 60 typed "$REL-$p"
+done
+eventually "migratable is rejected in a namespace without the label" 60 lease_rejected kybernate kybernate.io/gpu migratable
+k label namespace e2e kybernate.io/migratable=true >/dev/null
+eventually "migratable is admitted in a labelled namespace" 60 lease_pod kybernate kybernate.io/gpu migratable
+k patch gpunode e2e-node --type merge -p '{"spec":{"fetchImages":[{"namespace":"e2e","pod":"p","reference":"r","model":"m","modelUID":"u"}]}}' >/dev/null 2>&1 &&
+	bad "a user set spec.fetchImages" || ok "a user cannot set spec.fetchImages"
+check "a user can still change the reservations" k patch gpunode e2e-node --type merge -p '{"spec":{"reservedGPUs":["GPU-e2e-0","GPU-e2e-1"]}}'
+h upgrade "$REL" "$CHART" --namespace "$NS" --reuse-values --set rbac.strict=false \
+	--set nodeAgent.leases.migratable.requireNamespaceLabel=false --wait --timeout 3m >/dev/null || die "disabling the optional policies failed"
+k patch gpunode e2e-node --type merge -p '{"spec":{"reservedGPUs":["GPU-e2e-0"]}}' >/dev/null
+
 echo "--- uninstall, then install again without the admission policy"
 h uninstall "$REL" --namespace "$NS" --wait >/dev/null
 check "the CRD stays after uninstall" k get crd gpunodes.kybernate.io
