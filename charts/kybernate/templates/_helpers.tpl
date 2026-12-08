@@ -141,3 +141,12 @@ the chart override them one by one, see the helpers below.
 {{- define "kybernate.nvidiaRuntimeClasses" -}}
 {{- .Values.nodeAgent.devicePlugin.admissionPolicy.runtimeClasses | default (include "kybernate.distribution" . | fromYaml).nvidiaRuntimeClasses | toJson -}}
 {{- end -}}
+
+{{/* The Secret with the key for image signatures, if signing is on. */}}
+{{- define "kybernate.signing.secret" -}}
+{{- with .Values.registry }}
+{{- if and .repository .signing.enabled }}
+{{- .signing.secretName | default (printf "%s-image-signing" $.Release.Name | trunc 63 | trimSuffix "-") }}
+{{- end }}
+{{- end }}
+{{- end -}}

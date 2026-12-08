@@ -1,0 +1,22 @@
+{{- if and (include "kybernate.signing.secret" .) (not .Values.registry.signing.secretName) }}
+{{- $name := include "kybernate.signing.secret" . }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $name }}
+# The key for image signatures, created once. It stays when the chart is
+# uninstalled, so that images in the registry remain valid.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+type: Opaque
+data:
+  {{- if and $existing $existing.data (hasKey $existing.data "key") }}
+  key: {{ index $existing.data "key" }}
+  {{- else }}
+  key: {{ randAlphaNum 64 | b64enc }}
+  {{- end }}
+{{- end }}

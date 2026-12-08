@@ -165,3 +165,62 @@ func TestOff(t *testing.T) {
 		t.Fatal("invalid repository accepted")
 	}
 }
+
+func signingClient(t *testing.T, reg *registrytest.Registry, key string) *Client {
+	t.Helper()
+	f := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(f, []byte(key+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(Config{Repository: reg.Host() + "/kybernate", PlainHTTP: true, SigningKeyFile: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestSignedImages(t *testing.T) {
+	reg := registrytest.New()
+	defer reg.Close()
+	ctx := context.Background()
+	key := strings.Repeat("k", 40)
+	signer := signingClient(t, reg, key)
+	ref := signer.ModelRef("team", "llm", "1a2b3c4d5e", "abcdef012345")
+	if _, err := signer.Push(ctx, image(t), ref, map[string]string{AnnotationProfile: "abcdef012345"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := signingClient(t, reg, key).Pull(ctx, ref, filepath.Join(t.TempDir(), "ok"), nil); err != nil {
+		t.Fatalf("a signed image was refused: %v", err)
+	}
+	if _, err := signingClient(t, reg, strings.Repeat("x", 40)).Pull(ctx, ref, filepath.Join(t.TempDir(), "other"), nil); !errors.Is(err, ErrUnsigned) {
+		t.Fatalf("another key accepted the image: %v", err)
+	}
+
+	// An image pushed without the key, for example by someone with access
+	// to the registry only.
+	unsigned := client(t, reg)
+	other := unsigned.ModelRef("team", "llm", "1a2b3c4d5e", "000000000000")
+	if _, err := unsigned.Push(ctx, image(t), other, map[string]string{AnnotationProfile: "000000000000"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "unsigned")
+	if _, err := signingClient(t, reg, key).Pull(ctx, other, dst, nil); !errors.Is(err, ErrUnsigned) {
+		t.Fatalf("an unsigned image was accepted: %v", err)
+	}
+	if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		t.Fatal("files of an unsigned image were downloaded")
+	}
+
+	// A signed image copied to the repository of another model.
+	moved := signer.ModelRef("team", "other", "1a2b3c4d5e", "abcdef012345")
+	if _, err := unsigned.Push(ctx, image(t), moved, map[string]string{AnnotationProfile: "abcdef012345"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := signingClient(t, reg, key).Pull(ctx, moved, filepath.Join(t.TempDir(), "moved"), nil); !errors.Is(err, ErrUnsigned) {
+		t.Fatalf("an image without a signature for its repository was accepted: %v", err)
+	}
+
+	if _, err := New(Config{Repository: reg.Host() + "/kybernate", SigningKeyFile: filepath.Join(t.TempDir(), "missing")}); err == nil {
+		t.Fatal("a missing key file was accepted")
+	}
+}

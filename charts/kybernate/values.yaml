@@ -237,6 +237,14 @@ registry:
   secretName: ""
   # Secret with the key ca.crt: extra CA certificates of the registry.
   caSecretName: ""
+  # Sign images with a key of the cluster. Nodes then fetch only images that
+  # one of the cluster's node agents pushed, not ones pushed by others with
+  # access to the registry. Clusters that share images need the same key.
+  signing:
+    enabled: false
+    # Secret with the key "key", at least 32 bytes. Empty creates one once,
+    # which stays when the chart is uninstalled.
+    secretName: ""
   # Talk HTTP instead of HTTPS, only for test registries.
   plainHTTP: false
 

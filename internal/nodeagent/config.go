@@ -86,6 +86,7 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.BoolVar(&c.Registry.PlainHTTP, "registry-plain-http", false, "talk HTTP to the registry, for test registries")
 	fs.StringVar(&c.Registry.CredentialsFile, "registry-credentials", "", "Docker config.json with the credentials of the registry")
 	fs.StringVar(&c.Registry.CAFile, "registry-ca", "", "PEM file with extra CA certificates of the registry")
+	fs.StringVar(&c.Registry.SigningKeyFile, "registry-signing-key", "", "file with the cluster's key for image signatures; pushed images are signed and only images with a valid signature are fetched")
 }
 
 // Validate checks settings that depend on each other.

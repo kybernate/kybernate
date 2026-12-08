@@ -97,6 +97,9 @@ spec:
             - --disk-budget={{ . }}
             {{- end }}
             {{- include "kybernate.registry.args" $ | nindent 12 }}
+            {{- if include "kybernate.signing.secret" $ }}
+            - --registry-signing-key=/etc/kybernate/signing/key
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- end }}
@@ -152,6 +155,11 @@ spec:
             - name: images
               mountPath: {{ .Values.nodeAgent.leases.disk.imageDir }}
             {{- include "kybernate.registry.mounts" . | nindent 12 }}
+            {{- if include "kybernate.signing.secret" . }}
+            - name: signing-key
+              mountPath: /etc/kybernate/signing
+              readOnly: true
+            {{- end }}
             {{- end }}
             {{- end }}
           # The kubelet's PodResources socket belongs to root with mode 0755,
@@ -215,6 +223,11 @@ spec:
             path: {{ .Values.nodeAgent.leases.disk.imageDir }}
             type: DirectoryOrCreate
         {{- include "kybernate.registry.volumes" . | nindent 8 }}
+        {{- with include "kybernate.signing.secret" . }}
+        - name: signing-key
+          secret:
+            secretName: {{ . }}
+        {{- end }}
         {{- end }}
         {{- end }}
 {{- end }}
