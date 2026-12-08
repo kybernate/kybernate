@@ -112,6 +112,9 @@ k patch gpunode "$NODE" --type merge -p "{\"spec\":{\"reservedGPUs\":$list}}" >/
 # A namespace of an earlier run may still be terminating.
 until [[ "$(k get namespace "$NS" -o jsonpath='{.status.phase}' 2>/dev/null)" != Terminating ]]; do sleep 2; done
 k create namespace "$NS" >/dev/null 2>&1 || true
+# The test uses the isolation migratable, which an installation may allow only
+# in labelled namespaces (nodeAgent.leases.migratable.requireNamespaceLabel).
+k label namespace "$NS" kybernate.io/migratable=true --overwrite >/dev/null
 k -n "$NS" apply -f - >/dev/null <<'EOF'
 apiVersion: v1
 kind: ConfigMap
