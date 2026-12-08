@@ -115,6 +115,9 @@ func (w *wrapper) Create(ctx context.Context, r *taskAPI.CreateTaskRequest) (*ta
 	}
 	saved := proto.Clone(r).(*taskAPI.CreateTaskRequest)
 	if from != "" {
+		if err := checkImagePath(from); err != nil {
+			return nil, errgrpc.ToGRPCf(errdefs.ErrInvalidArgument, "refusing to restore from %s: %v", from, err)
+		}
 		if _, err := os.Stat(filepath.Join(from, metaFile)); err != nil {
 			return nil, errgrpc.ToGRPCf(errdefs.ErrInvalidArgument, "%s is not a Kybernate image: %v", from, err)
 		}

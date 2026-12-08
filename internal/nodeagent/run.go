@@ -148,6 +148,9 @@ func Run(ctx context.Context, log *slog.Logger, c Config) error {
 				return err
 			}
 			defer func() { _ = tasks.Close() }()
+			if err := workload.MarkImageDir(c.ImageDir); err != nil {
+				return fmt.Errorf("marking the image directory %s for the shim: %w", c.ImageDir, err)
+			}
 			workloads.Parker, workloads.ImageDir, workloads.ShimHandler = tasks, c.ImageDir, c.ShimHandler
 			log.Info("disk tier enabled", "images", c.ImageDir, "containerd", c.ContainerdSocket)
 		}
