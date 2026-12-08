@@ -138,7 +138,17 @@ kubectl label namespace kybernate-system pod-security.kubernetes.io/enforce=priv
 
 The namespaces of your models need the level their pods require. An inference server that runs as root needs `baseline`; one that mounts host paths, for example for the weights, needs `privileged`. The pods Kybernate's gateway creates add nothing Pod Security checks: the GPUs and the mounts of a launch job are added by the node agent through NRI, after admission.
 
-The CIS profile has further host requirements, such as the user `etcd` and kernel parameters; see the [RKE2 documentation on the CIS profile](https://docs.rke2.io/security/hardening_guide).
+The CIS profile needs kernel parameters on every node and the user `etcd` on every server. Set them up before you add `profile: cis` to `/etc/rancher/rke2/config.yaml` and restart RKE2, one node at a time:
+
+```bash
+sudo cp /usr/local/share/rke2/rke2-cis-sysctl.conf /etc/sysctl.d/60-rke2-cis.conf
+sudo systemctl restart systemd-sysctl
+sudo useradd -r -c "etcd user" -s /sbin/nologin -M etcd -U    # on servers
+echo "profile: cis" | sudo tee -a /etc/rancher/rke2/config.yaml
+sudo systemctl restart rke2-server                             # rke2-agent on agents
+```
+
+Among the kernel parameters is `kernel.panic_on_oops=1`: a node restarts after a kernel oops instead of running on. Further hardening steps are in the [RKE2 hardening guide](https://docs.rke2.io/security/hardening_guide).
 
 ## 10. Checklist
 
