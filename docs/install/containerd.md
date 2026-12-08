@@ -20,7 +20,7 @@ The chart value `distribution` tells the node agent where containerd, NRI and th
 | `distribution` | containerd socket | kubelet directory | Tested |
 | --- | --- | --- | --- |
 | `k3s` (default) | `/run/k3s/containerd/containerd.sock` | `/var/lib/kubelet` | yes |
-| `rke2` | `/run/k3s/containerd/containerd.sock` | `/var/lib/kubelet` | with phase 10 |
+| `rke2` | `/run/k3s/containerd/containerd.sock` | `/var/lib/kubelet` | yes |
 | `kubeadm`, containerd on the host, also kind | `/run/containerd/containerd.sock` | `/var/lib/kubelet` | in CI on kind, without GPUs |
 | `k0s` | `/run/k0s/containerd.sock` | `/var/lib/k0s/kubelet` | with phase 12 |
 | `microk8s` | `/var/snap/microk8s/common/run/containerd.sock` | `/var/snap/microk8s/common/var/lib/kubelet` | with phase 13 |
@@ -51,9 +51,28 @@ sudo systemctl restart k3s   # k3s-agent on agent nodes
 
 Restarting K3s does not stop running containers. On a cluster, restart one node at a time.
 
+### RKE2
+
+RKE2 generates containerd's configuration as well, and imports every file of the directory `config-v3.toml.d` next to it. Put the runtime handler there on every GPU node:
+
+```bash
+sudo mkdir -p /var/lib/rancher/rke2/agent/etc/containerd/config-v3.toml.d
+sudo tee /var/lib/rancher/rke2/agent/etc/containerd/config-v3.toml.d/kybernate.toml >/dev/null <<'EOF'
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.kybernate]
+  runtime_type = "io.containerd.runc.v2"
+  runtime_path = "/usr/local/bin/containerd-shim-kybernate-v2"
+
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.kybernate.options]
+  SystemdCgroup = true
+EOF
+sudo systemctl restart rke2-server   # rke2-agent on agent nodes
+```
+
+Restarting RKE2 does not stop running containers. On a cluster, restart one node at a time. A template `config-v3.toml.tmpl` as for K3s works with RKE2, too.
+
 ### containerd on the host
 
-With a containerd that you configure yourself, as with kubeadm, add the same two sections to `/etc/containerd/config.toml` and restart containerd. The guides for RKE2, kubeadm, k0s and MicroK8s follow with their phases of the [roadmap](../../ROADMAP.md).
+With a containerd that you configure yourself, as with kubeadm, add the same two sections to `/etc/containerd/config.toml` and restart containerd. The guides for kubeadm, k0s and MicroK8s follow with their phases of the [roadmap](../../ROADMAP.md).
 
 ### CRIU options
 
