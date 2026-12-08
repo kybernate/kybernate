@@ -63,18 +63,21 @@ check "/etc/kybernate/host-inventory.yaml exists" test -s /etc/kybernate/host-in
 # --- Kubernetes distribution: $DIST ------------------------------------------
 config=$CONTAINERD_CONFIG
 if [[ -f $config ]]; then
-	check "containerd of $DIST knows the runtime nvidia" grep -q 'runtimes.*nvidia' "$config"
-	if grep -Eq 'default_runtime_name *= *"nvidia' "$config"; then
+	# The main configuration and the files it imports.
+	configs=("$config")
+	[[ -n $CONTAINERD_DROPINS ]] && for f in "$CONTAINERD_DROPINS"/*.toml; do [[ -f $f ]] && configs+=("$f"); done
+	check "containerd of $DIST knows the runtime nvidia" grep -q 'runtimes.*nvidia' "${configs[@]}"
+	if grep -Eq 'default_runtime_name *= *"nvidia' "${configs[@]}"; then
 		bad "the NVIDIA runtime is containerd's default runtime"
 	else
 		ok "the NVIDIA runtime is not containerd's default runtime"
 	fi
-	if grep -q 'runtimes.*kybernate' "$config"; then
+	if grep -q 'runtimes.*kybernate' "${configs[@]}"; then
 		ok "containerd of $DIST knows the runtime kybernate (Kybernate's shim)"
 	else
 		note "containerd of $DIST has no runtime kybernate yet; the disk tier needs it"
 	fi
-	check "$DIST ships runc ($("$RUNC" --version 2>/dev/null | head -1))" "$RUNC" --version
+	check "containerd of $DIST runs containers with runc ($("$RUNC" --version 2>/dev/null | head -1))" "$RUNC" --version
 	if [[ -n "$(ls "$KUBELET_DIR"/device-plugins/nvidia-gpu*.sock 2>/dev/null)" ]]; then
 		bad "a socket of the NVIDIA device plugin exists"
 	else

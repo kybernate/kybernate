@@ -5,7 +5,8 @@
 #
 # Sets:
 #   DIST              the distribution
-#   CONTAINERD_CONFIG containerd's generated configuration
+#   CONTAINERD_CONFIG containerd's main configuration
+#   CONTAINERD_DROPINS directory of configuration files containerd imports
 #   CONTAINERD_SOCKET containerd's socket
 #   RUNC              the runc the distribution runs containers with
 #   KUBELET_DIR       the kubelet's directory
@@ -26,6 +27,7 @@ detect_distribution() {
 distribution_paths() {
 	DIST=${1:-$(detect_distribution)} || { echo "cannot detect the Kubernetes distribution, pass it" >&2; return 1; }
 	KUBELET_DIR=/var/lib/kubelet
+	CONTAINERD_DROPINS=
 	case $DIST in
 	k3s)
 		CONTAINERD_CONFIG=/var/lib/rancher/k3s/agent/etc/containerd/config.toml
@@ -33,10 +35,12 @@ distribution_paths() {
 		RUNC=/var/lib/rancher/k3s/data/current/bin/runc ;;
 	rke2)
 		CONTAINERD_CONFIG=/var/lib/rancher/rke2/agent/etc/containerd/config.toml
+		CONTAINERD_DROPINS=/var/lib/rancher/rke2/agent/etc/containerd/config-v3.toml.d
 		CONTAINERD_SOCKET=/run/k3s/containerd/containerd.sock
 		RUNC=/var/lib/rancher/rke2/bin/runc ;;
 	kubeadm)
 		CONTAINERD_CONFIG=/etc/containerd/config.toml
+		CONTAINERD_DROPINS=/etc/containerd/conf.d
 		CONTAINERD_SOCKET=/run/containerd/containerd.sock
 		RUNC=$(command -v runc || echo /usr/local/sbin/runc) ;;
 	k0s)
