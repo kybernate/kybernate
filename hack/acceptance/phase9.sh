@@ -19,7 +19,7 @@
 # Environment:
 #   KUBECTL    kubectl command, for example "sudo k3s kubectl" or "k0s kubectl" (default kubectl)
 #   NS         namespace for the test (default kybernate-acceptance-9)
-#   IMAGE      PyTorch image with CUDA (default pytorch/pytorch:latest)
+#   IMAGE      PyTorch image with CUDA (default: the newest runtime image of pytorch/pytorch)
 #   GPUS       GPUs per replica (default 1)
 #   GATEWAY    namespace/deployment and service of the gateway (default kybernate-system/kybernate-gateway)
 #   REGISTRY   repository of the registry; read from the gateway if not set
@@ -30,7 +30,12 @@ NA=${1:?usage: $0 <gpu-node-a> <gpu-node-b>}
 NB=${2:?usage: $0 <gpu-node-a> <gpu-node-b>}
 KUBECTL=${KUBECTL:-kubectl}
 NS=${NS:-kybernate-acceptance-9}
-IMAGE=${IMAGE:-pytorch/pytorch:latest}
+latest_pytorch_image() { # the tag latest of pytorch/pytorch is years old
+	curl -fsSL 'https://hub.docker.com/v2/repositories/pytorch/pytorch/tags?page_size=100&ordering=last_updated&name=-runtime' |
+		grep -oE '"name": *"[0-9]+\.[0-9]+\.[0-9]+-cuda[0-9.]+-cudnn[0-9]+-runtime"' | cut -d'"' -f4 | sort -V | tail -1
+}
+IMAGE=${IMAGE:-pytorch/pytorch:$(latest_pytorch_image)}
+[[ "$IMAGE" == *: ]] && { echo "cannot find a PyTorch image, set IMAGE" >&2; exit 2; }
 GPUS=${GPUS:-1}
 GATEWAY=${GATEWAY:-kybernate-system/kybernate-gateway}
 PORT=${PORT:-18089}
