@@ -7,3 +7,11 @@ The node agent runs on every node labelled nvidia.com/gpu.present=true:
   kubectl -n {{ .Release.Namespace }} get daemonset {{ include "kybernate.nodeAgent.name" . }}
   kubectl get gpunodes
 {{- end }}
+{{- if include "kybernate.leases" . }}
+
+Every GPU node needs containerd set up for Kybernate: NRI{{ if eq .Values.nodeAgent.devicePlugin.deviceListStrategy "cdi" }}, CDI{{ end }}{{ if .Values.nodeAgent.leases.disk.enabled }} and
+Kybernate's shim as the runtime handler "{{ .Values.nodeAgent.leases.runtimeHandler }}"{{ end }}. The condition RuntimeReady of each
+GPUNode tells what is missing:
+
+  kubectl get gpunodes -o custom-columns='NODE:.metadata.name,RUNTIME:.status.conditions[?(@.type=="RuntimeReady")].status,MESSAGE:.status.conditions[?(@.type=="RuntimeReady")].message'
+{{- end }}
