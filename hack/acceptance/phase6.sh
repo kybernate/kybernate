@@ -85,6 +85,9 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 k patch gpunode "$NODE" --type merge -p "{\"spec\":{\"reservedGPUs\":[${ALL%,}]}}" >/dev/null
 k create namespace "$NS" >/dev/null 2>&1
+# Clusters with a hardened Pod Security default, such as RKE2 with the CIS
+# profile, admit the test pods only with this label.
+k label namespace "$NS" pod-security.kubernetes.io/enforce=privileged --overwrite >/dev/null
 
 k -n "$NS" apply -f - >/dev/null <<'EOF'
 apiVersion: v1

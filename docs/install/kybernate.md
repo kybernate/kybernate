@@ -52,12 +52,12 @@ helm install kybernate oci://ghcr.io/kybernate/charts/kybernate \
   --namespace kybernate-system --create-namespace
 ```
 
-### With the Helm controller of K3s
+### With the Helm controller of K3s or RKE2
 
-K3s installs Helm charts itself through a `HelmChart` resource, without the Helm CLI. Apply on a server node:
+K3s and RKE2 install Helm charts themselves through a `HelmChart` resource, without the Helm CLI. Apply on a server node:
 
 ```bash
-cat <<'EOF' | sudo k3s kubectl apply -f -
+cat <<'EOF' | kubectl apply -f -
 apiVersion: helm.cattle.io/v1
 kind: HelmChart
 metadata:
@@ -67,10 +67,12 @@ spec:
   chart: oci://ghcr.io/kybernate/charts/kybernate
   targetNamespace: kybernate-system
   createNamespace: true
+  valuesContent: |
+    distribution: k3s    # or rke2
 EOF
 ```
 
-K3s runs the installation as the job `kube-system/helm-install-kybernate`:
+The Helm controller runs the installation as the job `kube-system/helm-install-kybernate`:
 
 ```bash
 kubectl -n kube-system wait --for=condition=complete job/helm-install-kybernate --timeout=180s
@@ -798,7 +800,7 @@ helm upgrade kybernate oci://ghcr.io/kybernate/charts/kybernate --namespace kybe
 
 Helm keeps the values you set at installation. Add `--reset-values` to start again from the defaults of the new release.
 
-With the Helm controller of K3s, a `HelmChart` resource without `spec.version` installs the latest release, but only when the resource changes. Applying it again unchanged does nothing. To pick up a new release, delete the installation job. K3s creates it again and upgrades to the latest release:
+With the Helm controller of K3s or RKE2, a `HelmChart` resource without `spec.version` installs the latest release, but only when the resource changes. Applying it again unchanged does nothing. To pick up a new release, delete the installation job. K3s creates it again and upgrades to the latest release:
 
 ```bash
 kubectl -n kube-system delete job helm-install-kybernate
@@ -847,7 +849,7 @@ To stay with the NVIDIA device plugin instead, see [Keeping the NVIDIA device pl
 helm uninstall kybernate --namespace kybernate-system
 ```
 
-With K3s: `sudo k3s kubectl -n kube-system delete helmchart kybernate`.
+With the Helm controller of K3s or RKE2: `kubectl -n kube-system delete helmchart kybernate`.
 
 The CRD and the `GPUNode` resources stay, including the reservations, because the CRD carries the annotation `helm.sh/resource-policy: keep`. Install with `crds.keep=false` to remove it with the chart. To remove it by hand:
 

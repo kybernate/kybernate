@@ -13,7 +13,7 @@ Kybernate is built in phases. Each phase ends with documented, reproducible acce
 | 7 | Cluster scheduling: replicas of a model on several nodes | `kybernate` | done in `v0.7.0`, see [acceptance](docs/acceptance/phase-7.md) |
 | 8 | Full dashboard, model readiness at zero replicas, actions and access control | `dashboard`, `kybernate` | done in `v0.8.0`, see [acceptance](docs/acceptance/phase-8.md) |
 | 9 | Registry for snapshots between nodes with the same profile, and migration of stateful workloads | `kybernate`, `dashboard` | done in `v0.9.0`, see [acceptance](docs/acceptance/phase-9.md) |
-| 10 | RKE2 | `kybernate` | planned |
+| 10 | RKE2 | `kybernate` | done |
 | 11 | Kubernetes vanilla (kubeadm) | `kybernate` | planned |
 | 12 | k0s | `kybernate` | planned |
 | 13 | MicroK8s | `kybernate` | planned |
@@ -152,9 +152,10 @@ Since 0.10 the chart value `distribution` holds the paths of each distribution, 
 
 ### Phase 10 – RKE2
 
-- Same integration path as K3s: embedded containerd configured through `config.toml.tmpl`, runc shipped by RKE2.
-- CIS-hardened defaults with Pod Security Admission on `restricted`. Kybernate's privileged node components need an exempt namespace.
-- Multi node with embedded etcd and servers that also run workloads.
+- Same integration path as K3s: embedded containerd, with Kybernate's shim in a drop-in of `config-v3.toml.d`, runc shipped by RKE2. Chart value `distribution: rke2`.
+- `iptables` on the host, which RKE2 does not ship and Canal needs for host ports.
+- With the CIS profile, Pod Security Admission enforces `restricted`; the namespace `kybernate-system` gets the level `privileged`.
+- Multi node with embedded etcd, servers that also run workloads, and agents.
 
 ### Phase 11 – Kubernetes vanilla (kubeadm)
 

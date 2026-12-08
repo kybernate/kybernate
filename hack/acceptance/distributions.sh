@@ -10,8 +10,8 @@
 #   RUNC              the runc the distribution runs containers with
 #   KUBELET_DIR       the kubelet's directory
 #
-# The paths of rke2, k0s and microk8s follow their documentation and are
-# not tested yet.
+# The paths of k0s and microk8s follow their documentation and are not
+# tested yet.
 
 detect_distribution() {
 	if [[ -d /var/lib/rancher/k3s ]]; then echo k3s

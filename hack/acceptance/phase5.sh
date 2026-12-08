@@ -113,6 +113,9 @@ list=$(printf '"%s",' "${gpus[@]}"); list="[${list%,}]"
 k patch gpunode "$NODE" --type merge -p "{\"spec\":{\"reservedGPUs\":$list}}" >/dev/null
 until [[ "$(k get namespace "$NS" -o jsonpath='{.status.phase}' 2>/dev/null)" != Terminating ]]; do sleep 2; done
 k create namespace "$NS" >/dev/null 2>&1 || true
+# Clusters with a hardened Pod Security default, such as RKE2 with the CIS
+# profile, admit the test pods only with this label.
+k label namespace "$NS" pod-security.kubernetes.io/enforce=privileged --overwrite >/dev/null
 k -n "$NS" apply -f - >/dev/null <<'EOF'
 apiVersion: v1
 kind: ConfigMap

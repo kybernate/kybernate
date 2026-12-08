@@ -117,6 +117,9 @@ for n in "$N1" "$N2"; do
 	k patch gpunode "$n" --type merge -p "{\"spec\":{\"reservedGPUs\":[${all%,}]}}" >/dev/null
 done
 k create namespace "$NS" >/dev/null 2>&1
+# Clusters with a hardened Pod Security default, such as RKE2 with the CIS
+# profile, admit the test pods only with this label.
+k label namespace "$NS" pod-security.kubernetes.io/enforce=privileged --overwrite >/dev/null
 
 k -n "$NS" apply -f - >/dev/null <<'EOF'
 apiVersion: v1
@@ -248,9 +251,11 @@ model "$A" Everywhere 0 0
 expect "model a has an image on $N1" 900 ready_on "$A" "$N1"
 expect "model a has an image on $N2" 900 ready_on "$A" "$N2"
 expect "both nodes report their readiness" 180 has_readiness "$A"
+# The planner writes the readiness in its next round, after the image is done.
+from_image() { local src; src=$(readiness "$A" "$1" source); [[ ($src == Disk || $src == Cache) && -n $(readiness "$A" "$1" seconds) ]]; }
 for n in "$N1" "$N2"; do
-	src=$(readiness "$A" "$n" source)
-	check "$n starts a from $src in $(readiness "$A" "$n" seconds) s" bash -c "[[ $src == Disk || $src == Cache ]] && [[ -n '$(readiness "$A" "$n" seconds)' ]]"
+	expect "$n starts a from its image" 120 from_image "$n"
+	echo "      $n: $(readiness "$A" "$n" source) in $(readiness "$A" "$n" seconds) s"
 done
 
 # --- T02 Standby --------------------------------------------------------------
