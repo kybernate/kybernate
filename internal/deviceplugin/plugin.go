@@ -82,7 +82,7 @@ type Plugin struct {
 	// CountAnnotation, if set, is the container annotation that tells the
 	// runtime how many devices a container got, with StrategyNone.
 	CountAnnotation string
-	ResourceName string
+	ResourceName    string
 	// Dir is the kubelet's device plugin directory with kubelet.sock.
 	Dir string
 	// Endpoint is the file name of the plugin's socket in Dir.
@@ -106,10 +106,12 @@ type Plugin struct {
 
 	mu      sync.Mutex
 	devices []Device
-	state   State
-	changed chan struct{}
-	ready   chan struct{}
-	once    sync.Once
+	// allocated is when a device was last granted to a container.
+	allocated map[string]time.Time
+	state     State
+	changed   chan struct{}
+	ready     chan struct{}
+	once      sync.Once
 
 	pluginapi.UnimplementedDevicePluginServer
 }
@@ -262,13 +264,14 @@ func (p *Plugin) ListAndWatch(_ *pluginapi.Empty, stream grpc.ServerStreamingSer
 // even if the kubelet asks for one before it has seen the latest device list.
 func (p *Plugin) Allocate(_ context.Context, req *pluginapi.AllocateRequest) (*pluginapi.AllocateResponse, error) {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	known := make(map[string]Device, len(p.devices))
 	for _, d := range p.devices {
 		known[d.ID] = d
 	}
-	p.mu.Unlock()
 
 	resp := &pluginapi.AllocateResponse{}
+	var granted []string
 	for _, creq := range req.GetContainerRequests() {
 		ids := creq.GetDevicesIds()
 		for _, id := range ids {
@@ -280,9 +283,29 @@ func (p *Plugin) Allocate(_ context.Context, req *pluginapi.AllocateRequest) (*p
 				return nil, fmt.Errorf("GPU %s is reserved for Kybernate", id)
 			}
 		}
+		granted = append(granted, ids...)
 		resp.ContainerResponses = append(resp.ContainerResponses, p.containerResponse(ids))
 	}
+	if p.allocated == nil {
+		p.allocated = map[string]time.Time{}
+	}
+	for _, id := range granted {
+		p.allocated[id] = time.Now()
+	}
 	return resp, nil
+}
+
+// AllocatedWithin returns the devices granted to containers within the last d.
+func (p *Plugin) AllocatedWithin(d time.Duration) map[string]bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := map[string]bool{}
+	for id, at := range p.allocated {
+		if time.Since(at) < d {
+			out[id] = true
+		}
+	}
+	return out
 }
 
 func (p *Plugin) containerResponse(ids []string) *pluginapi.ContainerAllocateResponse {

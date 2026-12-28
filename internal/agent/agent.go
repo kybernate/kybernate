@@ -188,8 +188,23 @@ func (a *Agent) Run(ctx context.Context) error {
 
 // Sync collects the inventory and the allocations once and writes them to the
 // GPUNode status.
+//
+// A GPU must never belong to a regular pod and to the Kybernate pool at once.
+// So the order matters: first a GPU that is no longer reserved leaves the
+// pool, then the device plugin learns the reservations and refuses the
+// reserved GPUs, then the kubelet tells which GPUs it had given away before,
+// and only then may a GPU join the pool.
 func (a *Agent) Sync(ctx context.Context) error {
 	inv, collectErr := a.Source.Collect()
+
+	gpuNode, err := a.ensureGPUNode(ctx)
+	if err != nil {
+		return err
+	}
+	reserved := slices.Clone(gpuNode.Spec.ReservedGPUs)
+	if collectErr == nil {
+		a.withdraw(inv, gpuNode)
+	}
 
 	var allocs Allocations
 	var allocErr error
@@ -211,11 +226,6 @@ func (a *Agent) Sync(ctx context.Context) error {
 	var runtimeProblems []string
 	if a.Runtime != nil {
 		runtimeProblems = a.Runtime(ctx)
-	}
-
-	gpuNode, err := a.ensureGPUNode(ctx)
-	if err != nil {
-		return err
 	}
 
 	var previous v1alpha1.GPUNodeStatus
@@ -265,12 +275,21 @@ func (a *Agent) Sync(ctx context.Context) error {
 		a.Inventory.SetPeerToPeer(PeerToPeer(inv))
 		a.Inventory.SetGPUMemory(GPUMemory(inv))
 	}
-	leased := a.leasedGPUs()
-	if a.Devices != nil {
-		a.Devices.Update(PluginDevices(inv, gpuNode.Spec, leased))
-	}
+	settling := false
 	if a.Leases != nil {
 		pool := LeasePool(inv, gpuNode.Status)
+		var recent map[string]bool
+		if r, ok := a.Devices.(AllocationWatcher); ok {
+			recent = r.AllocatedWithin(allocationSettle)
+		}
+		pool = slices.DeleteFunc(pool, func(g lease.GPU) bool {
+			// The kubelet lists an allocation only some time after the device
+			// plugin granted it, and a reservation newer than the start of
+			// this round was unknown to the plugin until then.
+			wait := recent[g.UUID] || !slices.Contains(reserved, g.UUID)
+			settling = settling || wait
+			return wait
+		})
 		a.Leases.SetPool(pool)
 		if a.Slots != nil {
 			a.Slots.Update(Slots(len(pool), a.SlotsPerGPU))
@@ -280,7 +299,7 @@ func (a *Agent) Sync(ctx context.Context) error {
 		}
 	}
 	a.reportReservedMIG(ReservedMIGGPUs(inv, gpuNode.Spec))
-	a.pending.Store(HasPending(gpuNode.Status))
+	a.pending.Store(settling || HasPending(gpuNode.Status))
 	a.logTransitions(previous, gpuNode.Status)
 	if !a.ready.Swap(true) {
 		a.Log.Info("GPU inventory published", "gpus", len(inv.GPUs), "driver", inv.DriverVersion)
@@ -288,14 +307,43 @@ func (a *Agent) Sync(ctx context.Context) error {
 	return nil
 }
 
-func (a *Agent) leasedGPUs() map[string]bool {
-	out := map[string]bool{}
+// AllocationWatcher tells which GPUs were allocated to regular pods within
+// the given time. The device plugin implements it.
+type AllocationWatcher interface {
+	AllocatedWithin(d time.Duration) map[string]bool
+}
+
+// allocationSettle is how long the kubelet may take to list an allocation.
+const allocationSettle = 10 * time.Second
+
+// withdraw takes GPUs that are no longer reserved out of the pool and tells
+// the device plugin the reservations. Leases that remain on such a GPU keep
+// it away from regular pods.
+func (a *Agent) withdraw(inv inventory.Node, gpuNode *v1alpha1.GPUNode) {
+	if a.Leases != nil {
+		a.Leases.SetPool(slices.DeleteFunc(a.Leases.Pool(), func(g lease.GPU) bool {
+			return !slices.Contains(gpuNode.Spec.ReservedGPUs, g.UUID)
+		}))
+	}
+	if a.Devices == nil {
+		return
+	}
+	leased := map[string]bool{}
 	if a.Leases != nil {
 		for g := range a.Leases.Leases() {
-			out[g] = true
+			leased[g] = true
 		}
 	}
-	return out
+	if r, ok := a.Workloads.(interface{ Recovered() bool }); ok && !r.Recovered() {
+		// Right after the start the leases are not known yet; the last status
+		// names the GPUs in use.
+		for _, g := range gpuNode.Status.GPUs {
+			if g.LeasedTo != nil {
+				leased[g.UUID] = true
+			}
+		}
+	}
+	a.Devices.Update(PluginDevices(inv, gpuNode.Spec, leased))
 }
 
 // setLeases shows in the status which container holds which pool GPU.
