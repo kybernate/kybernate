@@ -1,12 +1,9 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
@@ -92,37 +89,4 @@ func makeDevice(root *os.File, d specs.LinuxDevice) error {
 	}
 	_ = unix.Fchownat(dfd, name, uid, gid, unix.AT_SYMLINK_NOFOLLOW)
 	return nil
-}
-
-// metaFile describes an image for whoever restores it.
-const metaFile = "kybernate-meta.json"
-
-// meta describes an image: the GPUs its processes saw, in their order, and
-// how many of them the container leased.
-type meta struct {
-	GPUs     []string `json:"gpus"`
-	GPUCount int      `json:"gpuCount,omitempty"`
-}
-
-// writeMeta writes the meta file of an image into dir. The GPUs come from
-// the node agent's annotation; CUDA_VISIBLE_DEVICES may hold ordinals.
-func writeMeta(spec *specs.Spec, dir string) error {
-	var m meta
-	if v := spec.Annotations["kybernate.io/visible-gpus"]; v != "" {
-		m.GPUs = strings.Split(v, ",")
-	} else if spec.Process != nil {
-		for _, e := range spec.Process.Env {
-			if v, ok := strings.CutPrefix(e, "CUDA_VISIBLE_DEVICES="); ok && v != "" {
-				m.GPUs = strings.Split(v, ",")
-			}
-		}
-	}
-	if n, err := strconv.Atoi(spec.Annotations["kybernate.io/gpu-count"]); err == nil {
-		m.GPUCount = n
-	}
-	b, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, metaFile), b, 0o644) // #nosec G306 -- no secrets, in a 0700 directory
 }

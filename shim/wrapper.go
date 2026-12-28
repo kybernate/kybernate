@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -118,8 +119,8 @@ func (w *wrapper) Create(ctx context.Context, r *taskAPI.CreateTaskRequest) (*ta
 		if err := checkImagePath(from); err != nil {
 			return nil, errgrpc.ToGRPCf(errdefs.ErrInvalidArgument, "refusing to restore from %s: %v", from, err)
 		}
-		if _, err := os.Stat(filepath.Join(from, metaFile)); err != nil {
-			return nil, errgrpc.ToGRPCf(errdefs.ErrInvalidArgument, "%s is not a Kybernate image: %v", from, err)
+		if err := checkImage(from); err != nil {
+			return nil, errgrpc.ToGRPCf(errdefs.ErrInvalidArgument, "refusing to restore from %s: %v", from, err)
 		}
 		log.G(ctx).Infof("kybernate: %s restores from %s", r.ID, from)
 		r.Checkpoint = from
@@ -207,13 +208,22 @@ func (w *wrapper) park(ctx context.Context, r *taskAPI.CheckpointTaskRequest) (*
 	if _, err := w.TTRPCTaskService.Wait(ctx, &taskAPI.WaitRequest{ID: r.ID}); err != nil {
 		log.G(ctx).WithError(err).Warnf("kybernate: waiting for %s after the checkpoint", r.ID)
 	}
-	if err := saveExtras(c.create, r.Path); err != nil {
-		log.G(ctx).WithError(err).Warnf("kybernate: saving rootfs and /dev/shm of %s", r.ID)
-	}
+	// Only now have the processes ended and no longer change their files.
+	extras := saveExtras(c.create, r.Path)
 	w.mu.Lock()
 	c.holds, c.image = holds, r.Path
 	c.set(parked)
 	w.mu.Unlock()
+	if extras != nil {
+		// The image could not start another container. In this one nothing is
+		// lost: its rootfs and /dev/shm are still in place, so it goes on.
+		extras = fmt.Errorf("saving the rootfs and /dev/shm of %s: %w", r.ID, extras)
+		log.G(ctx).WithError(extras).Errorf("kybernate: bringing %s back", r.ID)
+		if _, err := w.restore(context.WithoutCancel(ctx), r.ID); err != nil {
+			return nil, errgrpc.ToGRPC(fmt.Errorf("%w; bringing it back failed as well: %w", extras, err))
+		}
+		return nil, errgrpc.ToGRPC(extras)
+	}
 	log.G(ctx).Infof("kybernate: parked %s in %s after %s", r.ID, r.Path, time.Since(start).Round(time.Millisecond))
 	return empty, nil
 }
@@ -540,27 +550,33 @@ func shmSource(spec *specs.Spec) string {
 
 // saveExtras writes what a fresh container lacks next to the CRIU images:
 // the files the container wrote to its rootfs and the content of /dev/shm.
+// The description that makes the image complete comes last.
 func saveExtras(r *taskAPI.CreateTaskRequest, dir string) error {
-	for _, m := range r.Rootfs {
-		for _, o := range m.Options {
-			if upper, ok := strings.CutPrefix(o, "upperdir="); ok {
-				if err := tarDir(upper, filepath.Join(dir, rootfsDiff)); err != nil {
-					return err
-				}
-			}
-		}
-	}
 	spec, err := readSpec(r.Bundle)
 	if err != nil {
 		return err
 	}
-	if err := writeMeta(spec, dir); err != nil {
+	archives, sparse := map[string]int64{}, false
+	save := func(root, name string) error {
+		size, holes, err := tarDir(root, filepath.Join(dir, name))
+		archives[name], sparse = size, sparse || holes
 		return err
 	}
-	if src := shmSource(spec); src != "" {
-		return tarDir(src, filepath.Join(dir, shmContent))
+	for _, m := range r.Rootfs {
+		for _, o := range m.Options {
+			if upper, ok := strings.CutPrefix(o, "upperdir="); ok {
+				if err := save(upper, rootfsDiff); err != nil {
+					return fmt.Errorf("rootfs: %w", err)
+				}
+			}
+		}
 	}
-	return nil
+	if src := shmSource(spec); src != "" {
+		if err := save(src, shmContent); err != nil {
+			return fmt.Errorf("/dev/shm: %w", err)
+		}
+	}
+	return writeMeta(spec, dir, archives, sparse)
 }
 
 // prepareRestore puts those files into the new container before runc restore.

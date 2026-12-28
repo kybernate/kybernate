@@ -343,6 +343,8 @@ nodeAgent:
 
 The node agent marks the image directory with the file `.kybernate-images`. The shim restores only images below a marked directory that belongs to root and that no one else may write to.
 
+An image holds the memory of the processes, the files the container wrote to its root file system and the content of `/dev/shm`. Files with holes keep them, also after a restore. These files may use the disk only up to 5 % free space. If they do not fit or cannot be read, writing the workload fails and it stays suspended in host memory. The shim refuses to restore an image that is not complete.
+
 The handler of a RuntimeClass cannot change. When you switch an installation from runc to the shim, delete the RuntimeClass before the upgrade, the chart creates it again; running pods are not affected:
 
 ```bash
@@ -746,7 +748,7 @@ registry:
     secretName: ""      # empty: the chart creates a key once and keeps it
 ```
 
-The node agents sign every image they push with an HMAC over the repository, Kybernate's annotations and every file, with a key from a Secret. Before a fetch they check the signature; an image without a valid one is not fetched, and the node builds its own. Clusters that share images need the same key: create a Secret with the key `key`, at least 32 bytes, in each cluster and name it in `secretName`. Images pushed before signing was turned on are built once more.
+The node agents sign every image they push with an HMAC over the repository, the tag, Kybernate's annotations and every file, with a key from a Secret. Before a fetch they check the signature; an image without a valid one is not fetched, and the node builds its own. Clusters that share images need the same key: create a Secret with the key `key`, at least 32 bytes, in each cluster and name it in `secretName`. An image is valid only under the tag it was signed for, which holds the template and the profile, so nobody can pass off an old image as the current one. Images pushed before signing was turned on, or signed by Kybernate 0.12 or older, whose signatures did not cover the tag, are built once more.
 
 When the current template of a model is ready on a node, the gateway deletes the images of older templates from the registry. When a model is deleted, the gateway deletes all its images. Both need a registry that allows deletes. Images of models deleted while the gateway was not running stay; a retention policy of the registry removes them.
 
