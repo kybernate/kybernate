@@ -9,19 +9,28 @@ import (
 // writes its image.
 type ModelBuild struct {
 	// InputTokens are the approximate prompt lengths of the warm-up requests.
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:Minimum=1
+	// +kubebuilder:validation:items:Maximum=1048576
 	// +optional
 	// +listType=atomic
 	InputTokens []int32 `json:"inputTokens,omitempty"`
 	// OutputTokens is the number of tokens generated per warm-up request.
 	// +kubebuilder:default=64
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1048576
 	// +optional
 	OutputTokens int32 `json:"outputTokens,omitempty"`
 	// Requests is the number of warm-up requests per prompt length.
 	// +kubebuilder:default=16
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=10000
 	// +optional
 	Requests int32 `json:"requests,omitempty"`
 	// Concurrency is the number of warm-up requests at the same time.
 	// +kubebuilder:default=8
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1024
 	// +optional
 	Concurrency int32 `json:"concurrency,omitempty"`
 	// Disabled skips the warm-up, for servers without the OpenAI chat API.

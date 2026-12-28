@@ -103,6 +103,8 @@ spec:
                     description: Concurrency is the number of warm-up requests at
                       the same time.
                     format: int32
+                    maximum: 1024
+                    minimum: 0
                     type: integer
                   disabled:
                     description: |-
@@ -114,7 +116,10 @@ spec:
                       the warm-up requests.
                     items:
                       format: int32
+                      maximum: 1048576
+                      minimum: 1
                       type: integer
+                    maxItems: 32
                     type: array
                     x-kubernetes-list-type: atomic
                   outputTokens:
@@ -122,12 +127,16 @@ spec:
                     description: OutputTokens is the number of tokens generated per
                       warm-up request.
                     format: int32
+                    maximum: 1048576
+                    minimum: 0
                     type: integer
                   requests:
                     default: 16
                     description: Requests is the number of warm-up requests per prompt
                       length.
                     format: int32
+                    maximum: 10000
+                    minimum: 0
                     type: integer
                 type: object
               idleAfter:
