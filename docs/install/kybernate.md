@@ -10,6 +10,18 @@ Kybernate is installed into the cluster with a single Helm chart. The chart is p
 
 The chart and all images share one version. Without `--version`, Helm installs the latest release.
 
+### Verify the signatures
+
+The images and the chart are signed with [cosign](https://docs.sigstore.dev/cosign/) by the workflow that builds them, from version 0.13.0 on. To check that they come from this repository:
+
+```bash
+for artifact in node-agent charts/kybernate; do
+  cosign verify "ghcr.io/kybernate/$artifact:<version>" \
+    --certificate-identity-regexp '^https://github\.com/kybernate/kybernate/\.github/workflows/ci\.yaml@refs/(heads/main|tags/v.+)$' \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com
+done
+```
+
 ## Requirements
 
 The cluster is set up with one of the [installation guides](README.md). In particular, on every GPU node:
@@ -752,14 +764,16 @@ A fetch writes into `.fetch` below the image directory first and moves the image
 
 ### Signed images
 
-Whoever may push to the registry could put an image there that nodes of a profile fetch. With signing, nodes fetch only images that a node agent of the cluster pushed:
+Whoever may push to the registry could put an image there that nodes of a profile fetch. Therefore nodes fetch only images that a node agent of the cluster pushed and signed. This is on as soon as a registry is set:
 
 ```yaml
 registry:
   signing:
-    enabled: true
-    secretName: ""      # empty: the chart creates a key once and keeps it
+    enabled: true       # the default
+    secretName: ""      # empty: a job creates a key once
 ```
+
+Without `secretName`, a job of the chart creates the Secret `<release>-image-signing` before the node agents start, if it does not exist yet. It runs as a Helm hook of installations and upgrades, and also with tools that only render the chart. Later runs keep the key, and so does an uninstallation. If you skip hooks, create the Secret yourself.
 
 The node agents sign every image they push with an HMAC over the repository, the tag, Kybernate's annotations and every file, with a key from a Secret. Before a fetch they check the signature; an image without a valid one is not fetched, and the node builds its own. Clusters that share images need the same key: create a Secret with the key `key`, at least 32 bytes, in each cluster and name it in `secretName`. An image is valid only under the tag it was signed for, which holds the template and the profile, so nobody can pass off an old image as the current one. Images pushed before signing was turned on, or signed by Kybernate 0.12 or older, whose signatures did not cover the tag, are built once more.
 
@@ -809,7 +823,6 @@ The defaults keep a simple setup simple. Clusters shared by several teams can na
 | `rbac.strict: true` | Admission policies narrow Kybernate's own components: a node agent changes only the `GPUNode` of its node and the `GPUWorkloads` on it, the gateway creates only pods of `Models`, and only both set `spec.fetchImages` and `spec.cachedImages` of a `GPUNode`. The node of an agent comes from its service account token, which names it from Kubernetes 1.32 on. |
 | `rbac.aggregateToDefaultRoles: false` | `kybernate-viewer` and `kybernate-editor` are no longer part of the built-in `view` and `edit`; grant them one by one. |
 | `gateway.shortNames.namespaces`, `gateway.requireAPIKeys`, `gateway.networkPolicy` | See [Names and API keys](#names-and-api-keys) and [NetworkPolicies](#networkpolicies). |
-| `registry.signing.enabled: true` | See [Signed images](#signed-images). |
 
 Ephemeral containers, for example from `kubectl debug`, may not set `NVIDIA_VISIBLE_DEVICES` in the namespaces the admission policy covers. Variables that a pod takes from a ConfigMap or Secret through `envFrom` are not checked, because the policy cannot see them. With `deviceListStrategy: cdi` they reach no GPU anyway, as long as the NVIDIA runtime is not containerd's default.
 

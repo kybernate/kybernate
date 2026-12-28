@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/go-logr/logr"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
@@ -24,12 +25,28 @@ func main() {
 	c.RegisterFlags(flag.CommandLine)
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	installShim := flag.String("install-shim", "", "copy Kybernate's containerd shim and kybernate-launch from the image into this directory and exit")
+	signingKey := flag.String("create-signing-key", "", "create the Secret with the key for image signatures, given as namespace/name, unless it exists, and exit")
 	flag.Parse()
 
 	if *installShim != "" {
 		if err := nodeagent.InstallShim(*installShim); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
+		}
+		return
+	}
+	if *signingKey != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		created, err := nodeagent.CreateSigningKey(ctx, *signingKey)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1) //nolint:gocritic // the context ends with the process
+		}
+		if created {
+			fmt.Println("created the key for image signatures in the Secret", *signingKey)
+		} else {
+			fmt.Println("the Secret", *signingKey, "exists, keeping its key")
 		}
 		return
 	}
