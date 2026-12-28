@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -74,6 +75,43 @@ func (NVML) Collect() (Node, error) {
 		}
 	}
 	return node, nil
+}
+
+// Processes returns the GPUs every process of the node uses, by PID in the
+// PID namespace of the caller, whether it uses them through CUDA or a
+// graphics API.
+func (NVML) Processes() (map[int][]string, error) {
+	if ret := nvml.Init(); ret != nvml.SUCCESS {
+		return nil, fmt.Errorf("initialising NVML: %s", nvml.ErrorString(ret))
+	}
+	defer func() { _ = nvml.Shutdown() }()
+	count, ret := nvml.DeviceGetCount()
+	if ret != nvml.SUCCESS {
+		return nil, fmt.Errorf("counting GPUs: %s", nvml.ErrorString(ret))
+	}
+	out := map[int][]string{}
+	for i := range count {
+		device, ret := nvml.DeviceGetHandleByIndex(i)
+		if ret != nvml.SUCCESS {
+			return nil, fmt.Errorf("opening GPU %d: %s", i, nvml.ErrorString(ret))
+		}
+		uuid, ret := device.GetUUID()
+		if ret != nvml.SUCCESS {
+			return nil, fmt.Errorf("reading the UUID of GPU %d: %s", i, nvml.ErrorString(ret))
+		}
+		compute, ret := device.GetComputeRunningProcesses()
+		if ret != nvml.SUCCESS {
+			return nil, fmt.Errorf("listing the processes of GPU %s: %s", uuid, nvml.ErrorString(ret))
+		}
+		// Not every GPU has graphics processes to list.
+		graphics, _ := device.GetGraphicsRunningProcesses()
+		for _, p := range append(compute, graphics...) {
+			if !slices.Contains(out[int(p.Pid)], uuid) {
+				out[int(p.Pid)] = append(out[int(p.Pid)], uuid)
+			}
+		}
+	}
+	return out, nil
 }
 
 func readGPU(index int, device nvml.Device) (GPU, error) {

@@ -29,7 +29,7 @@ The cluster is set up with one of the [installation guides](README.md). In parti
 | CRD `gpunodes.kybernate.io` | One cluster-wide `GPUNode` per GPU node with the inventory in its status and the reservations in its spec. The chart upgrades it with every release and keeps it on uninstall. |
 | DaemonSet `kybernate-node-agent` | Reads the GPUs of its node through NVML and the GPU allocations through the kubelet, publishes both as `GPUNode`, and offers the GPUs to the kubelet as `nvidia.com/gpu` without the reserved ones |
 | ServiceAccount and ClusterRole for the node agent | Read nodes, watch pods, write `gpunodes`, `gpuworkloads` and their status |
-| ClusterRoles `kybernate-viewer`, `kybernate-editor` and `kybernate-admin` | Read `GPUNode`, `GPUWorkload` and `Model` resources; or also change reservations, suspend or resume workloads, manage models and trigger their actions; or also delete GPUNodes and workloads and read the RuntimeClass and the admission policy. They are added to the built-in roles `view`, `edit` and `admin`. |
+| ClusterRoles `kybernate-viewer`, `kybernate-editor` and `kybernate-admin` | Read `GPUNode`, `GPUWorkload` and `Model` resources; or also change reservations, suspend or resume workloads, manage models and trigger their actions; or also delete GPUNodes and workloads and read the RuntimeClass and the admission policy. None of them may write a status, on which the node agents act. They are added to the built-in roles `view`, `edit` and `admin`. |
 | ValidatingAdmissionPolicy `<release>-gpu-access` | Rejects pods that bypass the device plugin, see [How reservations are enforced](#4-how-reservations-are-enforced), and checks the requests of Kybernate workloads |
 | CRD `gpuworkloads.kybernate.io` | One `GPUWorkload` per Kybernate pod, to suspend and resume it, see [Run workloads on the Kybernate pool](#5-run-workloads-on-the-kybernate-pool) |
 | RuntimeClass `kybernate` | Pods with it get GPUs of the Kybernate pool. Its handler is Kybernate's shim, or containerd's `runc` without the disk tier. |
@@ -321,6 +321,16 @@ The device plugin of `kybernate.io/gpu` sets the container annotation `kybernate
 
   Between GPUs with PCIe peer-to-peer access or NVLink, NCCL and the custom all-reduce of vLLM share GPU memory through CUDA IPC. The CUDA driver checkpoints that only in processes that `cuda-checkpoint --launch-job` started. The node agent therefore starts every container with two or more GPUs that way: it mounts `cuda-checkpoint` and `kybernate-launch` from the host and puts them in front of the container's command. `kybernate-launch` copies the job file to `/dev/shm`, because the default AppArmor profile of containerd forbids the processes of a container to open it where `cuda-checkpoint` created it, and then starts the command. The pod annotation `kybernate.io/launch-job: "false"` turns this off, `"true"` turns it on for containers with one GPU. The image needs a glibc-based userland for `cuda-checkpoint`. A suspend of ranks with peer-to-peer access that were not started that way is refused, because it would break the workload. With `NCCL_P2P_DISABLE=1` in the container it goes ahead: the ranks then exchange data through host shared memory, which costs throughput.
 - The node agent checkpoints through the checkpoint API of the CUDA driver. If the driver does not offer it, the agent runs `cuda-checkpoint` for every step instead, which takes noticeably longer. Every step that takes longer than five minutes fails (`--checkpoint-timeout` of the node agent). If the processes cannot be resumed afterwards, the workload shows `Failed`; delete the pod.
+- Only processes that use a GPU through CUDA can be suspended. If the driver still lists another process of the pod on its GPUs, for example one that renders with Vulkan, the suspend is refused and the workload keeps running.
+
+### When a GPU is free
+
+A GPU goes to the next workload only when the processes of the last one prove that they left it: they ended, or the driver reports each of them as checkpointed.
+
+- A workload that failed on its way back to the GPUs keeps them until its pod is deleted.
+- A pod deleted by force, or while its node was out of reach, keeps its GPUs until its processes have ended.
+- After the node agent restarted, it asks the driver about every running workload before it leases a GPU. New containers that need GPUs wait a moment and start with the next try of the kubelet. A suspend, a resume or a move to or from disk that the restart interrupted is completed or undone.
+- A process that starts to use a GPU in a suspended workload is suspended as well. If that is not possible, the workload shows `Failed`.
 
 ## 6. The disk tier
 
@@ -338,6 +348,7 @@ nodeAgent:
     disk:
       imageDir: /var/lib/kybernate/images
       diskBudget: 1Ti        # optional, or a share of the file system such as 80%
+      namespaceDiskBudget: 200Gi  # optional, the same per namespace
     ramBudget: 200Gi         # optional, or a share of the host memory such as 50%
 ```
 
@@ -469,10 +480,12 @@ spec:
 
 - `nodeAgent.leases.ramBudget` limits the host memory of suspended workloads on a node. A suspend that would exceed it first writes the workloads that have been suspended longest to disk and sets their `spec.state` to `Disk`. Without the disk tier, it is refused.
 - `nodeAgent.leases.disk.diskBudget` limits the size of all images on a node. Writing a workload that would exceed it is refused; the workload stays suspended.
-- Both take a quantity such as `200Gi` or a share such as `50%`: of the node's host memory for `ramBudget`, of the file system of `imageDir` for `diskBudget`. With nodes of different sizes, a share fits all of them. The node agent computes it when it starts.
+- `nodeAgent.leases.disk.namespaceDiskBudget` limits the images of each namespace on a node in the same way, so that one namespace cannot take the whole budget.
+- They take a quantity such as `200Gi` or a share such as `50%`: of the node's host memory for `ramBudget`, of the file system of `imageDir` for the disk budgets. With nodes of different sizes, a share fits all of them. The node agent computes it when it starts.
 
 ### Limitations
 
+- Images belong to their namespace. If it is deleted and created again, the images of the old one are not restored in the new one, and go.
 - Images belong to their node. A pod restores only from an image on its own node, on GPUs of the same model, with the same driver.
 - Restarting the shim of a container on disk loses it: upgrade Kybernate while no workload is on disk. Running containers keep the shim they were started with.
 - CRIU must support everything the processes use. Containers with io_uring, for example, cannot be written to disk; disable it in the workload or block it with a seccomp profile.
@@ -763,7 +776,7 @@ Every pod with Kybernate's runtime class can be moved to a new pod, on the same 
    kubectl -n ml get gpuworkload trainer-0 -o jsonpath='{.status.phase} {.status.export}'
    ```
 
-   The workload is suspended and written to disk (`Parking`), then pushed to `<repository>/workloads/<namespace>/<pod>:<uid>` (`Exporting`), and is `Exported`. The node agent records the export in the Lease `kybernate-migration-<pod>` of the namespace.
+   The workload is suspended and written to disk (`Parking`), then pushed to `<repository>/workloads/<namespace>/<pod>` (`Exporting`), every export under its own tag, and is `Exported`. The node agent records the export in the Lease `kybernate-migration-<pod>` of the namespace.
 
 2. Create the new pod with the annotation `kybernate.io/migrate-from: trainer-0`. It must have the same containers and the same GPU requests. Its node agent takes the Lease, fetches the workload, checks it and restores it. Until the workload is fetched, the container fails to start and the kubelet tries again. The new GPUWorkload shows `status.migratedFrom`, and the artifact is deleted from the registry once the workload runs.
 
@@ -773,7 +786,12 @@ For a StatefulSet, put `kybernate.io/migrate-from: self` into the pod template. 
 
 **Fencing.** Exactly one pod continues an exported workload: whoever takes the Lease first. Until another pod has taken it, the old pod can go back to `Running`; it takes the Lease itself, and the export is dropped. Once another pod has taken it, the old pod stays `Exported`, `status.export.takenBy` names the new pod, and every further state change is refused. A third pod that asks for the same workload does not start.
 
-The Lease belongs to the new pod and goes with it. To move the workload again, export it from the new pod.
+If the new pod is deleted before the workload ran in it, nothing is lost: the export stays, and another pod, or the old one, can take it over. From the moment the workload runs in the new pod, the export is used up:
+
+- The old pod never runs again, also after the new one is gone. Delete it.
+- If a container of the new pod restarts, it starts fresh like in any other pod. It does not go back to the state of the export, which is older than what the container did since.
+
+Kubernetes deletes the Lease when both pods are gone. Do not delete it earlier: without it, nobody can tell whether another pod continues the workload, and the old pod refuses to run. To move the workload again, export it from the new pod.
 
 ### Limitations
 

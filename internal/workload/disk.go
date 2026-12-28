@@ -15,6 +15,7 @@ import (
 
 	"github.com/containerd/nri/pkg/api"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -59,11 +60,13 @@ type Parker interface {
 
 // imageMeta describes an image for the node agent.
 type imageMeta struct {
-	Namespace string    `json:"namespace"`
-	Pod       string    `json:"pod"`
-	PodUID    types.UID `json:"podUID"`
-	Container string    `json:"container"`
-	GPUCount  int       `json:"gpuCount"`
+	Namespace string `json:"namespace"`
+	// NamespaceUID tells the namespace apart from a later one of this name.
+	NamespaceUID types.UID `json:"namespaceUID,omitempty"`
+	Pod          string    `json:"pod"`
+	PodUID       types.UID `json:"podUID"`
+	Container    string    `json:"container"`
+	GPUCount     int       `json:"gpuCount"`
 	// Visible are the GPUs the processes see, Physical the GPUs their state
 	// was on, in the same order.
 	Visible  []string  `json:"visible"`
@@ -115,6 +118,18 @@ func writeImageMeta(dir string, meta *imageMeta) error {
 	return os.WriteFile(filepath.Join(dir, imageMetaFile), b, 0o600)
 }
 
+// namespaceUID returns the UID of a namespace, or "" if it does not exist.
+func (m *Manager) namespaceUID(ctx context.Context, name string) (types.UID, error) {
+	ns := &corev1.Namespace{}
+	if err := m.Client.Get(ctx, types.NamespacedName{Name: name}, ns); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("reading the namespace %s: %w", name, err)
+	}
+	return ns.UID, nil
+}
+
 func removeImage(dir string) error {
 	var errs error
 	for _, d := range []string{dir, dir + ".work", dir + ".restore"} {
@@ -153,7 +168,7 @@ func (m *Manager) park(ctx context.Context, key podKey, cs []*container, w *v1al
 		m.setPhase(key, v1alpha1.PhaseSuspended, why)
 		return
 	}
-	pod, err := m.getPod(ctx, key.Namespace, key.Name, cs[0].PodUID)
+	pod, err := m.getPod(ctx, key.Namespace, key.Name, key.UID)
 	if err != nil {
 		m.setPhase(key, v1alpha1.PhaseSuspended, "writing to disk failed: "+err.Error())
 		return
@@ -164,7 +179,7 @@ func (m *Manager) park(ctx context.Context, key podKey, cs []*container, w *v1al
 			return
 		}
 	}
-	if err := m.checkDiskBudget(cs); err != nil {
+	if err := m.checkDiskBudget(key.Namespace, cs); err != nil {
 		m.setPhase(key, v1alpha1.PhaseSuspended, err.Error())
 		m.Log.Warn("not writing a workload to disk", "pod", key.Namespace+"/"+key.Name, "error", err)
 		return
@@ -178,6 +193,11 @@ func (m *Manager) park(ctx context.Context, key podKey, cs []*container, w *v1al
 			return
 		}
 	}
+	nsUID, err := m.namespaceUID(ctx, key.Namespace)
+	if err != nil {
+		m.setPhase(key, v1alpha1.PhaseSuspended, "writing to disk failed: "+err.Error())
+		return
+	}
 	start := m.now()
 	m.setPhase(key, v1alpha1.PhaseParking, "")
 	_ = m.writeStatus(ctx, key, cs)
@@ -185,7 +205,7 @@ func (m *Manager) park(ctx context.Context, key podKey, cs []*container, w *v1al
 	var parked []*container
 	for _, c := range cs {
 		dir := m.imageDir(key.Namespace, key.Name, c.Name)
-		if old, err := readImageMeta(dir); err == nil && old.PodUID != c.PodUID && old.Keep {
+		if old, err := readImageMeta(dir); err == nil && old.PodUID != c.Pod.UID && old.Keep {
 			m.failPark(ctx, key, cs, parked, fmt.Errorf("the image %s of an earlier pod of the same name is kept; delete it first", dir))
 			return
 		}
@@ -196,7 +216,7 @@ func (m *Manager) park(ctx context.Context, key podKey, cs []*container, w *v1al
 		profile, _ := m.profileHash()
 		m.mu.Lock()
 		meta := &imageMeta{
-			Namespace: key.Namespace, Pod: key.Name, PodUID: c.PodUID, Container: c.Name, GPUCount: c.Count,
+			Namespace: key.Namespace, NamespaceUID: nsUID, Pod: key.Name, PodUID: c.Pod.UID, Container: c.Name, GPUCount: c.Count,
 			Visible: slices.Clone(c.Visible), Physical: slices.Clone(c.Physical),
 			Keep: pod.Annotations[AnnotationKeepImage] == "true", Created: m.now().UTC(), LaunchJob: c.Job,
 			TemplateHash: pod.Labels[LabelTemplateHash], Profile: profile,
@@ -206,18 +226,34 @@ func (m *Manager) park(ctx context.Context, key podKey, cs []*container, w *v1al
 		}
 		m.mu.Unlock()
 		if err := m.Parker.Park(ctx, c.ID, dir); err != nil {
+			pids, perr := m.Procs.ContainerPIDs(c.ID)
+			if perr == nil && len(pids) == 0 {
+				// The call failed, but the processes are gone: the shim may
+				// have written them, or still be at it.
+				m.mu.Lock()
+				m.returning[key] = m.now()
+				m.mu.Unlock()
+				m.setPhase(key, v1alpha1.PhaseParking, "writing to disk failed: "+err.Error())
+				m.Log.Warn("writing a workload to disk failed, getting it back", "pod", key.String(), "error", err)
+				return
+			}
+			if rerr := removeImage(dir); rerr != nil {
+				m.Log.Warn("deleting a partial image failed", "dir", dir, "error", rerr)
+			}
 			m.failPark(ctx, key, cs, parked, err)
 			return
 		}
 		if err := writeImageMeta(dir, meta); err != nil {
-			m.Log.Warn("writing the image description failed", "dir", dir, "error", err)
+			// Nobody would find an image without it after a restart.
+			m.failPark(ctx, key, cs, append(parked, c), fmt.Errorf("writing the image description: %w", err))
+			return
 		}
 		parked = append(parked, c)
 	}
 	d := m.now().Sub(start)
 	m.setPhase(key, v1alpha1.PhaseDisk, "")
 	m.setImage(key, key.Name)
-	m.setDuration(w, "park", d)
+	m.setDuration(key, "park", d)
 	m.Log.Info("workload written to disk", "pod", key.Namespace+"/"+key.Name, "seconds", seconds(d))
 	m.changed()
 }
@@ -255,7 +291,7 @@ func (m *Manager) unpark(ctx context.Context, key podKey, cs []*container, w *v1
 	}
 	d := m.now().Sub(start)
 	m.setPhase(key, v1alpha1.PhaseSuspended, "")
-	m.setDuration(w, "restore", d)
+	m.setDuration(key, "restore", d)
 	m.Log.Info("workload read back from disk", "pod", key.Namespace+"/"+key.Name, "seconds", seconds(d))
 	return true
 }
@@ -264,17 +300,17 @@ func (m *Manager) unpark(ctx context.Context, key podKey, cs []*container, w *v1
 // pod. It leases no GPU: the container gets the devices of every pool GPU
 // of the image's chip and resumes onto free ones later. It returns false if
 // the pod does not restore from an image.
-func (m *Manager) restoreFrom(pod *corev1.Pod, c *container, adj *api.ContainerAdjustment) (bool, error) {
+func (m *Manager) restoreFrom(ctx context.Context, pod *corev1.Pod, c *container, adj *api.ContainerAdjustment) (bool, error) {
 	name := pod.Annotations[AnnotationRestoreFrom]
 	if name == "" {
 		return false, nil
 	}
-	return true, m.restoreImage(pod, c, adj, name)
+	return true, m.restoreImage(ctx, pod, c, adj, name)
 }
 
 // restoreImage prepares a new container that restores the image name of
 // its namespace on this node.
-func (m *Manager) restoreImage(pod *corev1.Pod, c *container, adj *api.ContainerAdjustment, name string) error {
+func (m *Manager) restoreImage(ctx context.Context, pod *corev1.Pod, c *container, adj *api.ContainerAdjustment, name string) error {
 	if why := m.diskReady(); why != "" {
 		return errors.New(why)
 	}
@@ -291,6 +327,17 @@ func (m *Manager) restoreImage(pod *corev1.Pod, c *container, adj *api.Container
 	}
 	if why := m.staleImage(meta); why != "" {
 		return fmt.Errorf("the image %s cannot be restored on node %s: %s", dir, m.NodeName, why)
+	}
+	if meta.NamespaceUID != "" {
+		nctx, cancel := context.WithTimeout(ctx, leaseCall)
+		uid, err := m.namespaceUID(nctx, pod.Namespace)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("checking the namespace of the image %s: %w", dir, err)
+		}
+		if uid != meta.NamespaceUID {
+			return fmt.Errorf("the image %s belongs to an earlier namespace of the name %s", dir, pod.Namespace)
+		}
 	}
 	if meta.GPUCount != c.Count {
 		return fmt.Errorf("the image %s holds %d GPUs, the container requests %d", dir, meta.GPUCount, c.Count)
@@ -342,7 +389,7 @@ func (m *Manager) deleteImage(c *container) {
 	}
 	dir := m.imageDir(c.Pod.Namespace, c.Pod.Name, c.Name)
 	meta, err := readImageMeta(dir)
-	if err != nil || meta.PodUID != c.PodUID || meta.Keep {
+	if err != nil || meta.PodUID != c.Pod.UID || meta.Keep {
 		return
 	}
 	if err := removeImage(dir); err != nil {
@@ -425,14 +472,33 @@ func dirSize(dir string) int64 {
 
 // checkDiskBudget refuses to write a workload whose memory would not fit
 // into the disk budget next to the images already there.
-func (m *Manager) checkDiskBudget(cs []*container) error {
+func (m *Manager) checkDiskBudget(namespace string, cs []*container) error {
+	if m.DiskBudget <= 0 && m.NamespaceDiskBudget <= 0 {
+		return nil
+	}
+	need := m.memoryOf(cs)
+	if err := m.checkNamespaceBudget(namespace, need); err != nil {
+		return err
+	}
 	if m.DiskBudget <= 0 {
 		return nil
 	}
 	used := dirSize(m.ImageDir)
-	need := m.memoryOf(cs)
 	if used+need > m.DiskBudget {
 		return fmt.Errorf("the disk budget of %s is exhausted: images use %s, the workload needs about %s", bytes(m.DiskBudget), bytes(used), bytes(need))
+	}
+	return nil
+}
+
+// checkNamespaceBudget refuses an image of need bytes that does not fit into
+// the budget of its namespace.
+func (m *Manager) checkNamespaceBudget(namespace string, need int64) error {
+	if m.NamespaceDiskBudget <= 0 {
+		return nil
+	}
+	if used := dirSize(filepath.Join(m.ImageDir, namespace)); used+need > m.NamespaceDiskBudget {
+		return fmt.Errorf("the disk budget of %s for the namespace %s is exhausted: its images use %s, this one needs about %s",
+			bytes(m.NamespaceDiskBudget), namespace, bytes(used), bytes(need))
 	}
 	return nil
 }
@@ -450,19 +516,26 @@ func (m *Manager) memoryOf(cs []*container) int64 {
 		if err != nil {
 			continue
 		}
+		// Processes of a container share the same files and /dev/shm, so the
+		// largest share stands for all.
+		var shared int64
 		for _, pid := range pids {
-			if rss, err := mem.ResidentBytes(pid); err == nil {
-				n += rss
+			private, common, err := mem.ResidentBytes(pid)
+			if err != nil {
+				continue
 			}
+			n += private
+			shared = max(shared, common)
 		}
+		n += shared
 	}
 	return n
 }
 
-// MemoryReader reads the resident memory of a process. checkpoint.Procfs
-// implements it.
+// MemoryReader reads the resident memory of a process, its own and what it
+// may share with others. checkpoint.Procfs implements it.
 type MemoryReader interface {
-	ResidentBytes(pid int) (int64, error)
+	ResidentBytes(pid int) (private, shared int64, err error)
 }
 
 // ConnectionReader lists the connections of a process from outside its pod.
@@ -492,7 +565,10 @@ func (m *Manager) externalConnections(ctx context.Context, cs []*container) []st
 			if err != nil || len(pids) == 0 {
 				continue
 			}
-			conns, _ := r.ExternalConnections(pids[0])
+			conns, err := r.ExternalConnections(pids[0])
+			if err != nil {
+				conns = append(conns, "unknown: "+err.Error())
+			}
 			open = append(open, conns...)
 		}
 		if len(open) == 0 || !m.now().Before(deadline) || ctx.Err() != nil {
@@ -556,7 +632,7 @@ func (m *Manager) longestSuspended(skip podKey) (*podKey, []*container) {
 	var best *podKey
 	var at time.Time
 	for k, t := range m.suspended {
-		if k == skip || m.phases[k] != v1alpha1.PhaseSuspended {
+		if k == skip || m.phases[k] != v1alpha1.PhaseSuspended || m.orphan(k) {
 			continue
 		}
 		if best == nil || t.Before(at) {
@@ -576,12 +652,23 @@ func (m *Manager) longestSuspended(skip podKey) (*podKey, []*container) {
 	return best, cs
 }
 
+// orphan reports whether a pod is deleted while its containers still run.
+// Callers hold m.mu.
+func (m *Manager) orphan(key podKey) bool {
+	for _, c := range m.containers {
+		if c.Pod == key && c.Orphan {
+			return true
+		}
+	}
+	return false
+}
+
 // SuspendedMemory is the host memory held by suspended workloads.
 func (m *Manager) SuspendedMemory() int64 {
 	m.mu.Lock()
 	var cs []*container
 	for _, c := range m.containers {
-		if m.phases[c.Pod] == v1alpha1.PhaseSuspended {
+		if p := m.phases[c.Pod]; p == v1alpha1.PhaseSuspended || p == v1alpha1.PhaseWaiting {
 			cs = append(cs, c)
 		}
 	}

@@ -244,6 +244,10 @@ func (m *Manager) fetch(ctx context.Context, ref, namespace, name string, adjust
 	if err := m.checkFetchBudget(); err != nil {
 		return fail(err)
 	}
+	nsUID, err := m.namespaceUID(ctx, namespace)
+	if err != nil {
+		return fail(err)
+	}
 	stage := filepath.Join(m.ImageDir, fetchDir, namespace, name)
 	_ = os.RemoveAll(stage)
 	defer func() { _ = os.RemoveAll(stage) }()
@@ -254,6 +258,9 @@ func (m *Manager) fetch(ctx context.Context, ref, namespace, name string, adjust
 	res, err := m.Registry.Pull(ctx, ref, stage, func(a map[string]string, size int64) error {
 		if p := a[registry.AnnotationProfile]; p != hash {
 			return fmt.Errorf("the image was written on a node with the profile %q, this node has %q", p, hash)
+		}
+		if err := m.checkNamespaceBudget(namespace, size); err != nil {
+			return err
 		}
 		if err := m.reserveDisk(size); err != nil {
 			return err
@@ -275,6 +282,7 @@ func (m *Manager) fetch(ctx context.Context, ref, namespace, name string, adjust
 		if err != nil {
 			return fail(fmt.Errorf("%w: %w", err, registry.ErrCorrupt))
 		}
+		meta.NamespaceUID = nsUID
 		meta.Namespace, meta.Pod, meta.Container = namespace, name, filepath.Base(dir)
 		meta.Keep, meta.Created, meta.Profile = true, m.now().UTC(), hash
 		meta.Registry = &imageRegistry{Reference: ref, Digest: res.Digest, Fetched: true}

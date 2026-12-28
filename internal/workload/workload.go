@@ -86,6 +86,9 @@ type Manager struct {
 	Leases  *lease.Manager
 	Tool    Checkpointer
 	Procs   ProcessFinder
+	// GPUUsers, if set, lists the GPUs every process of the node uses, by
+	// PID, as the driver reports them, whatever API the process uses.
+	GPUUsers func() (map[int][]string, error)
 	// LaunchJob is the host path of cuda-checkpoint. If set, containers with
 	// two or more GPUs are launched through it as a job, see AnnotationLaunchJob.
 	LaunchJob string
@@ -103,6 +106,9 @@ type Manager struct {
 	ShimHandler string
 	// DiskBudget limits the size of all images in bytes; 0 means no limit.
 	DiskBudget int64
+	// NamespaceDiskBudget limits the size of the images of each namespace in
+	// bytes; 0 means no limit.
+	NamespaceDiskBudget int64
 	// RAMBudget limits the host memory of suspended workloads in bytes; 0
 	// means no limit. A suspend that would exceed it first writes the
 	// longest-suspended workloads to disk, if the disk tier is on.
@@ -138,16 +144,22 @@ type Manager struct {
 	exports    map[podKey]*v1alpha1.WorkloadExport // nil clears the export in the status
 	exporting  map[podKey]bool
 	migrated   map[podKey]migration
+	returning  map[podKey]time.Time // interrupted moves to or from disk
+	synced     bool                 // containerd has listed the containers
 	kick       chan struct{}
 	nri        atomic.Pointer[nriState]
 }
 
-type podKey struct{ Namespace, Name string }
+// podKey identifies a pod. The UID tells apart pods of the same name: one
+// deleted by force can still run while its successor starts.
+type podKey struct {
+	Namespace, Name string
+	UID             types.UID
+}
 
 // container is the lease state of one container with GPUs.
 type container struct {
 	Pod       podKey
-	PodUID    types.UID
 	Name      string
 	ID        string
 	Isolation v1alpha1.Isolation
@@ -163,6 +175,11 @@ type container struct {
 	// Shim reports that the container runs with Kybernate's containerd shim,
 	// which the disk tier needs.
 	Shim bool
+	// Unverified reports that the container ran before the agent started and
+	// that its GPUs are not known yet, see recoverPod.
+	Unverified bool
+	// Orphan reports that the pod is deleted while the container still runs.
+	Orphan bool
 }
 
 func (m *Manager) init() {
@@ -179,6 +196,7 @@ func (m *Manager) init() {
 		m.exports = map[podKey]*v1alpha1.WorkloadExport{}
 		m.exporting = map[podKey]bool{}
 		m.migrated = map[podKey]migration{}
+		m.returning = map[podKey]time.Time{}
 		m.kick = make(chan struct{}, 1)
 	}
 }
@@ -247,8 +265,14 @@ func (m *Manager) gpuRequest(pod *corev1.Pod, containerName string) (int, v1alph
 // lease takes GPUs for a new container and returns the GPUs it sees, leased
 // ones first.
 func (m *Manager) lease(c *container) error {
-	h := lease.Holder{Namespace: c.Pod.Namespace, Pod: c.Pod.Name, Container: c.Name, ContainerID: c.ID}
-	leased, err := m.Leases.Acquire(h, c.Count, nil, nil)
+	m.mu.Lock()
+	wait := m.unverified()
+	m.mu.Unlock()
+	if wait {
+		m.Kick()
+		return errUnverified
+	}
+	leased, err := m.Leases.Acquire(m.holder(c), c.Count, nil, nil)
 	if err != nil {
 		return err
 	}

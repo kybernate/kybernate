@@ -106,32 +106,39 @@ func Run(ctx context.Context, log *slog.Logger, c Config) error {
 		if err != nil {
 			return fmt.Errorf("--ram-budget: %w", err)
 		}
-		diskBudget, err := parseBudget(c.DiskBudget, func() (int64, error) {
+		diskCapacity := func() (int64, error) {
 			capacity, _, err := workload.DiskSpace(c.ImageDir)
 			return capacity, err
-		})
+		}
+		diskBudget, err := parseBudget(c.DiskBudget, diskCapacity)
 		if err != nil {
 			return fmt.Errorf("--disk-budget: %w", err)
+		}
+		namespaceBudget, err := parseBudget(c.NamespaceDiskBudget, diskCapacity)
+		if err != nil {
+			return fmt.Errorf("--disk-budget-per-namespace: %w", err)
 		}
 		leases := lease.NewManager()
 		leases.OnChange = a.Trigger
 		workloads = &workload.Manager{
-			Client:       kc,
-			NodeName:     nodeName,
-			Pods:         podCache,
-			RuntimeClass: c.RuntimeClass,
-			ResourceName: c.LeaseResource,
-			CDIKind:      c.CDIKind,
-			Leases:       leases,
-			Tool:         checkpointer(log, c),
-			LaunchJob:    launchJobPath(c),
-			Launcher:     hostLauncherPath(c.HostLauncher),
-			RAMBudget:    ramBudget,
-			DiskBudget:   diskBudget,
-			MemInfo:      memInfo,
-			Procs:        checkpoint.Procfs{Root: c.ProcRoot},
-			Log:          log,
-			OnChange:     a.Trigger,
+			Client:              kc,
+			NodeName:            nodeName,
+			Pods:                podCache,
+			RuntimeClass:        c.RuntimeClass,
+			ResourceName:        c.LeaseResource,
+			CDIKind:             c.CDIKind,
+			Leases:              leases,
+			Tool:                checkpointer(log, c),
+			LaunchJob:           launchJobPath(c),
+			Launcher:            hostLauncherPath(c.HostLauncher),
+			RAMBudget:           ramBudget,
+			DiskBudget:          diskBudget,
+			NamespaceDiskBudget: namespaceBudget,
+			MemInfo:             memInfo,
+			Procs:               checkpoint.Procfs{Root: c.ProcRoot},
+			GPUUsers:            inventory.NVML{}.Processes,
+			Log:                 log,
+			OnChange:            a.Trigger,
 		}
 		slots = deviceplugin.New(log)
 		slots.Dir = c.DevicePluginDir

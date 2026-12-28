@@ -128,6 +128,9 @@ nodeAgent:
       # Limit for the size of all images on a node, for example 1Ti, or a
       # share of the file system of imageDir such as 80%.
       diskBudget: ""
+      # Limit for the size of the images of each namespace on a node, in the
+      # same form, so that one namespace cannot take the whole budget.
+      namespaceDiskBudget: ""
     # The annotation kybernate.io/isolation: migratable shows a container
     # every GPU of the pool. With requireNamespaceLabel, an admission
     # policy allows it only in namespaces labelled kybernate.io/migratable=true.

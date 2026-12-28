@@ -96,6 +96,9 @@ spec:
             {{- with .disk.diskBudget }}
             - --disk-budget={{ . }}
             {{- end }}
+            {{- with .disk.namespaceDiskBudget }}
+            - --disk-budget-per-namespace={{ . }}
+            {{- end }}
             {{- include "kybernate.registry.args" $ | nindent 12 }}
             {{- if include "kybernate.signing.secret" $ }}
             - --registry-signing-key=/etc/kybernate/signing/key

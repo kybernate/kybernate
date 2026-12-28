@@ -49,7 +49,7 @@ type memProcs struct {
 	rss int64
 }
 
-func (p memProcs) ResidentBytes(int) (int64, error) { return p.rss, nil }
+func (p memProcs) ResidentBytes(int) (int64, int64, error) { return p.rss, 0, nil }
 
 func diskEnv(t *testing.T, gpus ...string) (*env, *fakeParker) {
 	e := newEnv(t, gpus...)

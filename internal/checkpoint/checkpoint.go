@@ -267,26 +267,33 @@ func (p Procfs) InCheckpointJob(pid int) (bool, error) {
 	return false, nil
 }
 
-// ResidentBytes returns the resident memory of a process.
-func (p Procfs) ResidentBytes(pid int) (int64, error) {
+// ResidentBytes returns the resident memory of a process: its own, and the
+// files and shared memory it maps, which other processes may map as well.
+func (p Procfs) ResidentBytes(pid int) (private, shared int64, err error) {
 	root := p.Root
 	if root == "" {
 		root = "/proc"
 	}
 	raw, err := os.ReadFile(filepath.Join(root, strconv.Itoa(pid), "status"))
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
-		if v, ok := strings.CutPrefix(line, "VmRSS:"); ok {
-			kb, err := strconv.ParseInt(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v), "kB")), 10, 64)
-			if err != nil {
-				return 0, fmt.Errorf("reading the memory of process %d: %w", pid, err)
-			}
-			return kb << 10, nil
+		name, v, _ := strings.Cut(line, ":")
+		if name != "RssAnon" && name != "RssFile" && name != "RssShmem" {
+			continue
+		}
+		kb, err := strconv.ParseInt(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v), "kB")), 10, 64)
+		if err != nil {
+			return 0, 0, fmt.Errorf("reading the memory of process %d: %w", pid, err)
+		}
+		if name == "RssAnon" {
+			private += kb << 10
+		} else {
+			shared += kb << 10
 		}
 	}
-	return 0, nil
+	return private, shared, nil
 }
 
 // maxConnections bounds the result of ExternalConnections. A container can
