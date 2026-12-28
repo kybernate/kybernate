@@ -75,7 +75,6 @@ import "C"
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -92,11 +91,13 @@ import (
 type Driver struct {
 	// LockTimeout is how long a lock waits for running CUDA work.
 	LockTimeout time.Duration
-	// Timeout bounds every call. A call that does not return in time fails;
-	// the driver call itself cannot be interrupted and keeps running.
+	// Timeout bounds every call. The driver call itself cannot be
+	// interrupted: one that does not return in time fails with
+	// ErrStateUnknown and keeps running. Until it returns, no other call is
+	// started; actions fail with ErrBusy and State with ErrStateUnknown.
 	Timeout time.Duration
 
-	mu sync.Mutex
+	calls serial
 }
 
 var (
@@ -129,49 +130,40 @@ func cudaError(rc C.int) error {
 	return fmt.Errorf("CUDA error %d", int(rc))
 }
 
-// call runs fn under the lock and gives up when ctx or the timeout ends.
-func (d *Driver) call(ctx context.Context, what string, fn func() C.int) error {
+// call runs a driver call for a process, see serial.do. fn must not use memory
+// that is freed when call returns.
+func (d *Driver) call(ctx context.Context, pid int, what string, fn func() C.int) error {
 	timeout := d.Timeout
 	if timeout == 0 {
 		timeout = DefaultTimeout
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	done := make(chan C.int, 1)
-	go func() {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		done <- fn()
-	}()
-	select {
-	case rc := <-done:
-		if rc != 0 {
-			return fmt.Errorf("%s: %w", what, cudaError(rc))
+	return d.calls.do(ctx, timeout, pid, fmt.Sprintf("%s process %d", what, pid), func() error {
+		if rc := fn(); rc != 0 {
+			return cudaError(rc)
 		}
 		return nil
-	case <-ctx.Done():
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("%s did not finish within %s", what, timeout)
-		}
-		return ctx.Err()
-	}
+	})
 }
 
 var driverStates = map[C.int]string{0: StateRunning, 1: StateLocked, 2: StateCheckpointed, 3: StateFailed}
 
-// State implements the CUDA state query. It fails for processes that do not
-// use CUDA.
+// State returns the CUDA state of a process. It fails for processes that do
+// not use CUDA, and with ErrStateUnknown if the driver could not be asked.
 func (d *Driver) State(ctx context.Context, pid int) (string, error) {
-	var st C.int
-	if err := d.call(ctx, fmt.Sprintf("state of process %d", pid), func() C.int {
-		return C.kyb_get_state(C.int(pid), &st)
+	st := make(chan C.int, 1)
+	if err := d.call(ctx, pid, "reading the state of", func() C.int {
+		var v C.int
+		rc := C.kyb_get_state(C.int(pid), &v)
+		st <- v
+		return rc
 	}); err != nil {
-		return "", err
+		return "", stateError(err)
 	}
-	if s, ok := driverStates[st]; ok {
+	v := <-st
+	if s, ok := driverStates[v]; ok {
 		return s, nil
 	}
-	return "", fmt.Errorf("process %d has unknown CUDA state %d", pid, int(st))
+	return "", fmt.Errorf("process %d has the CUDA state %d: %w", pid, int(v), ErrStateUnknown)
 }
 
 // Lock blocks further CUDA calls of the process and waits for running work.
@@ -180,14 +172,14 @@ func (d *Driver) Lock(ctx context.Context, pid int) error {
 	if timeout == 0 {
 		timeout = 30 * time.Second
 	}
-	return d.call(ctx, fmt.Sprintf("locking process %d", pid), func() C.int {
+	return d.call(ctx, pid, "locking", func() C.int {
 		return C.kyb_lock_process(C.int(pid), C.uint(timeout.Milliseconds()))
 	})
 }
 
 // Checkpoint moves the GPU memory of a locked process into host memory.
 func (d *Driver) Checkpoint(ctx context.Context, pid int) error {
-	return d.call(ctx, fmt.Sprintf("checkpointing process %d", pid), func() C.int {
+	return d.call(ctx, pid, "checkpointing", func() C.int {
 		return C.kyb_checkpoint_process(C.int(pid))
 	})
 }
@@ -199,9 +191,13 @@ func (d *Driver) Restore(ctx context.Context, pid int, deviceMap map[string]stri
 	if err != nil {
 		return err
 	}
-	var arr *C.kyb_gpu_pair
-	if len(pairs) > 0 {
-		arr = (*C.kyb_gpu_pair)(C.calloc(C.size_t(len(pairs)), C.size_t(unsafe.Sizeof(C.kyb_gpu_pair{}))))
+	return d.call(ctx, pid, "restoring", func() C.int {
+		if len(pairs) == 0 {
+			return C.kyb_restore_process(C.int(pid), nil, 0)
+		}
+		// Allocated and freed here, not by the caller, who may have given up
+		// waiting while the driver still reads the pairs.
+		arr := (*C.kyb_gpu_pair)(C.calloc(C.size_t(len(pairs)), C.size_t(unsafe.Sizeof(C.kyb_gpu_pair{}))))
 		defer C.free(unsafe.Pointer(arr))
 		s := unsafe.Slice(arr, len(pairs))
 		for i, p := range pairs {
@@ -210,15 +206,13 @@ func (d *Driver) Restore(ctx context.Context, pid int, deviceMap map[string]stri
 				s[i].to[j] = C.uchar(p.To[j])
 			}
 		}
-	}
-	return d.call(ctx, fmt.Sprintf("restoring process %d", pid), func() C.int {
 		return C.kyb_restore_process(C.int(pid), arr, C.uint(len(pairs)))
 	})
 }
 
 // Unlock lets the process continue.
 func (d *Driver) Unlock(ctx context.Context, pid int) error {
-	return d.call(ctx, fmt.Sprintf("unlocking process %d", pid), func() C.int {
+	return d.call(ctx, pid, "unlocking", func() C.int {
 		return C.kyb_unlock_process(C.int(pid))
 	})
 }

@@ -7,6 +7,7 @@
 package checkpoint
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/hex"
@@ -36,7 +37,8 @@ type Tool struct {
 	// LockTimeout is how long a lock waits for running CUDA work.
 	LockTimeout time.Duration
 	// Timeout bounds every call of cuda-checkpoint, 5 minutes by default.
-	// A call that does not finish in time is killed and fails.
+	// A call that does not finish in time is killed and fails with
+	// ErrStateUnknown.
 	Timeout time.Duration
 	// Run executes a command and returns its combined output. It defaults to
 	// exec.CommandContext.
@@ -60,14 +62,25 @@ func (t Tool) run(ctx context.Context, args ...string) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	what := "cuda-checkpoint " + strings.Join(args[:2], " ")
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("%s was not started: %w", what, err)
+	}
 	out, err := run(ctx, path, args...)
 	msg := strings.TrimSpace(string(out))
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return msg, fmt.Errorf("cuda-checkpoint %s did not finish within %s", strings.Join(args[:2], " "), timeout)
+			return msg, fmt.Errorf("%s did not finish within %s: %w", what, timeout, ErrStateUnknown)
+		}
+		if ctx.Err() != nil {
+			return msg, fmt.Errorf("%s was cancelled: %w: %w", what, ctx.Err(), ErrStateUnknown)
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && !exit.Exited() {
+			return msg, fmt.Errorf("%s was killed: %w: %w", what, err, ErrStateUnknown)
 		}
 		if msg == "" {
-			msg = err.Error()
+			return msg, err
 		}
 		return msg, errors.New(msg)
 	}
@@ -78,9 +91,19 @@ func (t Tool) run(ctx context.Context, args ...string) (string, error) {
 const DefaultTimeout = 5 * time.Minute
 
 // State returns the CUDA state of a process. It fails for processes that do
-// not use CUDA.
+// not use CUDA, and with ErrStateUnknown if cuda-checkpoint could not be
+// asked.
 func (t Tool) State(ctx context.Context, pid int) (string, error) {
-	return t.run(ctx, "--get-state", "--pid", strconv.Itoa(pid))
+	st, err := t.run(ctx, "--get-state", "--pid", strconv.Itoa(pid))
+	if err != nil {
+		var notStarted *exec.Error
+		var path *os.PathError
+		if errors.As(err, &notStarted) || errors.As(err, &path) {
+			return "", fmt.Errorf("%w: %w", err, ErrStateUnknown)
+		}
+		return "", stateError(err)
+	}
+	return st, nil
 }
 
 // Lock blocks further CUDA calls of the process and waits for running work.
@@ -172,7 +195,7 @@ type Process struct {
 }
 
 // CUDAProcesses returns the processes of a container that use CUDA, with
-// their state.
+// their state. It fails if the state of a process is unknown.
 func CUDAProcesses(ctx context.Context, t Tool, p Procfs, containerID string) ([]Process, error) {
 	pids, err := p.ContainerPIDs(containerID)
 	if err != nil {
@@ -181,6 +204,9 @@ func CUDAProcesses(ctx context.Context, t Tool, p Procfs, containerID string) ([
 	var out []Process
 	for _, pid := range pids {
 		st, err := t.State(ctx, pid)
+		if errors.Is(err, ErrStateUnknown) {
+			return nil, fmt.Errorf("process %d: %w", pid, err)
+		}
 		if err != nil {
 			continue
 		}
@@ -263,9 +289,13 @@ func (p Procfs) ResidentBytes(pid int) (int64, error) {
 	return 0, nil
 }
 
+// maxConnections bounds the result of ExternalConnections. A container can
+// open any number of connections, and the caller only names a few of them.
+const maxConnections = 16
+
 // ExternalConnections lists the established TCP connections in the network
 // namespace of a process whose remote end is not the loopback interface, as
-// "address:port" of the remote end.
+// "address:port" of the remote end, at most maxConnections of them.
 func (p Procfs) ExternalConnections(pid int) ([]string, error) {
 	root := p.Root
 	if root == "" {
@@ -273,24 +303,54 @@ func (p Procfs) ExternalConnections(pid int) ([]string, error) {
 	}
 	var out []string
 	for _, f := range []string{"tcp", "tcp6"} {
-		raw, err := os.ReadFile(filepath.Join(root, strconv.Itoa(pid), "net", f))
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
+		var err error
+		if out, err = readConnections(filepath.Join(root, strconv.Itoa(pid), "net", f), out); err != nil {
 			return nil, err
 		}
-		for _, line := range strings.Split(string(raw), "\n")[1:] {
-			fields := strings.Fields(line)
-			if len(fields) < 4 || fields[3] != "01" { // ESTABLISHED
-				continue
+	}
+	return out, nil
+}
+
+// readConnections appends the external connections in a file such as
+// /proc/net/tcp to out. It reads line by line: the file grows with every
+// socket of the container and can be larger than the agent's memory.
+func readConnections(path string, out []string) ([]string, error) {
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	sc := bufio.NewScanner(f)
+	sc.Scan() // the header
+	for len(out) < maxConnections && sc.Scan() {
+		// The fields are: number, local address, remote address, state.
+		var remote, state []byte
+		n := 0
+		for field := range bytes.FieldsSeq(sc.Bytes()) {
+			switch n++; n {
+			case 3:
+				remote = field
+			case 4:
+				state = field
 			}
-			ip, port, ok := parseProcAddr(fields[2])
-			if !ok || ip.IsLoopback() {
-				continue
+			if n == 4 {
+				break
 			}
-			out = append(out, net.JoinHostPort(ip.String(), strconv.Itoa(port)))
 		}
+		if string(state) != "01" { // ESTABLISHED
+			continue
+		}
+		ip, port, ok := parseProcAddr(string(remote))
+		if !ok || ip.IsLoopback() {
+			continue
+		}
+		out = append(out, net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
 	return out, nil
 }
