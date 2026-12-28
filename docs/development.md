@@ -70,7 +70,8 @@ The workflow `.github/workflows/ci.yaml` runs on pull requests, on every push to
 4. **Image node-agent:** builds `ghcr.io/kybernate/node-agent` for amd64 and arm64.
    - Pushes to `main` are tagged `main` and `sha-<commit>`, a release additionally `X.Y.Z`.
    - Pull requests only build.
-5. **Publish Helm chart:** only for a release. Pushes the chart in version `X.Y.Z` to `oci://ghcr.io/kybernate/charts/kybernate`.
+5. **Sign image:** only after a push. Signs the image with cosign and the identity of the workflow.
+6. **Publish Helm chart:** only for a release. Pushes the chart in version `X.Y.Z` to `oci://ghcr.io/kybernate/charts/kybernate` and signs it.
 
 The workflow `.github/workflows/pr-title.yaml` checks that the pull request title follows Conventional Commits. Details are in [Releasing](releasing.md).
 

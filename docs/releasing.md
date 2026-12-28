@@ -39,9 +39,10 @@ The workflow `CI` runs on every push to `main`:
    - creates the annotated tag `vX.Y.Z` on the merge commit
    - creates a GitHub release with notes generated from the merged pull requests
 3. **Image node-agent:** builds `ghcr.io/kybernate/node-agent` for amd64 and arm64 and tags it `main`, `sha-<commit>` and, for a release, `X.Y.Z`.
-4. **Publish Helm chart:** For a release, the chart is packaged with version and app version `X.Y.Z` and pushed to `oci://ghcr.io/kybernate/charts/kybernate`.
+4. **Sign image:** signs the image with [cosign](https://docs.sigstore.dev/cosign/) and the identity of the workflow. There is no key to keep; the signature is stored next to the image and in the public log of Sigstore.
+5. **Publish Helm chart:** For a release, the chart is packaged with version and app version `X.Y.Z` and pushed to `oci://ghcr.io/kybernate/charts/kybernate`, then signed the same way.
 
-Without a release, steps 2 and 4 do nothing, and the image is only tagged `main` and `sha-<commit>`.
+Without a release, steps 2 and 5 do nothing, and the image is only tagged `main` and `sha-<commit>`.
 
 Tags created by the workflow do not start another workflow run, which is why images and chart are built in the same run.
 
