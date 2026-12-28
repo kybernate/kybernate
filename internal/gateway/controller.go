@@ -142,6 +142,8 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 	orig := m.DeepCopy()
 	key := req.NamespacedName
+	// A removed API key stops working at once, whatever fails below.
+	c.Router.SetAccess(key, m.CreationTimestamp.Time, servedNames(m), keyHashes(m))
 	if err := validate(m); err != nil {
 		m.Status.Phase, m.Status.Message = v1alpha1.ModelFailed, err.Error()
 		return reconcile.Result{}, c.writeStatus(ctx, orig, m)

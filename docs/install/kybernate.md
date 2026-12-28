@@ -507,7 +507,7 @@ It runs as a Deployment with one replica in the release namespace, with the Serv
 
 Clients name a model in the field `model` as `<namespace>/<name>`, for example `ml/qwen` or `ml/Qwen/Qwen3-8B`, for the name of the `Model` and every entry of `servedNames`. The gateway hands the server the name without the namespace, so the server serves the names as they are in the `Model`.
 
-The names alone, such as `qwen`, work too, for models in the namespaces of `gateway.shortNames.namespaces`. By default these are all namespaces; when models in different namespaces serve the same name, the oldest model gets the requests for it and the others report the conflict in `status.message`. Limit short names to namespaces you trust, so that no other namespace can take a name over:
+The names alone, such as `qwen`, work too, for models in the namespaces of `gateway.shortNames.namespaces`. By default these are all namespaces; when models in different namespaces serve the same name, the oldest model gets the requests for it and the others report the conflict in `status.message`. A name alone never reaches into another namespace: `<namespace>/<name>` always leads to the models of that namespace, and an entry of `servedNames` that reads like a name of another namespace with models, such as `ml/qwen` in the namespace `dev`, is not served alone. Limit short names to namespaces you trust, so that no other namespace can take a name over:
 
 ```yaml
 gateway:
@@ -530,7 +530,7 @@ spec:
         sha256: <hash>
 ```
 
-`gateway.requireAPIKeys: true` refuses requests for models without keys. The gateway passes the `Authorization` header on to the server.
+`gateway.requireAPIKeys: true` refuses requests for models without keys. The gateway keeps the `Authorization` header to itself: the server never sees the keys of the clients, and it must not ask for a key of its own.
 
 ### NetworkPolicies
 
@@ -589,7 +589,7 @@ spec:
               kybernate.io/gpu: 1
 ```
 
-- The server must serve the model's name and every name in `servedNames`. The gateway forwards requests unchanged, except that it removes the namespace from the field `model`, see [Names and API keys](#names-and-api-keys).
+- The server must serve the model's name and every name in `servedNames`. The gateway forwards requests unchanged, except that it removes the namespace from the field `model` and the header `Authorization`, see [Names and API keys](#names-and-api-keys).
 - The gateway adds its labels, the annotations of section 6 and the readiness gate `kybernate.io/gpu-ready` to the pods and pins each pod to the node it chose. `nodeSelector` and `affinity` of the template are dropped; use `placement`. The pods belong to the model and are deleted with it.
 - The template follows the rules of the disk tier: CRIU must support the server, and its internal sockets must use the loopback interface.
 - `kubectl get models -A` shows the phase, the nodes, the ready replicas and the standbys. `status.nodes` has an entry per node with the phase of its image, the image, its replicas, standbys and plan. `status.pods` lists the pods with their node and their roles `Build`, `Standby` and `Replica`, `status.lastActivation` the last start on demand with its node, source and duration.
