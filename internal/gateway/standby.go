@@ -90,9 +90,14 @@ func (a *Activator) restoring(ctx context.Context, node string) (bool, error) {
 			continue
 		}
 		switch phases[client.ObjectKeyFromObject(p)] {
-		case v1alpha1.PhaseSuspended, v1alpha1.PhaseFailed:
-		default:
-			return true, nil
+		// The node agent moves standbys to disk when the host memory runs
+		// short; nothing is read for them until they resume.
+		case v1alpha1.PhaseSuspended, v1alpha1.PhaseDisk, v1alpha1.PhaseFailed:
+			continue
+		}
+		// Only pods of the gateway count; anyone can set their labels.
+		if m, err := a.modelOf(ctx, p); err != nil || m != nil {
+			return m != nil, err
 		}
 	}
 	return false, nil

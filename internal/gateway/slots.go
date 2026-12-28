@@ -7,6 +7,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -72,15 +73,9 @@ func (a *Activator) freeForBuild(ctx context.Context, node string, key types.Nam
 		}
 	}
 	if a.MaxBuilds > 0 {
-		builds := &corev1.PodList{}
-		if err := a.Client.List(ctx, builds, client.MatchingLabels{LabelRole: string(v1alpha1.RoleBuild)}); err != nil {
+		running, err := a.runningBuilds(ctx)
+		if err != nil {
 			return err
-		}
-		running := 0
-		for i := range builds.Items {
-			if !podGone(&builds.Items[i]) {
-				running++
-			}
 		}
 		if running >= a.MaxBuilds {
 			// The controller asks again.
@@ -99,6 +94,47 @@ func (a *Activator) freeForBuild(ctx context.Context, node string, key types.Nam
 	}
 	a.Log.Info("building the image", "model", key.String(), "node", node, "pod", pod.Name)
 	return a.waitLeased(ctx, client.ObjectKeyFromObject(pod), int(gpuCount(&m.Spec.Template)))
+}
+
+// runningBuilds is the number of builds that run in the cluster, at most one
+// per model and node. The labels alone do not count: anyone who may create
+// pods can set them.
+func (a *Activator) runningBuilds(ctx context.Context) (int, error) {
+	pods := &corev1.PodList{}
+	if err := a.Client.List(ctx, pods, client.MatchingLabels{LabelRole: string(v1alpha1.RoleBuild)}); err != nil {
+		return 0, err
+	}
+	builds := map[buildKey]bool{}
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if podGone(p) || p.Spec.NodeName == "" {
+			continue
+		}
+		m, err := a.modelOf(ctx, p)
+		if err != nil {
+			return 0, err
+		}
+		if m != nil {
+			builds[buildKey{client.ObjectKeyFromObject(m), p.Spec.NodeName}] = true
+		}
+	}
+	return len(builds), nil
+}
+
+// modelOf is the Model that controls the pod, or nil if there is none.
+func (a *Activator) modelOf(ctx context.Context, p *corev1.Pod) (*v1alpha1.Model, error) {
+	o := metav1.GetControllerOf(p)
+	if o == nil || o.Kind != "Model" || o.APIVersion != v1alpha1.GroupVersion.String() {
+		return nil, nil
+	}
+	m := &v1alpha1.Model{}
+	if err := a.Client.Get(ctx, types.NamespacedName{Namespace: p.Namespace, Name: o.Name}, m); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	if m.UID != o.UID {
+		return nil, nil
+	}
+	return m, nil
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
