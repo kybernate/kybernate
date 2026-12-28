@@ -132,14 +132,17 @@ func New(cfg Config) (*Client, error) {
 // Signs reports whether the client signs and checks images.
 func (c *Client) Signs() bool { return len(c.key) > 0 }
 
-// signature is the HMAC-SHA256 of an image: the repository, Kybernate's
+// signature is the HMAC-SHA256 of an image: the repository, the tag, Kybernate's
 // manifest annotations (io.kybernate.*) except the signature, and name,
 // digest, size and mode of every file. Annotations of others, such as the
-// creation time oras adds, are left out. The repository keeps a signed image of one model from being
-// passed off as another's.
-func (c *Client) signature(repository string, layers []ocispec.Descriptor, annotations map[string]string) string {
+// creation time oras adds, are left out. The repository keeps a signed image of
+// one model from being passed off as another's. The tag holds the hash of the
+// model's template and the profile, or the UID of the exported pod, and keeps
+// an old image from being passed off as that of the current template. Version
+// 1, up to v0.12, did not cover the tag, so its signatures are not accepted.
+func (c *Client) signature(repository, tag string, layers []ocispec.Descriptor, annotations map[string]string) string {
 	mac := hmac.New(sha256.New, c.key)
-	_, _ = fmt.Fprintf(mac, "kybernate image v1\nrepository %s\n", repository)
+	_, _ = fmt.Fprintf(mac, "kybernate image v2\nrepository %s\ntag %s\n", repository, tag)
 	keys := make([]string, 0, len(annotations))
 	for k := range annotations {
 		if strings.HasPrefix(k, "io.kybernate.") && k != AnnotationSignature {
@@ -156,8 +159,9 @@ func (c *Client) signature(repository string, layers []ocispec.Descriptor, annot
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// ErrUnsigned reports an image without a valid signature of this cluster.
-var ErrUnsigned = errors.New("not signed with the cluster's key")
+// ErrUnsigned reports an image without a valid signature of this cluster for
+// its reference.
+var ErrUnsigned = errors.New("not signed for this reference with the cluster's key")
 
 // Repository is the base of the references.
 func (c *Client) Repository() string { return c.cfg.Repository }
@@ -326,7 +330,7 @@ func (c *Client) Push(ctx context.Context, dir, ref string, annotations map[stri
 		if annotations == nil {
 			annotations = map[string]string{}
 		}
-		annotations[AnnotationSignature] = c.signature(name, layers, annotations)
+		annotations[AnnotationSignature] = c.signature(name, tag, layers, annotations)
 	}
 	desc, err := oras.PackManifest(ctx, r, oras.PackManifestVersion1_1, ArtifactType, oras.PackManifestOptions{
 		Layers: layers, ManifestAnnotations: annotations,
@@ -373,9 +377,13 @@ func (c *Client) Pull(ctx context.Context, ref, dir string, check func(annotatio
 	if err != nil {
 		return Result{}, fmt.Errorf("fetching %s: %w", ref, err)
 	}
+	if desc.Size > maxManifest {
+		_ = rc.Close()
+		return Result{}, fmt.Errorf("the manifest of %s has %d bytes: %w", ref, desc.Size, ErrCorrupt)
+	}
 	b, err := content.ReadAll(rc, desc)
 	_ = rc.Close()
-	if err != nil || desc.Size > maxManifest {
+	if err != nil {
 		return Result{}, fmt.Errorf("reading the manifest of %s: %w", ref, errors.Join(err, ErrCorrupt))
 	}
 	var m ocispec.Manifest
@@ -387,13 +395,17 @@ func (c *Client) Pull(ctx context.Context, ref, dir string, check func(annotatio
 	}
 	res := Result{Digest: desc.Digest.String(), Annotations: m.Annotations}
 	if c.Signs() {
-		want := c.signature(name, m.Layers, m.Annotations)
+		want := c.signature(name, tag, m.Layers, m.Annotations)
 		if got := m.Annotations[AnnotationSignature]; !hmac.Equal([]byte(got), []byte(want)) {
 			return res, fmt.Errorf("%s: %w", ref, ErrUnsigned)
 		}
 	}
 	var size int64
 	for _, l := range m.Layers {
+		// The caller reserves disk space for the sum.
+		if l.Size < 0 || size+l.Size < size {
+			return res, fmt.Errorf("%s has a file of invalid size %d: %w", ref, l.Size, ErrCorrupt)
+		}
 		size += l.Size
 	}
 	if check != nil {

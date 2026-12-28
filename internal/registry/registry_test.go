@@ -2,11 +2,17 @@ package registry
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"oras.land/oras-go/v2"
+	"oras.land/oras-go/v2/content"
+	"oras.land/oras-go/v2/registry/remote"
 
 	"github.com/kybernate/kybernate/internal/registry/registrytest"
 )
@@ -222,5 +228,82 @@ func TestSignedImages(t *testing.T) {
 
 	if _, err := New(Config{Repository: reg.Host() + "/kybernate", SigningKeyFile: filepath.Join(t.TempDir(), "missing")}); err == nil {
 		t.Fatal("a missing key file was accepted")
+	}
+}
+
+// Whoever may only push to the registry can point a tag at another signed
+// image of the same repository, but cannot make a node accept it.
+func TestSignatureCoversTheTag(t *testing.T) {
+	reg := registrytest.New()
+	defer reg.Close()
+	ctx := context.Background()
+	c := signingClient(t, reg, strings.Repeat("k", 40))
+	old, current := c.ModelRef("team", "llm", "aaaaaaaaaa", "profile"), c.ModelRef("team", "llm", "bbbbbbbbbb", "profile")
+	if _, err := c.Push(ctx, image(t), old, map[string]string{AnnotationProfile: "profile"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	r, err := remote.NewRepository(reg.Host() + "/kybernate/models/team/llm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.PlainHTTP = true
+	desc, err := r.Resolve(ctx, "aaaaaaaaaa-profile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Tag(ctx, desc, "bbbbbbbbbb-profile"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Pull(ctx, current, filepath.Join(t.TempDir(), "x"), nil); !errors.Is(err, ErrUnsigned) {
+		t.Fatalf("an old image was accepted under the tag of the current template: %v", err)
+	}
+	if _, err := c.Pull(ctx, old, filepath.Join(t.TempDir(), "y"), nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPullRefusesInvalidSizes(t *testing.T) {
+	reg := registrytest.New()
+	defer reg.Close()
+	ctx := context.Background()
+	c := client(t, reg)
+	ref := c.ModelRef("team", "llm", "a", "p")
+	if _, err := c.Push(ctx, image(t), ref, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	r, err := remote.NewRepository(reg.Host() + "/kybernate/models/team/llm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.PlainHTTP = true
+	_, b, err := oras.FetchBytes(ctx, r, "a-p", oras.DefaultFetchBytesOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int64{-1 << 40, 1<<63 - 1} {
+		var m ocispec.Manifest
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		m.Layers[len(m.Layers)-1].Size = size
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, raw)
+		if err := r.PushReference(ctx, d, strings.NewReader(string(raw)), "a-p"); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(t.TempDir(), "x")
+		_, err = c.Pull(ctx, ref, dst, func(_ map[string]string, size int64) error {
+			t.Errorf("size %d passed on", size)
+			return nil
+		})
+		if !errors.Is(err, ErrCorrupt) {
+			t.Errorf("size %d: %v", size, err)
+		}
+		if _, err := os.Stat(dst); !os.IsNotExist(err) {
+			t.Error("files were written")
+		}
 	}
 }
