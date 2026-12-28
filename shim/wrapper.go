@@ -239,9 +239,27 @@ func (w *wrapper) Update(ctx context.Context, r *taskAPI.UpdateTaskRequest) (*pt
 	return w.TTRPCTaskService.Update(ctx, r)
 }
 
+// restore brings a parked container back. The node agent also calls it after
+// a restart, to find out what became of a move it started before: a park or
+// restore that still runs is waited for, and a container that is back needs
+// nothing.
 func (w *wrapper) restore(ctx context.Context, id string) (*ptypes.Empty, error) {
 	w.mu.Lock()
 	c := w.ctrs[id]
+	for c != nil && (c.phase == parking || c.phase == restoring) {
+		ch := c.changed
+		w.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return nil, errgrpc.ToGRPC(ctx.Err())
+		}
+		w.mu.Lock()
+	}
+	if c != nil && c.phase == running {
+		w.mu.Unlock()
+		return empty, nil
+	}
 	if c == nil || c.phase != parked {
 		w.mu.Unlock()
 		return nil, errgrpc.ToGRPCf(errdefs.ErrFailedPrecondition, "container %s is not parked", id)

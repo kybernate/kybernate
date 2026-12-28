@@ -217,8 +217,9 @@ func (m *Manager) recoverPod(ctx context.Context, key podKey, cs []*container) e
 	case held > 0:
 		hold = true
 		next, message = m.recoverHeld(ctx, cs, seen, phase, desired)
-	case moving && gone > 0:
-		// Partly or completely on disk, or on the way. The shim knows.
+	case moving:
+		// Partly or completely on disk, or on the way: processes that exist
+		// may be those CRIU is still writing or reading. The shim knows.
 		next = v1alpha1.PhaseParking
 		m.mu.Lock()
 		m.returning[key] = m.now()
@@ -341,8 +342,9 @@ func (m *Manager) recoverHeld(ctx context.Context, cs []*container, seen []*proc
 }
 
 // bringBack asks the shim to restore containers that were moving to or from
-// disk when the agent lost track of them. The shim refuses while it is still
-// busy, so this is tried again until returnTimeout.
+// disk when the agent lost track of them. The shim waits for a move that
+// still runs and does nothing for a container that is back. Shims of 0.12 and
+// older refuse both, so this is tried again until returnTimeout.
 func (m *Manager) bringBack(ctx context.Context, key podKey, cs []*container) {
 	m.mu.Lock()
 	since, ok := m.returning[key]
@@ -361,10 +363,7 @@ func (m *Manager) bringBack(ctx context.Context, key podKey, cs []*container) {
 		return
 	}
 	for _, c := range cs {
-		if pids, err := m.Procs.ContainerPIDs(c.ID); err == nil && len(pids) > 0 {
-			continue
-		}
-		if err := m.Parker.Restore(ctx, c.ID); err != nil {
+		if err := m.Parker.Restore(ctx, c.ID); err != nil && !m.checkpointed(ctx, c) {
 			if m.now().Sub(since) > returnTimeout {
 				done(v1alpha1.PhaseFailed, fmt.Sprintf("reading %s back from disk failed: %v; delete the pod", c.Name, err))
 				return
@@ -378,6 +377,22 @@ func (m *Manager) bringBack(ctx context.Context, key podKey, cs []*container) {
 	m.suspended[key] = m.now()
 	m.mu.Unlock()
 	m.Log.Info("workload is back after an interrupted move to or from disk", "pod", key.String())
+}
+
+// checkpointed reports whether the container has processes with their GPU
+// memory in host memory, so CRIU has brought them back completely: until
+// then, they do not answer the driver.
+func (m *Manager) checkpointed(ctx context.Context, c *container) bool {
+	pids, err := m.Procs.ContainerPIDs(c.ID)
+	if err != nil {
+		return false
+	}
+	for _, pid := range pids {
+		if st, err := m.Tool.State(ctx, pid); err == nil && st == checkpoint.StateCheckpointed {
+			return true
+		}
+	}
+	return false
 }
 
 // sweep looks after a suspended workload: a process that started to use a

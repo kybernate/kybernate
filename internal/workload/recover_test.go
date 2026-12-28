@@ -532,6 +532,19 @@ func TestRestartWhileAWorkloadMovesToOrFromDisk(t *testing.T) {
 			if w := e.workload("m"); w.Status.Phase != v1alpha1.PhaseParking || !e.m.Recovered() {
 				t.Fatalf("while the shim is busy %+v", w.Status)
 			}
+			// Processes that CRIU has not brought back completely do not
+			// answer the driver yet.
+			e.procs["ctr-m-main"] = []int{11}
+			e.m.ReconcileAll(ctx)
+			if w := e.workload("m"); w.Status.Phase != v1alpha1.PhaseParking {
+				t.Fatalf("while CRIU is still at it %+v", w.Status)
+			}
+			e.restart()
+			e.connect(map[*corev1.Pod]*api.ContainerAdjustment{pod: adj})
+			e.m.ReconcileAll(ctx)
+			if w := e.workload("m"); w.Status.Phase != v1alpha1.PhaseParking {
+				t.Fatalf("after another start while CRIU is still at it %+v", w.Status)
+			}
 			p.busy = false
 			e.m.ReconcileAll(ctx)
 			if w := e.workload("m"); w.Status.Phase != v1alpha1.PhaseSuspended {

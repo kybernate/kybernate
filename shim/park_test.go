@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	taskAPI "github.com/containerd/containerd/api/runtime/task/v3"
 	"github.com/containerd/containerd/api/types"
@@ -221,4 +222,52 @@ func TestUntarReadsPlainArchives(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(dst, "f")); err != nil || string(b) != content {
 		t.Fatalf("content differs: %v", err)
 	}
+}
+
+// The node agent asks for a restore again after it restarted: it waits for
+// one that still runs and does nothing for a container that is back.
+func TestRestoreIsAskedForTwice(t *testing.T) {
+	runc := &slowRunc{fakeRunc: &fakeRunc{}, started: make(chan struct{}), proceed: make(chan struct{})}
+	w, dir := parkable(t, runc.fakeRunc)
+	w.TTRPCTaskService = runc
+	ctx := context.Background()
+	if _, err := w.park(ctx, &taskAPI.CheckpointTaskRequest{ID: "c", Path: dir}); err != nil {
+		t.Fatal(err)
+	}
+	first, second := make(chan error, 1), make(chan error, 1)
+	go func() { _, err := w.restore(ctx, "c"); first <- err }()
+	<-runc.started
+	go func() { _, err := w.restore(ctx, "c"); second <- err }()
+	select {
+	case err := <-second:
+		t.Fatalf("did not wait for the first restore: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	short, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancel()
+	if _, err := w.restore(short, "c"); err == nil {
+		t.Fatal("a restore still under way was reported as done")
+	}
+	close(runc.proceed)
+	if err := errors.Join(<-first, <-second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.restore(ctx, "c"); err != nil {
+		t.Fatalf("a running container: %v", err)
+	}
+	if got := strings.Join(runc.calls, ", "); got != "checkpoint, delete, create from image, start" {
+		t.Fatalf("calls %s", got)
+	}
+}
+
+// slowRunc holds the start of a container until proceed is closed.
+type slowRunc struct {
+	*fakeRunc
+	started, proceed chan struct{}
+}
+
+func (s *slowRunc) Start(ctx context.Context, r *taskAPI.StartRequest) (*taskAPI.StartResponse, error) {
+	close(s.started)
+	<-s.proceed
+	return s.fakeRunc.Start(ctx, r)
 }
