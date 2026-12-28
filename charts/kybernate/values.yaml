@@ -155,7 +155,7 @@ nodeAgent:
       cpu: 10m
       memory: 32Mi
     limits:
-      memory: 128Mi
+      memory: 256Mi
 
 # The gateway serves an OpenAI-compatible API for all Models of the cluster
 # and starts their replicas on demand: from standbys in host memory or from

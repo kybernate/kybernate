@@ -447,6 +447,33 @@ func within(dir, rel string) (string, error) {
 	return filepath.Join(dir, clean), nil
 }
 
+// flushEvery is how much of a file may wait in the page cache to be written.
+const flushEvery = 16 << 20
+
+// syncer is a file.
+type syncer interface {
+	io.Writer
+	Sync() error
+}
+
+// flushingWriter writes a file to disk as it comes in. The pages that wait to
+// be written count towards the memory limit of the node agent and cannot be
+// dropped: with a network faster than the disk, the kernel would end the
+// agent.
+type flushingWriter struct {
+	f       syncer
+	pending int
+}
+
+func (w *flushingWriter) Write(b []byte) (int, error) {
+	n, err := w.f.Write(b)
+	if w.pending += n; err == nil && w.pending >= flushEvery {
+		w.pending = 0
+		err = w.f.Sync()
+	}
+	return n, err
+}
+
 func pullFile(ctx context.Context, r *remote.Repository, l ocispec.Descriptor, target string, mode fs.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return err
@@ -461,7 +488,7 @@ func pullFile(ctx context.Context, r *remote.Repository, l ocispec.Descriptor, t
 		return err
 	}
 	vr := content.NewVerifyReader(rc, l)
-	if _, err := io.Copy(f, vr); err != nil {
+	if _, err := io.Copy(&flushingWriter{f: f}, vr); err != nil {
 		_ = f.Close()
 		if errors.Is(err, content.ErrMismatchedDigest) || errors.Is(err, content.ErrTrailingData) {
 			err = errors.Join(err, ErrCorrupt)

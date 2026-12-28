@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -307,3 +308,29 @@ func TestPullRefusesInvalidSizes(t *testing.T) {
 		}
 	}
 }
+
+// countingFile records how much was written between two flushes at most.
+type countingFile struct{ dirty, most int }
+
+func (c *countingFile) Write(b []byte) (int, error) {
+	c.dirty += len(b)
+	c.most = max(c.most, c.dirty)
+	return len(b), nil
+}
+
+func (c *countingFile) Sync() error { c.dirty = 0; return nil }
+
+func TestAFetchedFileDoesNotPileUpInMemory(t *testing.T) {
+	f := &countingFile{}
+	n, err := io.Copy(&flushingWriter{f: f}, io.LimitReader(zeros{}, 100<<20))
+	if err != nil || n != 100<<20 {
+		t.Fatalf("copied %d, %v", n, err)
+	}
+	if f.most > flushEvery+(1<<20) {
+		t.Fatalf("%d bytes waited to be written", f.most)
+	}
+}
+
+type zeros struct{}
+
+func (zeros) Read(b []byte) (int, error) { clear(b); return len(b), nil }
