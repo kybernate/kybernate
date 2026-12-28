@@ -48,8 +48,12 @@ rules:
   # Everything of Kybernate's resources, also deleting GPUNodes and
   # GPUWorkloads, for those who run Kybernate without cluster-admin.
   - apiGroups: ["kybernate.io"]
-    resources: ["gpunodes", "gpunodes/status", "gpuworkloads", "gpuworkloads/status", "models", "models/status"]
+    resources: ["gpunodes", "gpuworkloads", "models"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # The status belongs to the node agents and the gateway, which act on it.
+  - apiGroups: ["kybernate.io"]
+    resources: ["gpunodes/status", "gpuworkloads/status", "models/status"]
+    verbs: ["get", "list", "watch"]
   # The cluster-wide parts the chart installs, to look at.
   - apiGroups: ["node.k8s.io"]
     resources: ["runtimeclasses"]
