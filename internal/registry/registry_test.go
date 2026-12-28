@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -334,3 +336,23 @@ func TestAFetchedFileDoesNotPileUpInMemory(t *testing.T) {
 type zeros struct{}
 
 func (zeros) Read(b []byte) (int, error) { clear(b); return len(b), nil }
+
+func TestTagsOfAnUnknownRepositoryAreNone(t *testing.T) {
+	status := http.StatusNotFound
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"errors":[{"code":"NAME_UNKNOWN","message":"repository name not known to registry"}]}`))
+	}))
+	defer srv.Close()
+	c, err := New(Config{Repository: strings.TrimPrefix(srv.URL, "http://") + "/kyb", PlainHTTP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tags, err := c.Tags(context.Background(), c.ModelRepository("team", "none")); err != nil || len(tags) != 0 {
+		t.Fatalf("tags %v, %v", tags, err)
+	}
+	status = http.StatusForbidden
+	if _, err := c.Tags(context.Background(), c.ModelRepository("team", "none")); err == nil {
+		t.Fatal("a refused request counts as no images")
+	}
+}

@@ -327,7 +327,14 @@ check "the image is pushed again" restored
 broken() { [[ $(tool break "$REG_PATH/models/$NS/$M:$HASH1-$PA") == 201 ]]; }
 check "a layer of the image of $NA is changed in the registry" broken
 model "$NA" OnDemand one
-fetch_failed() { transfer_is "$NA" Fetch ":$HASH1-$PA" Failed; }
+UID5=$(jp -n "$NS" model "$M" -o jsonpath='{.metadata.uid}' | cut -c1-5)
+# Only a fetch for this model counts, not one of an earlier run.
+fetch_failed() {
+	jp gpunode "$NA" -o json | python3 -c "
+import json, sys
+ts = json.load(sys.stdin).get('status', {}).get('transfers') or []
+sys.exit(not any(t.get('direction') == 'Fetch' and t.get('phase') == 'Failed' and '-$UID5-' in t.get('pod', '') for t in ts))" 2>/dev/null
+}
 expect "the fetch fails" 600 fetch_failed
 expect "$NA builds instead and is ready" 900 ready_on "$NA"
 check "the image was built" source_is "$NA" Build

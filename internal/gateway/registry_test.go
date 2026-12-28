@@ -216,7 +216,7 @@ func TestAModelCreatedAgainKeepsItsImages(t *testing.T) {
 	m := testModel("a", 1)
 	ctl, _, rc, reg := registryController(t, m)
 	pushImage(t, rc, m, "p1")
-	ctl.forgetModel(client.ObjectKeyFromObject(m))
+	ctl.forgetModel(context.Background(), client.ObjectKeyFromObject(m))
 	time.Sleep(200 * time.Millisecond)
 	if tags := reg.Tags("kyb/models/ml/a"); len(tags) != 1 {
 		t.Fatalf("tags of an existing model %v", tags)
@@ -238,11 +238,50 @@ func TestADeletedModelForgetsTheAnswersOfTheRegistry(t *testing.T) {
 	if err := c.Delete(context.Background(), m); err != nil {
 		t.Fatal(err)
 	}
-	ctl.forgetModel(client.ObjectKeyFromObject(m))
+	ctl.forgetModel(context.Background(), client.ObjectKeyFromObject(m))
 	ctl.mu.Lock()
 	n := len(ctl.resolved)
 	ctl.mu.Unlock()
 	if n != 0 {
 		t.Fatalf("%d answers of the registry kept for a deleted model", n)
+	}
+}
+
+func TestADeletedModelForgetsItsFetches(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		m := testModel("a", 1)
+		ctl, c, rc, _ := registryController(t, m, profiled("n2", "p1"))
+		ctx := context.Background()
+		hash := templateHash(m)
+		ref := pushImage(t, rc, m, "p1")
+		if !ctl.fetchOrWait(ctx, m, hash, &v1alpha1.ModelNode{Name: "n2"}) {
+			t.Fatal("no fetch")
+		}
+		other := v1alpha1.ImageFetch{Namespace: "ml", Pod: "b-pod", Reference: "r", Model: "b"}
+		if !ctl.setFetch(ctx, "n2", other, true) {
+			t.Fatal("no fetch of another model")
+		}
+		if failed {
+			setNodeStatus(t, c, "n2", func(s *v1alpha1.GPUNodeStatus) {
+				s.Transfers = []v1alpha1.ImageTransfer{{Direction: v1alpha1.TransferFetch, Namespace: "ml", Pod: buildPodName(m, hash, "n2"),
+					Reference: ref, Phase: v1alpha1.TransferFailed}}
+			})
+			if ctl.fetchOrWait(ctx, m, hash, &v1alpha1.ModelNode{Name: "n2"}) {
+				t.Fatal("the failed fetch goes on")
+			}
+		}
+		ctl.forgetFetches(ctx, client.ObjectKeyFromObject(m))
+		if fs := fetchesOf(t, c, "n2"); len(fs) != 1 || fs[0].Model != "b" {
+			t.Fatalf("failed %v: fetches in the spec after deleting the model %+v", failed, fs)
+		}
+		// The same name again, with another UID.
+		again := testModel("a", 1)
+		again.UID = "99999-new"
+		if !ctl.Fetchable(ctx, again, "n2") || !ctl.fetchOrWait(ctx, again, hash, &v1alpha1.ModelNode{Name: "n2"}) {
+			t.Fatalf("failed %v: the new model does not fetch", failed)
+		}
+		if fs := fetchesOf(t, c, "n2"); len(fs) != 2 || fs[1].Pod != buildPodName(again, hash, "n2") {
+			t.Fatalf("failed %v: the new model waits for the old fetch: %+v", failed, fs)
+		}
 	}
 }

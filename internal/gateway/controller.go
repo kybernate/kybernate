@@ -131,7 +131,7 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if err := c.Client.Get(ctx, req.NamespacedName, m); err != nil {
 		if apierrors.IsNotFound(err) {
 			c.Router.RemoveModel(req.NamespacedName)
-			c.forgetModel(req.NamespacedName)
+			c.forgetModel(ctx, req.NamespacedName)
 			return reconcile.Result{}, c.dropPolicy(ctx, req.Namespace)
 		}
 		return reconcile.Result{}, err

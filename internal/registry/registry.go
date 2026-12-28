@@ -37,6 +37,7 @@ import (
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
 	"oras.land/oras-go/v2/registry/remote/credentials"
+	"oras.land/oras-go/v2/registry/remote/errcode"
 	"oras.land/oras-go/v2/registry/remote/retry"
 )
 
@@ -513,7 +514,9 @@ func (c *Client) Tags(ctx context.Context, repository string) ([]string, error) 
 		out = append(out, tags...)
 		return nil
 	})
-	if errors.Is(err, errdef.ErrNotFound) {
+	// The library reports an unknown repository as a plain 404.
+	var resp *errcode.ErrorResponse
+	if errors.Is(err, errdef.ErrNotFound) || errors.As(err, &resp) && resp.StatusCode == http.StatusNotFound {
 		return nil, nil
 	}
 	return out, err
