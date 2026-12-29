@@ -1,22 +1,105 @@
 {{- if and (include "kybernate.signing.secret" .) (not .Values.registry.signing.secretName) }}
 {{- $name := include "kybernate.signing.secret" . }}
-{{- $existing := lookup "v1" "Secret" .Release.Namespace $name }}
-# The key for image signatures, created once. It stays when the chart is
-# uninstalled, so that images in the registry remain valid.
+# Creates the key for image signatures once, before the node agents start. A
+# job instead of a Secret in the chart: tools that only render the chart would
+# get another key every time. Its account can create Secrets but not read or
+# change them. The key stays when the chart is uninstalled, so that images in
+# the registry remain valid.
+{{- $hook := dict "helm.sh/hook" "pre-install,pre-upgrade" "helm.sh/hook-delete-policy" "before-hook-creation,hook-succeeded" }}
 apiVersion: v1
-kind: Secret
+kind: ServiceAccount
 metadata:
   name: {{ $name }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "kybernate.labels" . | nindent 4 }}
   annotations:
-    helm.sh/resource-policy: keep
-type: Opaque
-data:
-  {{- if and $existing $existing.data (hasKey $existing.data "key") }}
-  key: {{ index $existing.data "key" }}
-  {{- else }}
-  key: {{ randAlphaNum 64 | b64enc }}
-  {{- end }}
+    {{- toYaml $hook | nindent 4 }}
+    helm.sh/hook-weight: "-10"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+  annotations:
+    {{- toYaml $hook | nindent 4 }}
+    helm.sh/hook-weight: "-10"
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+  annotations:
+    {{- toYaml $hook | nindent 4 }}
+    helm.sh/hook-weight: "-9"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kybernate.labels" . | nindent 4 }}
+  annotations:
+    {{- toYaml $hook | nindent 4 }}
+    helm.sh/hook-weight: "-5"
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "kybernate.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: image-signing
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ $name }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeAgent.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: create-key
+          image: {{ include "kybernate.nodeAgent.image" . }}
+          imagePullPolicy: {{ .Values.nodeAgent.image.pullPolicy }}
+          args: ["--create-signing-key={{ .Release.Namespace }}/{{ $name }}"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
 {{- end }}

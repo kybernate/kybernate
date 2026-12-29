@@ -87,12 +87,56 @@ func (m *Manager) ReconcileAll(ctx context.Context) {
 		pods[c.Pod] = append(pods[c.Pod], c)
 	}
 	m.mu.Unlock()
+	// First find out what ran before the agent started: until all of it is
+	// known, no GPU may be leased.
 	for key, cs := range pods {
 		slices.SortFunc(cs, func(a, b *container) int { return compare(a.Name, b.Name) })
-		if err := m.reconcile(ctx, key, cs); err != nil {
-			m.Log.Warn("reconciling a GPU workload failed", "pod", key.Namespace+"/"+key.Name, "error", err)
+		if !m.anyUnverified(cs) {
+			continue
+		}
+		if err := m.recoverPod(ctx, key, cs); err != nil {
+			m.Log.Warn("recovering a GPU workload failed, trying again", "pod", key.String(), "error", err)
+			delete(pods, key)
 		}
 	}
+	m.mu.Lock()
+	wait := m.unverified()
+	m.mu.Unlock()
+	if wait {
+		return
+	}
+	var users map[int][]string
+	if m.anySuspended() {
+		users = m.gpuUsers()
+	}
+	for key, cs := range pods {
+		if p := m.phase(key); p == v1alpha1.PhaseSuspended || p == v1alpha1.PhaseWaiting {
+			m.sweep(ctx, key, cs, users)
+		}
+	}
+	for key, cs := range pods {
+		if err := m.reconcile(ctx, key, cs); err != nil {
+			m.Log.Warn("reconciling a GPU workload failed", "pod", key.String(), "error", err)
+		}
+	}
+	m.dropGone(ctx)
+}
+
+func (m *Manager) anyUnverified(cs []*container) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.ContainsFunc(cs, func(c *container) bool { return c.Unverified })
+}
+
+func (m *Manager) anySuspended() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range m.phases {
+		if p == v1alpha1.PhaseSuspended || p == v1alpha1.PhaseWaiting {
+			return true
+		}
+	}
+	return false
 }
 
 func compare(a, b string) int {
@@ -106,15 +150,16 @@ func compare(a, b string) int {
 }
 
 func (m *Manager) reconcile(ctx context.Context, key podKey, cs []*container) error {
-	// containerd can lose a container without telling NRI, for example when
-	// it restarts while the container ends. Its leases must not outlive the pod.
-	if _, err := m.getPod(ctx, key.Namespace, key.Name, cs[0].PodUID); apierrors.IsNotFound(err) {
-		for _, c := range cs {
-			m.forget(c.ID, "pod deleted")
-		}
+	if key.Name == "" {
+		m.orphaned(key, cs)
 		return nil
 	}
-	w, err := m.ensureWorkload(ctx, key, cs[0].PodUID)
+	if _, err := m.getPod(ctx, key.Namespace, key.Name, key.UID); apierrors.IsNotFound(err) {
+		m.orphaned(key, cs)
+		return nil
+	}
+	m.bringBack(ctx, key, cs)
+	w, err := m.ensureWorkload(ctx, key, key.UID)
 	if err != nil {
 		return err
 	}
@@ -143,10 +188,21 @@ func (m *Manager) reconcile(ctx context.Context, key podKey, cs []*container) er
 		m.setPhase(key, v1alpha1.PhaseSuspended, "")
 		phase = v1alpha1.PhaseSuspended
 	}
+	if phase == v1alpha1.PhaseDisk && desired != v1alpha1.WorkloadDisk && desired != v1alpha1.WorkloadExported {
+		// An export whose end the agent did not see may have been taken.
+		exported, err := m.offered(ctx, key)
+		if err != nil {
+			return fmt.Errorf("checking whether another pod continues the workload: %w", err)
+		}
+		if exported {
+			m.setPhase(key, v1alpha1.PhaseExported, "")
+			phase = v1alpha1.PhaseExported
+		}
+	}
 	if (phase == v1alpha1.PhaseExported || phase == v1alpha1.PhaseExporting) && desired != v1alpha1.WorkloadExported {
 		// Another state for an exported workload: it runs in this pod again
 		// only if no other pod took it.
-		if phase == v1alpha1.PhaseExporting || !m.takeBack(ctx, key, cs) {
+		if phase == v1alpha1.PhaseExporting || !m.takeBack(ctx, key) {
 			return m.writeStatus(ctx, key, cs)
 		}
 		phase = m.phase(key)
@@ -160,13 +216,13 @@ func (m *Manager) reconcile(ctx context.Context, key podKey, cs []*container) er
 	case v1alpha1.WorkloadSuspended:
 		switch phase {
 		case v1alpha1.PhaseRunning:
-			m.suspend(ctx, key, cs, w)
+			m.suspend(ctx, key, cs)
 		case v1alpha1.PhaseDisk:
 			m.unpark(ctx, key, cs, w)
 		}
 	case v1alpha1.WorkloadDisk:
 		if phase == v1alpha1.PhaseRunning {
-			m.suspend(ctx, key, cs, w)
+			m.suspend(ctx, key, cs)
 			phase = m.phase(key)
 		}
 		if phase == v1alpha1.PhaseSuspended {
@@ -184,7 +240,7 @@ func (m *Manager) reconcile(ctx context.Context, key podKey, cs []*container) er
 		}
 	case v1alpha1.WorkloadExported:
 		if phase == v1alpha1.PhaseRunning {
-			m.suspend(ctx, key, cs, w)
+			m.suspend(ctx, key, cs)
 			phase = m.phase(key)
 		}
 		if phase == v1alpha1.PhaseSuspended {
@@ -255,43 +311,31 @@ func (m *Manager) setPhase(key podKey, phase v1alpha1.WorkloadPhase, message str
 	m.mu.Unlock()
 }
 
+// suspendRounds is how often suspend looks for processes that began to use
+// CUDA while it suspended the others.
+const suspendRounds = 5
+
+// releaseWait is how long the driver may take to stop listing a checkpointed
+// process as a user of its GPUs.
+var releaseWait = 5 * time.Second
+
+// undoTimeout bounds undoing a failed suspend. It has its own time, because
+// the suspend may have failed for running out of it, or because the agent
+// stops.
+const undoTimeout = 2 * time.Minute
+
 // suspend locks every CUDA process of the pod, moves their GPU memory into
-// host memory and releases the GPUs. On failure the processes continue.
-func (m *Manager) suspend(ctx context.Context, key podKey, cs []*container, w *v1alpha1.GPUWorkload) {
+// host memory and releases the GPUs once the driver confirms that no process
+// of the pod uses them any more. On failure the processes continue.
+func (m *Manager) suspend(ctx context.Context, key podKey, cs []*container) {
 	start := m.now()
 	m.setPhase(key, v1alpha1.PhaseSuspending, "")
 	_ = m.writeStatus(ctx, key, cs)
 
-	var pids []int
-	for _, c := range cs {
-		all, err := m.Procs.ContainerPIDs(c.ID)
-		if err != nil {
-			m.failSuspend(ctx, key, cs, fmt.Errorf("finding the processes of %s: %w", c.Name, err), nil)
-			return
-		}
-		var own []int
-		for _, pid := range all {
-			if st, err := m.Tool.State(ctx, pid); err == nil && st == checkpoint.StateRunning {
-				own = append(own, pid)
-			}
-		}
-		if err := m.checkJob(c, own); err != nil {
-			m.failSuspend(ctx, key, cs, err, nil)
-			return
-		}
-		pids = append(pids, own...)
-	}
-	if len(pids) == 0 {
-		m.failSuspend(ctx, key, cs, errNoProcess, nil)
-		return
-	}
-	if err := m.makeRoomInRAM(ctx, key, cs); err != nil {
-		m.failSuspend(ctx, key, cs, err, nil)
-		return
-	}
-
 	var locked, done []int
 	undo := func() error {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), undoTimeout)
+		defer cancel()
 		var errs error
 		for _, pid := range done {
 			if st, err := m.Tool.State(ctx, pid); err == nil && st != checkpoint.StateCheckpointed {
@@ -308,21 +352,73 @@ func (m *Manager) suspend(ctx context.Context, key podKey, cs []*container, w *v
 		}
 		return errs
 	}
-	for _, pid := range pids {
-		if err := m.Tool.Lock(ctx, pid); err != nil {
-			m.failSuspend(ctx, key, cs, fmt.Errorf("locking process %d: %w", pid, err), undo())
+
+	total := 0
+	for round := 0; ; round++ {
+		var lock, park []int
+		suspended := 0
+		for _, c := range cs {
+			p, err := m.observe(ctx, c, nil)
+			if err == nil && len(p.bad) > 0 {
+				err = fmt.Errorf("a process of %s cannot be suspended: %w", c.Name, p.why)
+			}
+			if err == nil {
+				err = m.checkJob(c, p.running)
+			}
+			if err != nil {
+				m.failSuspend(ctx, key, cs, err, undo())
+				return
+			}
+			lock = append(lock, p.running...)
+			park = append(append(park, p.running...), p.locked...)
+			suspended += len(p.checkpointed)
+		}
+		if len(park) == 0 {
+			if suspended == 0 {
+				m.failSuspend(ctx, key, cs, errNoProcess, nil)
+				return
+			}
+			total = suspended
+			break
+		}
+		if round == suspendRounds {
+			m.failSuspend(ctx, key, cs, errors.New("the workload keeps starting processes that use CUDA"), undo())
 			return
 		}
-		locked = append(locked, pid)
-	}
-	for _, pid := range pids {
-		if err := m.Tool.Checkpoint(ctx, pid); err != nil {
+		if round == 0 {
+			if err := m.makeRoomInRAM(ctx, key, cs); err != nil {
+				m.failSuspend(ctx, key, cs, err, nil)
+				return
+			}
+		}
+		// A process found locked was left behind by an interrupted suspend.
+		for _, pid := range park {
+			if !slices.Contains(lock, pid) && !slices.Contains(locked, pid) {
+				locked = append(locked, pid)
+			}
+		}
+		for _, pid := range lock {
+			if err := m.Tool.Lock(ctx, pid); err != nil {
+				if errors.Is(err, checkpoint.ErrStateUnknown) {
+					locked = append(locked, pid)
+				}
+				m.failSuspend(ctx, key, cs, fmt.Errorf("locking process %d: %w", pid, err), undo())
+				return
+			}
+			locked = append(locked, pid)
+		}
+		for _, pid := range park {
 			// A process that failed halfway may be checkpointed or locked.
 			done = append(done, pid)
-			m.failSuspend(ctx, key, cs, fmt.Errorf("checkpointing process %d: %w", pid, err), undo())
-			return
+			if err := m.Tool.Checkpoint(ctx, pid); err != nil {
+				m.failSuspend(ctx, key, cs, fmt.Errorf("checkpointing process %d: %w", pid, err), undo())
+				return
+			}
 		}
-		done = append(done, pid)
+	}
+	if err := m.gpusLeft(ctx, cs); err != nil {
+		m.failSuspend(ctx, key, cs, err, undo())
+		return
 	}
 
 	for _, c := range cs {
@@ -333,30 +429,161 @@ func (m *Manager) suspend(ctx context.Context, key podKey, cs []*container, w *v
 	}
 	d := m.now().Sub(start)
 	m.setPhase(key, v1alpha1.PhaseSuspended, "")
-	m.setDuration(w, "suspend", d)
+	m.setDuration(key, "suspend", d)
 	m.mu.Lock()
 	m.suspended[key] = m.now()
 	m.mu.Unlock()
-	m.Log.Info("workload suspended", "pod", key.Namespace+"/"+key.Name, "processes", len(pids), "seconds", seconds(d))
+	m.Log.Info("workload suspended", "pod", key.String(), "processes", total, "seconds", seconds(d))
 	m.changed()
 }
 
+// gpusLeft waits until the driver lists no process of the containers as a
+// user of a GPU. A process that uses a GPU without CUDA, for example through
+// Vulkan, cannot be suspended.
+func (m *Manager) gpusLeft(ctx context.Context, cs []*container) error {
+	if m.GPUUsers == nil {
+		return nil
+	}
+	deadline := time.Now().Add(releaseWait)
+	for {
+		users, err := m.GPUUsers()
+		if err != nil {
+			return fmt.Errorf("checking that the GPUs are free: %w", err)
+		}
+		err = nil
+		for _, c := range cs {
+			pids, perr := m.Procs.ContainerPIDs(c.ID)
+			if perr != nil {
+				return fmt.Errorf("finding the processes of %s: %w", c.Name, perr)
+			}
+			for _, pid := range pids {
+				if gpus := users[pid]; len(gpus) > 0 {
+					err = fmt.Errorf("process %d of %s still uses GPU %s; only processes that use it through CUDA can be suspended", pid, c.Name, shortList(gpus))
+				}
+			}
+		}
+		if err == nil || !time.Now().Before(deadline) || ctx.Err() != nil {
+			return err
+		}
+		sleep(ctx, 100*time.Millisecond)
+	}
+}
+
 // failSuspend reports a failed suspend. The workload keeps running if its
-// processes could be restored and unlocked; otherwise it is Failed.
+// processes could be restored and unlocked; otherwise it is Failed and keeps
+// its GPUs.
 func (m *Manager) failSuspend(ctx context.Context, key podKey, cs []*container, err, undoErr error) {
 	if undoErr != nil {
 		m.setPhase(key, v1alpha1.PhaseFailed, fmt.Sprintf("suspend failed: %v; the processes could not be resumed: %v; delete the pod", err, undoErr))
-		m.Log.Error("suspending a workload failed, its processes are stuck", "pod", key.Namespace+"/"+key.Name, "error", err, "undo", undoErr)
+		m.Log.Error("suspending a workload failed, its processes are stuck", "pod", key.String(), "error", err, "undo", undoErr)
 	} else {
 		m.setPhase(key, v1alpha1.PhaseRunning, "suspend failed: "+err.Error())
-		m.Log.Warn("suspending a workload failed", "pod", key.Namespace+"/"+key.Name, "error", err)
+		m.Log.Warn("suspending a workload failed", "pod", key.String(), "error", err)
 	}
 	_ = m.writeStatus(ctx, key, cs)
+}
+
+// move is where a container goes on a resume.
+type move struct {
+	target    []string          // the leased GPUs
+	next      []string          // the physical GPUs behind the visible ones
+	deviceMap map[string]string // nil keeps the GPUs
+}
+
+// plan computes how the GPUs of a container move for its leases.
+func (m *Manager) plan(c *container, target []string) (move, error) {
+	m.mu.Lock()
+	physical := slices.Clone(c.Physical)
+	m.mu.Unlock()
+	mv := move{target: target, next: physical}
+	if c.Isolation != v1alpha1.IsolationMigratable {
+		return mv, nil
+	}
+	remap := lease.Remap
+	if c.Devices != nil {
+		remap = lease.RemapTo
+	}
+	var err error
+	mv.next, mv.deviceMap, err = remap(physical, target)
+	return mv, err
+}
+
+// errNothingSuspended reports a resume that found no suspended process.
+var errNothingSuspended = errors.New("no suspended CUDA process found")
+
+// bringUp restores every checkpointed process of the containers onto their
+// GPUs and unlocks them. It also completes a resume that was interrupted.
+// touched reports whether a process may be on the GPUs: then they must not go
+// to anyone else, whatever the error.
+func (m *Manager) bringUp(ctx context.Context, cs []*container, moves map[string]move) (touched bool, err error) {
+	type step struct {
+		c   *container
+		pid int
+	}
+	var restore []step
+	var unlock []int
+	running := 0
+	for _, c := range cs {
+		p, err := m.observe(ctx, c, nil)
+		if err != nil {
+			return touched, err
+		}
+		if len(p.bad) > 0 {
+			// While another call of the driver hangs, it tells no state.
+			return !errors.Is(p.why, checkpoint.ErrStateUnknown), p.why
+		}
+		for _, pid := range p.checkpointed {
+			restore = append(restore, step{c, pid})
+		}
+		unlock = append(unlock, p.locked...)
+		running += len(p.running)
+	}
+	if len(restore)+len(unlock)+running == 0 {
+		return false, errNothingSuspended
+	}
+	arrive := func() {
+		touched = true
+		m.mu.Lock()
+		for _, c := range cs {
+			if mv, ok := moves[c.ID]; ok {
+				c.Physical, c.Leased = slices.Clone(mv.next), slices.Clone(mv.target)
+			}
+		}
+		m.mu.Unlock()
+	}
+	if len(unlock)+running > 0 {
+		arrive()
+	}
+	for _, s := range restore {
+		if err := m.Tool.Restore(ctx, s.pid, moves[s.c.ID].deviceMap); err != nil {
+			// Only the driver knows whether the process is on the GPU now.
+			if errors.Is(err, checkpoint.ErrStateUnknown) {
+				arrive()
+			} else if !errors.Is(err, checkpoint.ErrBusy) { // busy: not even started
+				if st, serr := m.Tool.State(context.WithoutCancel(ctx), s.pid); serr != nil || st != checkpoint.StateCheckpointed {
+					arrive()
+				}
+			}
+			return touched, fmt.Errorf("restoring process %d: %w", s.pid, err)
+		}
+		arrive()
+		unlock = append(unlock, s.pid)
+	}
+	for _, pid := range unlock {
+		if uerr := m.Tool.Unlock(ctx, pid); uerr != nil {
+			err = errors.Join(err, fmt.Errorf("unlocking process %d: %w", pid, uerr))
+		}
+	}
+	return touched, err
 }
 
 // resume leases GPUs for every container and restores the processes onto
 // them. A strict workload resumes only on its own GPUs; a migratable one
 // prefers them and otherwise takes free pool GPUs of the same chip.
+//
+// The status names the new GPUs before the first process moves, so that the
+// agent finds them after a crash. Once a process may be on them, they stay
+// leased until the container ends, also if the resume fails.
 func (m *Manager) resume(ctx context.Context, key podKey, cs []*container, w *v1alpha1.GPUWorkload) {
 	start := m.now()
 	chips := map[string]string{}
@@ -364,141 +591,110 @@ func (m *Manager) resume(ctx context.Context, key podKey, cs []*container, w *v1
 		chips[g.UUID] = g.Chip
 	}
 
-	targets := map[string][]string{}
-	releaseAll := func() {
+	moves := map[string]move{}
+	abort := func(phase v1alpha1.WorkloadPhase, message string) {
 		for _, c := range cs {
-			if _, ok := targets[c.ID]; ok {
-				m.Leases.Release(c.ID)
-			}
+			m.Leases.Release(c.ID)
+			m.mu.Lock()
+			c.Leased = nil
+			m.mu.Unlock()
 		}
+		if phase == v1alpha1.PhaseWaiting && m.phase(key) != phase {
+			m.Log.Info("workload waits", "pod", key.String(), "reason", message)
+		}
+		m.setPhase(key, phase, message)
 	}
 	for _, c := range cs {
 		m.mu.Lock()
 		prefer := slices.Clone(c.Physical[:min(c.Count, len(c.Physical))])
+		m.mu.Unlock()
+		if len(prefer) != c.Count || c.Count == 0 {
+			abort(v1alpha1.PhaseFailed, fmt.Sprintf("the GPUs of container %s are not known; delete the pod", c.Name))
+			return
+		}
 		allowed := slices.Clone(prefer)
 		if c.Isolation == v1alpha1.IsolationMigratable {
 			chip := chips[prefer[0]]
 			candidates := c.Visible
-			if c.Devices != nil {
+			if len(c.Devices) > 0 {
 				candidates, chip = c.Devices, chips[c.Devices[0]]
 			}
-			allowed = nil
+			allowed = []string{}
 			for _, g := range candidates {
 				if ch, inPool := chips[g]; inPool && (chip == "" || ch == chip) {
 					allowed = append(allowed, g)
 				}
 			}
 		}
-		m.mu.Unlock()
-		h := lease.Holder{Namespace: key.Namespace, Pod: key.Name, Container: c.Name, ContainerID: c.ID}
-		got, err := m.Leases.Acquire(h, c.Count, allowed, prefer)
+		got, err := m.Leases.Acquire(m.holder(c), c.Count, allowed, prefer)
 		if err != nil {
-			releaseAll()
 			msg := fmt.Sprintf("waiting for %d free GPU(s) for container %s", c.Count, c.Name)
 			if c.Isolation == v1alpha1.IsolationStrict {
 				msg = fmt.Sprintf("waiting for its GPU(s) %s, isolation strict", shortList(prefer))
 			}
-			if m.phase(key) != v1alpha1.PhaseWaiting {
-				m.Log.Info("workload waits for GPUs", "pod", key.Namespace+"/"+key.Name, "reason", msg)
-			}
-			m.setPhase(key, v1alpha1.PhaseWaiting, msg)
+			abort(v1alpha1.PhaseWaiting, msg)
 			return
 		}
-		targets[c.ID] = got
-	}
-
-	m.setPhase(key, v1alpha1.PhaseResuming, "")
-	_ = m.writeStatus(ctx, key, cs)
-
-	var restored []int
-	for _, c := range cs {
-		m.mu.Lock()
-		physical := slices.Clone(c.Physical)
-		m.mu.Unlock()
-		next, deviceMap := physical, map[string]string(nil)
-		if c.Isolation == v1alpha1.IsolationMigratable {
-			remap := lease.Remap
-			if c.Devices != nil {
-				remap = lease.RemapTo
-			}
-			var err error
-			if next, deviceMap, err = remap(physical, targets[c.ID]); err != nil {
-				releaseAll()
-				m.setPhase(key, v1alpha1.PhaseSuspended, "resume failed: "+err.Error())
-				return
-			}
-		}
-		pids, err := m.Procs.ContainerPIDs(c.ID)
+		mv, err := m.plan(c, got)
 		if err != nil {
-			releaseAll()
-			m.setPhase(key, v1alpha1.PhaseSuspended, "resume failed: "+err.Error())
+			abort(v1alpha1.PhaseSuspended, "resume failed: "+err.Error())
 			return
 		}
-		for _, pid := range pids {
-			if st, err := m.Tool.State(ctx, pid); err != nil || st != checkpoint.StateCheckpointed {
-				continue
-			}
-			if err := m.Tool.Restore(ctx, pid, deviceMap); err != nil {
-				releaseAll()
-				phase := v1alpha1.PhaseSuspended
-				if len(restored) > 0 {
-					phase = v1alpha1.PhaseFailed
-				}
-				m.setPhase(key, phase, fmt.Sprintf("resume failed: restoring process %d: %v", pid, err))
-				m.Log.Error("resuming a workload failed", "pod", key.Namespace+"/"+key.Name, "error", err)
-				return
-			}
-			restored = append(restored, pid)
-		}
-		m.mu.Lock()
-		c.Physical = next
-		c.Leased = targets[c.ID]
-		m.mu.Unlock()
+		moves[c.ID] = mv
 	}
-	if len(restored) == 0 {
-		releaseAll()
-		for _, c := range cs {
-			m.mu.Lock()
-			c.Leased = nil
-			m.mu.Unlock()
-		}
-		m.setPhase(key, v1alpha1.PhaseSuspended, "resume failed: no suspended CUDA process found")
+
+	// From here on the workload counts as continued by this pod.
+	if err := m.startMigrated(ctx, key, cs, w); err != nil {
+		abort(v1alpha1.PhaseWaiting, "waiting to continue the exported workload: "+err.Error())
 		return
 	}
-	var unlockErr error
-	for _, pid := range restored {
-		if err := m.Tool.Unlock(ctx, pid); err != nil {
-			unlockErr = errors.Join(unlockErr, fmt.Errorf("unlocking process %d: %w", pid, err))
-		}
+	m.mu.Lock()
+	for _, c := range cs {
+		c.Leased = slices.Clone(moves[c.ID].target)
 	}
-	if unlockErr != nil {
-		m.setPhase(key, v1alpha1.PhaseFailed, "resume failed: "+unlockErr.Error())
+	m.mu.Unlock()
+	m.setPhase(key, v1alpha1.PhaseResuming, "")
+	if err := m.writeStatus(ctx, key, cs); err != nil {
+		abort(v1alpha1.PhaseWaiting, "waiting to record the GPUs of the workload: "+err.Error())
+		return
+	}
+
+	touched, err := m.bringUp(ctx, cs, moves)
+	if err != nil {
+		switch {
+		case !touched && (errors.Is(err, checkpoint.ErrBusy) || errors.Is(err, checkpoint.ErrStateUnknown)):
+			abort(v1alpha1.PhaseWaiting, "waiting for the GPU driver: "+err.Error())
+		case !touched:
+			abort(v1alpha1.PhaseSuspended, "resume failed: "+err.Error())
+		default:
+			m.setPhase(key, v1alpha1.PhaseFailed, "resume failed: "+err.Error()+"; the workload keeps its GPUs until the pod is deleted")
+		}
+		m.Log.Error("resuming a workload failed", "pod", key.String(), "onGPUs", touched, "error", err)
 		return
 	}
 	d := m.now().Sub(start)
 	m.setPhase(key, v1alpha1.PhaseRunning, "")
-	m.setDuration(w, "resume", d)
+	m.setDuration(key, "resume", d)
 	m.mu.Lock()
 	delete(m.suspended, key)
 	m.mu.Unlock()
 	var gpus []string
 	for _, c := range cs {
-		gpus = append(gpus, targets[c.ID]...)
+		gpus = append(gpus, moves[c.ID].target...)
 	}
-	m.Log.Info("workload resumed", "pod", key.Namespace+"/"+key.Name, "gpus", gpus, "processes", len(restored), "seconds", seconds(d))
+	m.Log.Info("workload resumed", "pod", key.String(), "gpus", gpus, "seconds", seconds(d))
 	m.changed()
 }
 
 func seconds(d time.Duration) string { return strconv.FormatFloat(d.Seconds(), 'f', 2, 64) }
 
 // durations are kept per workload until the next status write.
-func (m *Manager) setDuration(w *v1alpha1.GPUWorkload, kind string, d time.Duration) {
+func (m *Manager) setDuration(key podKey, kind string, d time.Duration) {
 	i := slices.Index([]string{"suspend", "resume", "park", "restore"}, kind)
 	m.mu.Lock()
 	if m.durations == nil {
 		m.durations = map[podKey][4]string{}
 	}
-	key := podKey{Namespace: w.Namespace, Name: w.Name}
 	cur := m.durations[key]
 	cur[i] = seconds(d)
 	m.durations[key] = cur
@@ -507,7 +703,7 @@ func (m *Manager) setDuration(w *v1alpha1.GPUWorkload, kind string, d time.Durat
 
 func (m *Manager) getWorkload(ctx context.Context, key podKey) (*v1alpha1.GPUWorkload, error) {
 	w := &v1alpha1.GPUWorkload{}
-	err := m.Client.Get(ctx, types.NamespacedName{Namespace: key.Namespace, Name: key.Name}, w)
+	err := m.Client.Get(ctx, key.named(), w)
 	return w, err
 }
 
@@ -581,6 +777,9 @@ func (m *Manager) writeStatus(ctx context.Context, key podKey, cs []*container) 
 		if err != nil {
 			return client.IgnoreNotFound(err)
 		}
+		if key.UID != "" && len(w.OwnerReferences) > 0 && !ownedBy(w, key.UID) {
+			return nil // the GPUWorkload of another pod of this name
+		}
 		next := w.Status.DeepCopy()
 		if next.Phase != phase {
 			now := metav1.NewTime(m.now())
@@ -610,7 +809,7 @@ func (m *Manager) writeStatus(ctx context.Context, key podKey, cs []*container) 
 			next.Export = export.DeepCopy()
 		}
 		if next.Export != nil && phase == v1alpha1.PhaseExported {
-			next.Export.TakenBy = m.takenBy(ctx, key, cs[0].PodUID)
+			next.Export.TakenBy = m.takenBy(ctx, key, key.UID)
 		}
 		if migrated {
 			next.MigratedFrom = mg.source
@@ -624,7 +823,7 @@ func (m *Manager) writeStatus(ctx context.Context, key podKey, cs []*container) 
 			return err
 		}
 		if readyChanged {
-			m.setReady(ctx, key, cs[0].PodUID, next.Phase == v1alpha1.PhaseRunning)
+			m.setReady(ctx, key, key.UID, next.Phase == v1alpha1.PhaseRunning)
 		}
 		return nil
 	})

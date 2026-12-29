@@ -43,7 +43,7 @@ func main() {
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	for _, s := range strings.Split(inputs, ",") {
 		n, err := strconv.Atoi(strings.TrimSpace(s))
-		if err != nil || n <= 0 {
+		if err != nil || n <= 0 || n > build.MaxInputTokens {
 			log.Error("invalid --input-tokens", "value", s)
 			os.Exit(2)
 		}

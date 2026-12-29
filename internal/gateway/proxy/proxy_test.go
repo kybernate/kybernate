@@ -106,9 +106,9 @@ func TestProxyReadsTheModelOfMultipartRequests(t *testing.T) {
 	_, _ = fw.Write([]byte("RIFF...."))
 	_ = mw.WriteField("model", "alias")
 	_ = mw.Close()
-	name, err := modelOf(mw.FormDataContentType(), buf.Bytes())
-	if err != nil || name != "alias" {
-		t.Fatalf("model %q, %v", name, err)
+	f, err := findModel(mw.FormDataContentType(), buf.Bytes())
+	if err != nil || f.name != "alias" {
+		t.Fatalf("model %q, %v", f.name, err)
 	}
 }
 
@@ -186,31 +186,6 @@ func TestProxyRefusesUncleanPaths(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("status %d", resp.StatusCode)
-	}
-}
-
-func TestWithModel(t *testing.T) {
-	got, err := withModel("application/json", []byte(`{"model":"ml/llm","messages":[{"role":"user","content":"hi"}],"temperature":0.30000000000000004}`), "llm")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(got), `"model":"llm"`) || !strings.Contains(string(got), `0.30000000000000004`) {
-		t.Fatalf("json: %s", got)
-	}
-
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	_ = mw.WriteField("model", "ml/whisper")
-	fw, _ := mw.CreateFormFile("file", "a.wav")
-	_, _ = fw.Write([]byte("RIFF....WAVE"))
-	_ = mw.Close()
-	got, err = withModel(mw.FormDataContentType(), buf.Bytes(), "whisper")
-	if err != nil {
-		t.Fatal(err)
-	}
-	name, err := modelOf(mw.FormDataContentType(), got)
-	if err != nil || name != "whisper" || !bytes.Contains(got, []byte("RIFF....WAVE")) {
-		t.Fatalf("multipart: %q %v", name, err)
 	}
 }
 

@@ -21,6 +21,6 @@ The two nodes may have the same profile or different ones. With different profil
 | T05 | A file of A's image in the registry is corrupted, the image on A is deleted and the model is created again. The fetch fails on the digest, the image never appears on A's disk, and A builds instead. |
 | T06 | A new template: once it is ready, the tags of the older template are gone from the registry. |
 | T07 | A counter workload, whose state lives in GPU memory, is exported (`Exported`, reference, digest, Lease). A new pod with `kybernate.io/migrate-from` continues it: the counter goes on from where it stood, `status.migratedFrom` is set, and the artifact is deleted from the registry. |
-| T08 | Fencing: the old pod cannot run again (`takenBy` names the new pod), and a third pod with `migrate-from` does not start. |
-| T09 | An export nobody took is cancelled: the workload goes back to `Running` and keeps counting, and the Lease is gone. |
+| T08 | Fencing: the old pod cannot run again (`takenBy` names the new pod), and a third pod with `migrate-from` does not start. When the container of the new pod restarts, it starts fresh. After the new pod is deleted, the old pod still does not run. |
+| T09 | An export nobody took is cancelled: the workload goes back to `Running` and keeps counting. Its own pod holds the Lease, which goes with the pod. |
 | T10 | A StatefulSet pod with `kybernate.io/migrate-from: self` is exported and deleted. The pod the StatefulSet creates continues its count. |

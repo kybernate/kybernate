@@ -18,7 +18,7 @@ func TestTarRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(dir, "x.tar")
-	if err := tarDir(src, archive); err != nil {
+	if _, _, err := tarDir(src, archive); err != nil {
 		t.Fatal(err)
 	}
 	if err := untarIfPresent(archive, dst); err != nil {
@@ -46,7 +46,7 @@ func TestUntarStaysInsideRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(dir, "x.tar")
-	if err := tarDir(src, archive); err != nil {
+	if _, _, err := tarDir(src, archive); err != nil {
 		t.Fatal(err)
 	}
 	// /run of the host must stay untouched.
@@ -81,7 +81,7 @@ func TestUntarRefusesADanglingSymlinkOutOfTheRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(dir, "x.tar")
-	if err := tarDir(src, archive); err != nil {
+	if _, _, err := tarDir(src, archive); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(outside, filepath.Join(root, "run")); err != nil {
@@ -101,7 +101,7 @@ func TestUntarReplacesASymlinkInsteadOfFollowingIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(dir, "x.tar")
-	if err := tarDir(src, archive); err != nil {
+	if _, _, err := tarDir(src, archive); err != nil {
 		t.Fatal(err)
 	}
 	victim := filepath.Join(outside, "victim")
@@ -137,7 +137,7 @@ func TestTarKeepsSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(dir, "x.tar")
-	if err := tarDir(src, archive); err != nil {
+	if _, _, err := tarDir(src, archive); err != nil {
 		t.Fatal(err)
 	}
 	if err := untarIfPresent(archive, dst); err != nil {

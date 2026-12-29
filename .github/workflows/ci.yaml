@@ -125,6 +125,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-qemu-action@v4
@@ -147,6 +149,7 @@ jobs:
             type=sha
             type=raw,value=${{ needs.release.outputs.version }},enable=${{ needs.release.outputs.version != '' }}
       - name: Build and push
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -160,22 +163,68 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  # Signs the pushed image with the identity of this workflow, without a key of
+  # our own. A job of its own, so that a build, which also runs for pull
+  # requests, cannot get a token to sign with.
+  sign:
+    name: Sign image
+    needs: [image]
+    if: ${{ !cancelled() && needs.image.result == 'success' && github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      id-token: write
+    steps:
+      - uses: sigstore/cosign-installer@v4.1.4
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Sign and verify
+        env:
+          IMAGE: ghcr.io/kybernate/node-agent@${{ needs.image.outputs.digest }}
+          IDENTITY: https://github.com/${{ github.workflow_ref }}
+        run: |
+          cosign sign --yes "$IMAGE"
+          cosign verify "$IMAGE" --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+
+  # Only after the image is signed, so that a released chart never names an
+  # unsigned one.
   chart:
     name: Publish Helm chart
-    needs: [release, image]
-    if: ${{ !cancelled() && needs.image.result == 'success' && needs.release.outputs.version != '' }}
+    needs: [release, image, sign]
+    if: ${{ !cancelled() && needs.sign.result == 'success' && needs.release.outputs.version != '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+      id-token: write
     steps:
       - uses: actions/checkout@v7
       - uses: azure/setup-helm@v5
-      - name: Package and push to GHCR
+      - uses: sigstore/cosign-installer@v4.1.4
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Package, push to GHCR and sign
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.release.outputs.version }}
+          IDENTITY: https://github.com/${{ github.workflow_ref }}
         run: |
+          set -o pipefail
           helm package charts/kybernate --version "$VERSION" --app-version "$VERSION"
           echo "$GHCR_TOKEN" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
-          helm push "kybernate-${VERSION}.tgz" oci://ghcr.io/kybernate/charts
+          helm push "kybernate-${VERSION}.tgz" oci://ghcr.io/kybernate/charts 2>&1 | tee push.log
+          DIGEST="$(grep -oE 'sha256:[0-9a-f]{64}' push.log | head -1)"
+          [[ -n "$DIGEST" ]] || { echo "helm push reported no digest" >&2; exit 1; }
+          CHART="ghcr.io/kybernate/charts/kybernate@${DIGEST}"
+          cosign sign --yes "$CHART"
+          cosign verify "$CHART" --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null

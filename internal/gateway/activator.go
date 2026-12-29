@@ -65,6 +65,7 @@ type Activator struct {
 	scheduling map[types.NamespacedName]bool
 	noRoom     map[types.NamespacedName]bool
 	wantBuilds map[buildKey]bool
+	rechecks   map[types.NamespacedName]bool // models OnDone is due for, see doneSoon
 	// forced are models that get a replica without waiting requests: for
 	// minReplicas or an action of a user.
 	forced map[types.NamespacedName]bool
@@ -295,9 +296,7 @@ func (a *Activator) work(ctx context.Context, node string, q *nodeQueue) {
 			}
 		}
 		if a.backingOff(t) {
-			if a.OnDone != nil {
-				a.OnDone(t.model)
-			}
+			a.doneSoon(t.model)
 			continue
 		}
 		var err error
@@ -319,10 +318,40 @@ func (a *Activator) work(ctx context.Context, node string, q *nodeQueue) {
 		case err == nil:
 			a.record(t, nil)
 		}
-		if a.OnDone != nil {
+		if errors.Is(err, errNothingToDo) {
+			a.doneSoon(t.model)
+		} else if a.OnDone != nil {
 			a.OnDone(t.model)
 		}
 	}
+}
+
+// recheckDelay is how long the controller waits before it looks again at a
+// model whose task had nothing to do yet.
+const recheckDelay = 2 * time.Second
+
+// doneSoon calls OnDone after a while. The controller asks for the same
+// task again as long as it is wanted, so calling at once would make the two
+// spin until the pods change.
+func (a *Activator) doneSoon(key types.NamespacedName) {
+	if a.OnDone == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.rechecks == nil {
+		a.rechecks = map[types.NamespacedName]bool{}
+	}
+	if a.rechecks[key] {
+		return
+	}
+	a.rechecks[key] = true
+	time.AfterFunc(recheckDelay, func() {
+		a.mu.Lock()
+		delete(a.rechecks, key)
+		a.mu.Unlock()
+		a.OnDone(key)
+	})
 }
 
 // Schedule picks the node for a replica of the model and queues the start
@@ -367,13 +396,10 @@ func (a *Activator) Schedule(ctx context.Context, key types.NamespacedName, kind
 		c := choices[0]
 		if c.Action == scheduler.Build || c.Action == scheduler.Fetch {
 			a.Log.Info("preparing the image on another node, no node with an image has room", "model", key.String(), "node", c.Node, "how", c.Action)
-			a.mu.Lock()
-			if a.wantBuilds == nil {
-				a.wantBuilds = map[buildKey]bool{}
-			}
-			a.wantBuilds[buildKey{key, c.Node}] = true
-			a.mu.Unlock()
-			if a.OnDone != nil {
+			known := a.BuildWanted(key, c.Node)
+			a.WantBuild(key, c.Node)
+			// The controller asks again until the image is there.
+			if !known && a.OnDone != nil {
 				a.OnDone(key)
 			}
 			return

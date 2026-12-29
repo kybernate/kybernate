@@ -23,6 +23,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +37,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
+)
+
+// Limits of the warm-up, the same as those of the Model's API. They keep a
+// build from taking the memory of the gateway, which runs it.
+const (
+	MaxInputTokens  = 1 << 20
+	maxOutputTokens = 1 << 20
+	maxRequests     = 10000
+	maxConcurrency  = 1024
 )
 
 // connectionsClosed is how long the server gets to close the connections of
@@ -75,6 +85,8 @@ type Options struct {
 type Result struct {
 	// Image is the name of the image.
 	Image string
+	// Resumed reports that an earlier build had asked for the image already.
+	Resumed bool
 	// WarmUp is the duration of the warm-up.
 	WarmUp time.Duration
 	// SuspendSeconds and ParkSeconds as reported by the GPUWorkload.
@@ -84,9 +96,26 @@ type Result struct {
 // Build waits until the build pod is ready, warms the server up, waits until
 // it is idle and writes it to disk. The pod must carry
 // kybernate.io/keep-image: "true".
-func (b *Builder) Build(ctx context.Context, o Options) (Result, error) {
-	var res Result
+func (b *Builder) Build(ctx context.Context, o Options) (res Result, err error) {
+	// The gateway serves all models; a build must not end it.
+	defer func() {
+		if p := recover(); p != nil {
+			b.Log.Error("build panicked", "pod", o.Namespace+"/"+o.Pod, "panic", p, "stack", string(debug.Stack()))
+			err = errors.New("the build failed with an internal error, see the log")
+		}
+	}()
 	key := types.NamespacedName{Namespace: o.Namespace, Name: o.Pod}
+	// A build that was interrupted, for example by a restart of the gateway,
+	// may have asked for the image already. The pod does not become ready
+	// again then.
+	if asked, err := b.askedForImage(ctx, key); err != nil {
+		return res, err
+	} else if asked {
+		b.Log.Info("the image was asked for already", "pod", key.String())
+		res, err = b.finish(ctx, key)
+		res.Resumed = true
+		return res, err
+	}
 	pod, err := b.waitReady(ctx, key)
 	if err != nil {
 		return res, err
@@ -122,6 +151,33 @@ func (b *Builder) Build(ctx context.Context, o Options) (Result, error) {
 	if err := sleep(ctx, connectionsClosed); err != nil {
 		return res, err
 	}
+	warmUp := res.WarmUp
+	res, err = b.finish(ctx, key)
+	res.WarmUp = warmUp
+	return res, err
+}
+
+// askedForImage reports whether the workload of the pod is being written to
+// disk, or was, by an earlier build.
+func (b *Builder) askedForImage(ctx context.Context, key types.NamespacedName) (bool, error) {
+	pod, w := &corev1.Pod{}, &v1alpha1.GPUWorkload{}
+	if err := b.Client.Get(ctx, key, pod); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	if err := b.Client.Get(ctx, key, w); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	// The GPUWorkload of an earlier pod of the same name may still exist.
+	for _, o := range w.OwnerReferences {
+		if o.Kind == "Pod" && o.UID != pod.UID {
+			return false, nil
+		}
+	}
+	return w.Spec.State == v1alpha1.WorkloadDisk && pod.Annotations["kybernate.io/keep-image"] == "true", nil
+}
+
+// finish writes the image.
+func (b *Builder) finish(ctx context.Context, key types.NamespacedName) (res Result, err error) {
 	w, err := b.toDisk(ctx, key)
 	if err != nil {
 		return res, err
@@ -171,6 +227,10 @@ func (b *Builder) model(ctx context.Context, base string) (string, error) {
 
 // warmUp sends synthetic requests of about n prompt tokens, concurrently.
 func (b *Builder) warmUp(ctx context.Context, base, model string, n int, o Options) error {
+	n = min(max(n, 1), MaxInputTokens)
+	o.Output = min(max(o.Output, 1), maxOutputTokens)
+	o.Requests = min(max(o.Requests, 1), maxRequests)
+	o.Concurrency = min(max(o.Concurrency, 1), maxConcurrency)
 	prompt := strings.TrimSpace(strings.Repeat("Kybernate warms up the server. ", n/6+1))
 	body, _ := json.Marshal(map[string]any{
 		"model": model, "max_tokens": o.Output, "temperature": 0,
@@ -179,7 +239,7 @@ func (b *Builder) warmUp(ctx context.Context, base, model string, n int, o Optio
 	start := time.Now()
 	var wg sync.WaitGroup
 	errs := make(chan error, o.Requests)
-	sem := make(chan struct{}, max(1, o.Concurrency))
+	sem := make(chan struct{}, o.Concurrency)
 	for range o.Requests {
 		wg.Add(1)
 		sem <- struct{}{}
@@ -221,7 +281,7 @@ func (b *Builder) inFlight(ctx context.Context, base string) (float64, bool, err
 		return 0, false, err
 	}
 	req.Close = true
-	resp, err := b.HTTP.Do(req)
+	resp, err := b.do(req)
 	if err != nil {
 		return 0, false, err
 	}
@@ -286,13 +346,13 @@ func (b *Builder) get(ctx context.Context, url string, into any) error {
 		return err
 	}
 	req.Close = true
-	resp, err := b.HTTP.Do(req)
+	resp, err := b.do(req)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GET %s: %s", url, resp.Status)
+		return fmt.Errorf("GET %s: %d %s", url, resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 	// The build pod answers; it runs the image of the model's owner.
 	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(into)
@@ -305,16 +365,28 @@ func (b *Builder) post(ctx context.Context, url string, body []byte) error {
 	}
 	req.Close = true
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.HTTP.Do(req)
+	resp, err := b.do(req)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("POST %s: %s: %s", url, resp.Status, strings.TrimSpace(string(msg)))
+		// The answer goes to the log only: the error ends up in the status
+		// of the Model.
+		b.Log.Warn("the server refused a warm-up request", "url", url, "status", resp.StatusCode, "answer", strings.TrimSpace(string(msg)))
+		return fmt.Errorf("POST %s: %d %s", url, resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 	return nil
+}
+
+// do sends a request to the server without following redirects: the owner of
+// the model controls the server and must not steer the gateway to other
+// addresses.
+func (b *Builder) do(req *http.Request) (*http.Response, error) {
+	c := *b.HTTP
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return c.Do(req)
 }
 
 func sleep(ctx context.Context, d time.Duration) error {

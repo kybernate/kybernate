@@ -22,35 +22,36 @@ import (
 type Config struct {
 	// NodeName is the node the agent runs on, from the environment
 	// variable NODE_NAME.
-	NodeName           string
-	HealthAddr         string
-	Interval           time.Duration
-	PendingInterval    time.Duration
-	PodResourcesSocket string
-	GPUResources       string
-	DevicePlugin       bool
-	DevicePluginDir    string
-	DeviceResource     string
-	DeviceStrategy     string
-	CDIKind            string
-	CDISpecDirs        string
-	Leases             bool
-	RuntimeClass       string
-	LeaseResource      string
-	SlotsPerGPU        int
-	NRISocket          string
-	CUDACheckpoint     string
-	HostCUDACheckpoint string
-	HostLauncher       string
-	LaunchJob          bool
-	ContainerdSocket   string
-	ShimHandler        string
-	ImageDir           string
-	RAMBudget          string
-	DiskBudget         string
-	CheckpointTimeout  time.Duration
-	ProcRoot           string
-	Registry           registry.Config
+	NodeName            string
+	HealthAddr          string
+	Interval            time.Duration
+	PendingInterval     time.Duration
+	PodResourcesSocket  string
+	GPUResources        string
+	DevicePlugin        bool
+	DevicePluginDir     string
+	DeviceResource      string
+	DeviceStrategy      string
+	CDIKind             string
+	CDISpecDirs         string
+	Leases              bool
+	RuntimeClass        string
+	LeaseResource       string
+	SlotsPerGPU         int
+	NRISocket           string
+	CUDACheckpoint      string
+	HostCUDACheckpoint  string
+	HostLauncher        string
+	LaunchJob           bool
+	ContainerdSocket    string
+	ShimHandler         string
+	ImageDir            string
+	RAMBudget           string
+	DiskBudget          string
+	NamespaceDiskBudget string
+	CheckpointTimeout   time.Duration
+	ProcRoot            string
+	Registry            registry.Config
 }
 
 // RegisterFlags binds the settings to flags of fs, with their defaults.
@@ -79,6 +80,7 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.StringVar(&c.ShimHandler, "shim-handler", workload.DefaultShimHandler, "containerd runtime handler of Kybernate's shim; only containers of pods with it can go to disk")
 	fs.StringVar(&c.ImageDir, "image-dir", "/var/lib/kybernate/images", "directory of the images on the node's disk, the same path on the host and in the agent's container")
 	fs.StringVar(&c.RAMBudget, "ram-budget", "", "limit for the host memory of suspended workloads, for example 200Gi or 50% of the host memory; empty means no limit")
+	fs.StringVar(&c.NamespaceDiskBudget, "disk-budget-per-namespace", "", "limit for the size of the images of each namespace on disk, in the form of --disk-budget; empty means no limit")
 	fs.StringVar(&c.DiskBudget, "disk-budget", "", "limit for the size of all images on disk, for example 1Ti or 80% of the file system of --image-dir; empty means no limit")
 	fs.DurationVar(&c.CheckpointTimeout, "checkpoint-timeout", checkpoint.DefaultTimeout, "how long one checkpoint step of a process may take before it fails")
 	fs.StringVar(&c.ProcRoot, "proc", "/proc", "proc file system of the host; the agent needs the host's PID namespace")

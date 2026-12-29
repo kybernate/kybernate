@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,10 +13,10 @@ import (
 	"github.com/containerd/nri/pkg/stub"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/kybernate/kybernate/api/v1alpha1"
-	"github.com/kybernate/kybernate/internal/lease"
 )
 
 // DefaultNRISocket is containerd's NRI socket.
@@ -81,92 +80,74 @@ func (m *Manager) NRIState() (bool, string) {
 	return st.connected, st.problem
 }
 
-// Synchronize recovers the leases of running containers when the plugin
-// (re)connects. The GPUWorkload status holds the current state, the
-// container annotations the state at creation.
+// Synchronize learns which containers run when the plugin (re)connects. A
+// container the manager knows keeps its state: a change of it may be under
+// way right now. The others ran before the agent started; their annotations
+// tell which GPUs they see, and recoverPod finds out which they hold.
+//
+// containerd waits only seconds for the answer, so nothing here asks the API
+// server or the driver.
 func (m *Manager) Synchronize(ctx context.Context, sandboxes []*api.PodSandbox, containers []*api.Container) ([]*api.ContainerUpdate, error) {
 	m.init()
 	pods := make(map[string]*api.PodSandbox, len(sandboxes))
 	for _, sb := range sandboxes {
 		pods[sb.GetId()] = sb
 	}
+	listed := map[string]bool{}
 	for _, ctr := range containers {
-		ann := ctr.GetAnnotations()
-		visible := splitList(ann[AnnotationVisibleGPUs])
 		if !running(ctr) {
 			continue
 		}
+		listed[ctr.GetId()] = true
+		m.mu.Lock()
+		_, known := m.containers[ctr.GetId()]
+		m.mu.Unlock()
+		if known {
+			continue
+		}
+		ann := ctr.GetAnnotations()
+		visible := splitList(ann[AnnotationVisibleGPUs])
+		sb := pods[ctr.GetPodSandboxId()]
 		if len(visible) == 0 {
-			m.detectMissedContainer(ctx, pods[ctr.GetPodSandboxId()], ctr)
+			m.detectMissedContainer(ctx, sb, ctr)
 			continue
 		}
-		sb, ok := pods[ctr.GetPodSandboxId()]
-		if !ok {
+		if sb == nil {
 			m.Log.Warn("cannot tell the pod of a container with GPUs", "container", ctr.GetName(), "id", ctr.GetId())
-			continue
+			sb = &api.PodSandbox{}
 		}
-		key, uid := podKey{Namespace: sb.GetNamespace(), Name: sb.GetName()}, types.UID(sb.GetUid())
 		c := &container{
-			Pod: key, PodUID: uid, Name: ctr.GetName(), ID: ctr.GetId(),
+			Pod:  podKey{Namespace: sb.GetNamespace(), Name: sb.GetName(), UID: types.UID(sb.GetUid())},
+			Name: ctr.GetName(), ID: ctr.GetId(),
 			Count: parseCount(ann[AnnotationGPUCount]), Visible: visible, Physical: slices.Clone(visible),
 			Isolation: v1alpha1.IsolationStrict, Shim: sb.GetRuntimeHandler() == m.shimHandler(),
+			Job: ann[AnnotationLaunchedAsJob] == "true", Unverified: true,
 		}
-		if len(visible) > c.Count {
+		if len(visible) > c.Count || sb.GetAnnotations()[AnnotationIsolation] == string(v1alpha1.IsolationMigratable) {
 			c.Isolation = v1alpha1.IsolationMigratable
 		}
-		c.Job = ann[AnnotationLaunchedAsJob] == "true"
 		if devices := splitList(ann[AnnotationDeviceGPUs]); len(devices) > 0 {
 			c.Devices, c.Isolation = devices, v1alpha1.IsolationMigratable
 		}
-		phase := v1alpha1.PhaseRunning
-		if ann[AnnotationRestoreFrom] != "" {
-			phase = v1alpha1.PhaseSuspended
-		}
-		if w, err := m.getWorkload(ctx, key); err == nil {
-			for _, cl := range w.Status.Containers {
-				if cl.Name == c.Name && cl.ContainerID == c.ID {
-					c.Physical = slices.Clone(cl.PhysicalGPUs)
-					if w.Status.Isolation != "" {
-						c.Isolation = w.Status.Isolation
-					}
-				}
-			}
-			if w.Status.Phase != "" {
-				phase = w.Status.Phase
-			}
-		}
-		switch phase {
-		case v1alpha1.PhaseExporting:
-			// The push starts again.
-			phase = v1alpha1.PhaseDisk
-		case v1alpha1.PhaseSuspended, v1alpha1.PhaseWaiting, v1alpha1.PhaseDisk, v1alpha1.PhaseParking, v1alpha1.PhaseRestoring, v1alpha1.PhaseExported:
-			// No GPU held. A workload caught in the middle of moving to or
-			// from disk reports what the shim has done when asked next.
-			// A container restored from an image becomes Suspended once its
-			// processes are back.
-			if phase == v1alpha1.PhaseParking || (phase == v1alpha1.PhaseRestoring && c.Devices == nil) {
-				phase = v1alpha1.PhaseFailed
-			}
-		default:
-			c.Leased = slices.Clone(c.Physical[:min(c.Count, len(c.Physical))])
-			h := lease.Holder{Namespace: key.Namespace, Pod: key.Name, Container: c.Name, ContainerID: c.ID}
-			if err := m.Leases.Claim(h, c.Leased); err != nil {
-				m.Log.Error("recovering a lease failed", "pod", key.Namespace+"/"+key.Name, "container", c.Name, "error", err)
-			}
-		}
 		m.mu.Lock()
 		m.containers[c.ID] = c
-		if _, ok := m.phases[key]; !ok {
-			m.phases[key] = phase
-			if phase == v1alpha1.PhaseFailed {
-				m.messages[key] = "the node agent restarted while the workload moved to or from disk; delete the pod"
-			}
-			if phase == v1alpha1.PhaseSuspended {
-				m.suspended[key] = m.now()
-			}
-		}
 		m.mu.Unlock()
-		m.Log.Info("workload recovered", "pod", key.Namespace+"/"+key.Name, "container", c.Name, "phase", phase, "leased", c.Leased)
+		m.Log.Info("found a container with GPUs", "pod", c.Pod.String(), "container", c.Name, "id", c.ID)
+	}
+	// Containers that ended while the connection was down.
+	m.mu.Lock()
+	var missing []string
+	for id := range m.containers {
+		if !listed[id] {
+			missing = append(missing, id)
+		}
+	}
+	m.synced = true
+	m.mu.Unlock()
+	for _, id := range missing {
+		if pids, err := m.Procs.ContainerPIDs(id); err == nil && len(pids) == 0 {
+			m.forget(id, "ended while containerd was not connected")
+		}
 	}
 	m.Kick()
 	return nil, nil
@@ -201,9 +182,9 @@ func (m *Manager) detectMissedContainer(ctx context.Context, sb *api.PodSandbox,
 	if count == 0 {
 		return
 	}
-	key := podKey{Namespace: pod.Namespace, Name: pod.Name}
+	key := keyOf(pod)
 	m.mu.Lock()
-	m.containers[ctr.GetId()] = &container{Pod: key, PodUID: pod.UID, Name: ctr.GetName(), ID: ctr.GetId(), Isolation: isolation, Count: count}
+	m.containers[ctr.GetId()] = &container{Pod: key, Name: ctr.GetName(), ID: ctr.GetId(), Isolation: isolation, Count: count}
 	m.phases[key] = v1alpha1.PhaseFailed
 	m.messages[key] = "the container was created while the node agent was not running and has no GPU; delete the pod to get GPUs"
 	m.mu.Unlock()
@@ -260,13 +241,13 @@ func (m *Manager) CreateContainer(ctx context.Context, sandbox *api.PodSandbox, 
 	if count == 0 {
 		return nil, nil, nil
 	}
-	key := podKey{Namespace: pod.Namespace, Name: pod.Name}
-	c := &container{Pod: key, PodUID: pod.UID, Name: ctr.GetName(), ID: ctr.GetId(), Isolation: isolation, Count: count,
+	key := keyOf(pod)
+	c := &container{Pod: key, Name: ctr.GetName(), ID: ctr.GetId(), Isolation: isolation, Count: count,
 		Shim: sandbox.GetRuntimeHandler() == m.shimHandler()}
 	restoreAdj := &api.ContainerAdjustment{}
 	restored, err := m.migrateFrom(ctx, pod, c, restoreAdj)
 	if !restored {
-		restored, err = m.restoreFrom(pod, c, restoreAdj)
+		restored, err = m.restoreFrom(ctx, pod, c, restoreAdj)
 	}
 	if restored {
 		if err != nil {
@@ -399,6 +380,9 @@ func sleep(ctx context.Context, d time.Duration) {
 	case <-t.C:
 	}
 }
+
+// errUnverified refuses new leases right after the start of the agent.
+var errUnverified = errors.New("the node agent is still checking which GPUs are in use after its start; the kubelet tries again")
 
 var errNoProcess = errors.New("no CUDA process to suspend yet; the workload must have initialized CUDA")
 

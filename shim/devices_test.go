@@ -16,7 +16,7 @@ func TestWriteMeta(t *testing.T) {
 		Process:     &specs.Process{Env: []string{"PATH=/bin", "CUDA_VISIBLE_DEVICES=GPU-a,GPU-b,GPU-c"}},
 		Annotations: map[string]string{"kybernate.io/gpu-count": "2"},
 	}
-	if err := writeMeta(spec, dir); err != nil {
+	if err := writeMeta(spec, dir, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, metaFile))
@@ -38,7 +38,7 @@ func TestWriteMetaPrefersTheAnnotation(t *testing.T) {
 		Process:     &specs.Process{Env: []string{"CUDA_VISIBLE_DEVICES=0,1"}},
 		Annotations: map[string]string{"kybernate.io/visible-gpus": "GPU-a,GPU-b"},
 	}
-	if err := writeMeta(spec, dir); err != nil {
+	if err := writeMeta(spec, dir, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(filepath.Join(dir, metaFile))

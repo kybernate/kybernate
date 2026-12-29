@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"mime"
-	"mime/multipart"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -32,8 +30,9 @@ type Proxy struct {
 	// MaxBody limits the size of a request body, 64 MiB by default.
 	MaxBody int64
 	// MaxBodyInFlight limits the request bodies the gateway holds at once,
-	// while it reads them and while they wait for a replica. A request
-	// beyond it gets 429. 192 MiB by default.
+	// while it reads them and while they wait for a replica. Only what was
+	// read counts, not what a client announces. A request beyond it gets 429.
+	// 192 MiB by default.
 	MaxBodyInFlight int64
 	// BodyTimeout limits how long reading a request body takes, 5 minutes by
 	// default.
@@ -88,34 +87,41 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request body too large")
 		return
 	}
-	// Hold room for the whole body before reading it: its length, or the
-	// limit if the client does not tell it.
-	reserved := limit
-	if r.ContentLength >= 0 {
-		reserved = r.ContentLength
-	}
-	if !p.reserve(reserved) {
-		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "the gateway holds too many request bodies, try again")
+	// The body names the model, but a key that no model takes is refused
+	// before anything of the body is held.
+	if !p.Router.MayRequest(bearer(r)) {
+		w.Header().Set("Connection", "close")
+		writeError(w, http.StatusUnauthorized, "invalid_api_key", "the API key is missing or not valid for any model")
 		return
 	}
-	defer p.release(reserved)
 	timeout := p.BodyTimeout
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
 	}
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(timeout))
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, min(limit, reserved)))
+	body, reserved, err := p.readBody(r, limit)
+	defer func() { p.release(reserved) }()
 	_ = rc.SetReadDeadline(time.Time{})
 	if err != nil {
-		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request body too large or unreadable")
+		// The rest of the body is not read.
+		w.Header().Set("Connection", "close")
+		switch {
+		case errors.Is(err, errBudget):
+			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "the gateway holds too many request bodies, try again")
+		case errors.Is(err, errTooLarge):
+			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request body too large")
+		default:
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "the request body could not be read")
+		}
 		return
 	}
-	name, err := modelOf(r.Header.Get("Content-Type"), body)
-	if err != nil || name == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "the request names no model")
+	model, err := findModel(r.Header.Get("Content-Type"), body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	name := model.name
 	key, served, ok := p.Router.Lookup(name)
 	if !ok {
 		writeError(w, http.StatusNotFound, "model_not_found", fmt.Sprintf("the model %q does not exist", name))
@@ -125,13 +131,6 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 		p.Metrics.ObserveRequest(name, http.StatusUnauthorized, time.Since(start), 0, false)
 		writeError(w, http.StatusUnauthorized, "invalid_api_key", "the API key is missing or not valid for this model")
 		return
-	}
-	// The server knows the model by its name without the namespace.
-	if served != name {
-		if body, err = withModel(r.Header.Get("Content-Type"), body, served); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "the request could not be read")
-			return
-		}
 	}
 	t, err := p.Router.Acquire(r.Context(), key)
 	if err != nil {
@@ -156,6 +155,12 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 			pr.Out.Host = t.Addr
 			pr.SetXForwarded()
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			if resp.StatusCode == http.StatusSwitchingProtocols {
+				return errors.New("the replica switched protocols")
+			}
+			return nil
+		},
 		FlushInterval: -1,
 		Transport:     p.Transport,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -163,38 +168,29 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadGateway, "bad_gateway", "the replica did not answer")
 		},
 	}
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	r.ContentLength = int64(len(body))
-	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	// The server knows the model by its name without the namespace. Only
+	// the name is replaced; the rest of the body is forwarded as it came.
+	if served != name {
+		value := model.encode(served)
+		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body[:model.start]), bytes.NewReader(value), bytes.NewReader(body[model.end:])))
+		r.ContentLength = int64(len(body) - (model.end - model.start) + len(value))
+	} else {
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		r.ContentLength = int64(len(body))
+	}
+	r.TransferEncoding = nil
+	r.Header.Set("Content-Length", strconv.FormatInt(r.ContentLength, 10))
+	// The key is for the gateway, not for the owner of the model. A
+	// connection switched to another protocol would bypass the checks of
+	// the gateway.
+	r.Header.Del("Authorization")
+	r.Header.Del("Upgrade")
 	rp.ServeHTTP(rec, r)
 	var ttfb time.Duration
 	if !rec.first.IsZero() {
 		ttfb = rec.first.Sub(start)
 	}
 	p.Metrics.ObserveRequest(name, rec.code, t.Queued, ttfb, t.Cold)
-}
-
-// modelOf reads the field model of a JSON or multipart request.
-func modelOf(contentType string, body []byte) (string, error) {
-	mt, params, _ := mime.ParseMediaType(contentType)
-	if strings.HasPrefix(mt, "multipart/") {
-		mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
-		for {
-			part, err := mr.NextPart()
-			if err != nil {
-				return "", err
-			}
-			if part.FormName() == "model" {
-				b, err := io.ReadAll(io.LimitReader(part, 1024))
-				return strings.TrimSpace(string(b)), err
-			}
-		}
-	}
-	var req struct {
-		Model string `json:"model"`
-	}
-	err := json.Unmarshal(body, &req)
-	return req.Model, err
 }
 
 // bearer returns the token of the Authorization header.
@@ -204,52 +200,6 @@ func bearer(r *http.Request) string {
 		return strings.TrimSpace(h[7:])
 	}
 	return ""
-}
-
-// withModel replaces the field model of a JSON or multipart request.
-// Multipart bodies keep their boundary, so the Content-Type stays valid.
-func withModel(contentType string, body []byte, model string) ([]byte, error) {
-	mt, params, _ := mime.ParseMediaType(contentType)
-	if !strings.HasPrefix(mt, "multipart/") {
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(body, &fields); err != nil {
-			return nil, err
-		}
-		name, _ := json.Marshal(model)
-		fields["model"] = name
-		return json.Marshal(fields)
-	}
-	var out bytes.Buffer
-	mw := multipart.NewWriter(&out)
-	if err := mw.SetBoundary(params["boundary"]); err != nil {
-		return nil, err
-	}
-	mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
-	for {
-		part, err := mr.NextPart()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		pw, err := mw.CreatePart(part.Header)
-		if err != nil {
-			return nil, err
-		}
-		if part.FormName() == "model" {
-			_, err = io.WriteString(pw, model)
-		} else {
-			_, err = io.Copy(pw, part)
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := mw.Close(); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
 }
 
 // firstByte records the status and the time of the first byte of the body.

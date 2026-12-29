@@ -233,7 +233,7 @@ func TestExportAndMigrate(t *testing.T) {
 	if _, err := e.migrate("counter-new", "counter"); err == nil || !strings.Contains(err.Error(), "fetching") {
 		t.Fatalf("first create: %v", err)
 	}
-	if l := e.lease("counter"); holder(l) != "uid-counter-new" || l.Annotations[annotationTakenBy] != "ml/counter-new" || len(l.OwnerReferences) != 1 {
+	if l := e.lease("counter"); holder(l) != "uid-counter-new" || l.Annotations[annotationTakenBy] != "ml/counter-new" || len(l.OwnerReferences) != 0 {
 		t.Fatalf("lease after the take %+v", l)
 	}
 	var adj *api.ContainerAdjustment
@@ -247,11 +247,12 @@ func TestExportAndMigrate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasSuffix(adj.GetAnnotations()[AnnotationRestoreFrom], "/ml/counter-uidcounter/main") {
+	image := filepath.Base(filepath.Dir(adj.GetAnnotations()[AnnotationRestoreFrom]))
+	if !strings.HasPrefix(image, "counter-uidcounter-") {
 		t.Fatalf("restores from %v", adj.GetAnnotations())
 	}
 	w := e.waitPhase("counter-new", v1alpha1.PhaseRunning)
-	if w.Status.MigratedFrom != "ml/counter" || w.Status.Image != "counter-uidcounter" {
+	if w.Status.MigratedFrom != "ml/counter" || w.Status.Image != image {
 		t.Fatalf("status %+v", w.Status)
 	}
 	// The artifact goes once the workload runs.
@@ -278,7 +279,7 @@ func TestExportAndMigrate(t *testing.T) {
 	if err := e.c.Create(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ml"}}); err != nil {
 		t.Fatal(err)
 	}
-	dir := e.m.imageDir("ml", "counter-uidcounter", "main")
+	dir := e.m.imageDir("ml", image, "main")
 	e.m.PruneImages(context.Background())
 	if !exists(dir) {
 		t.Fatal("the image went while its pod exists")
@@ -305,11 +306,12 @@ func TestExportCanBeCancelled(t *testing.T) {
 	if w.Status.Export != nil {
 		t.Fatalf("export left %+v", w.Status.Export)
 	}
-	if e.lease("counter") != nil {
-		t.Fatal("the Lease stayed")
+	// The Lease now goes with the source pod.
+	if l := e.lease("counter"); holder(l) != "uid-counter" || len(l.OwnerReferences) != 1 || l.OwnerReferences[0].UID != "uid-counter" {
+		t.Fatalf("lease %+v", l)
 	}
-	// A pod that wanted to take it over now finds nothing.
-	if _, err := e.migrate("late", "counter"); err == nil || !strings.Contains(err.Error(), "has not exported") {
+	// A pod that wanted to take it over comes too late.
+	if _, err := e.migrate("late", "counter"); err == nil || !strings.Contains(err.Error(), "continued by pod ml/counter already") {
 		t.Fatalf("late take: %v", err)
 	}
 }
@@ -410,35 +412,34 @@ func TestPushReplacesAnImageWhoseFetchFailed(t *testing.T) {
 }
 
 // The users of a namespace can change the migration Lease. A pod still
-// continues only the export of its own namespace: the reference in the Lease
-// is ignored, and a source UID that would leave the image directory is
-// refused.
-func TestMigrationIgnoresTheReferenceInTheLease(t *testing.T) {
+// continues only the export of its own namespace: a reference to anything
+// else is refused, and so is a source UID that would leave the image
+// directory.
+func TestMigrationRefusesAForeignReferenceInTheLease(t *testing.T) {
 	reg := registrytest.New()
 	defer reg.Close()
 	e := registryEnv(t, reg, "prof1")
 	e.exportCounter()
 	l := e.lease("counter")
-	l.Annotations[annotationReference] = reg.Host() + "/kyb/workloads/other/secret:abc"
-	if err := e.c.Update(context.Background(), l); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.migrate("counter-new", "counter"); err == nil || !strings.Contains(err.Error(), "fetching") {
-		t.Fatalf("first create: %v", err)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		tr := lastTransfer(e)
-		if tr.Direction == v1alpha1.TransferFetch && tr.Phase != v1alpha1.TransferRunning {
-			if tr.Reference != e.m.Registry.WorkloadRef("ml", "counter", "uidcounter") {
-				t.Fatalf("fetched %s", tr.Reference)
-			}
-			break
+	own := l.Annotations[annotationReference]
+	for _, ref := range []string{
+		reg.Host() + "/kyb/workloads/other/secret:abc",
+		reg.Host() + "/kyb/workloads/ml/other:uidother-1",
+		own + "/../../x",
+		own + "-latest",
+		"",
+	} {
+		l := e.lease("counter")
+		l.Annotations[annotationReference] = ref
+		if err := e.c.Update(context.Background(), l); err != nil {
+			t.Fatal(err)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("no fetch")
+		if _, err := e.migrate("counter-new", "counter"); err == nil || !strings.Contains(err.Error(), "which is no export of pod") {
+			t.Fatalf("reference %q: %v", ref, err)
 		}
-		time.Sleep(20 * time.Millisecond)
+	}
+	if tr := lastTransfer(e); tr.Direction == v1alpha1.TransferFetch {
+		t.Fatalf("fetched %+v", tr)
 	}
 }
 

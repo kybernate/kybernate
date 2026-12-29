@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -53,6 +54,7 @@ func (m *Manager) PruneImages(ctx context.Context) {
 	if m.ImageDir == "" || m.Client == nil {
 		return
 	}
+	m.prunePartial()
 	metas, _ := filepath.Glob(filepath.Join(m.ImageDir, "*", "*", "*", imageMetaFile))
 	for _, p := range metas {
 		dir := filepath.Dir(p)
@@ -80,6 +82,46 @@ func (m *Manager) PruneImages(ctx context.Context) {
 	}
 }
 
+// partialAge is how long a directory without a description must be untouched
+// before it counts as left behind.
+const partialAge = 10 * time.Minute
+
+// prunePartial deletes what an interrupted write left behind: directories
+// without a description that belong to no container of this node.
+func (m *Manager) prunePartial() {
+	if !m.Recovered() {
+		return
+	}
+	m.mu.Lock()
+	used := map[string]bool{}
+	for _, c := range m.containers {
+		used[m.imageDir(c.Pod.Namespace, c.Pod.Name, c.Name)] = true
+	}
+	m.mu.Unlock()
+	dirs, _ := filepath.Glob(filepath.Join(m.ImageDir, "*", "*", "*"))
+	for _, dir := range dirs {
+		if strings.HasPrefix(filepath.Base(filepath.Dir(filepath.Dir(dir))), ".") {
+			continue // a fetch in progress
+		}
+		image := strings.TrimSuffix(strings.TrimSuffix(dir, ".work"), ".restore")
+		fi, err := os.Lstat(dir)
+		if err != nil || !fi.IsDir() || used[image] || m.now().Sub(fi.ModTime()) < partialAge {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(image, imageMetaFile)); !os.IsNotExist(err) {
+			continue
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			m.Log.Warn("deleting a partial image failed", "dir", dir, "error", err)
+			continue
+		}
+		_ = os.Remove(filepath.Dir(dir))
+		_ = os.Remove(filepath.Dir(filepath.Dir(dir)))
+		m.Log.Info("partial image deleted", "dir", dir)
+		m.changed()
+	}
+}
+
 // pruneImage deletes the image in dir for reason.
 func (m *Manager) pruneImage(dir string, im *imageMeta, reason string) {
 	if err := removeImage(dir); err != nil {
@@ -101,6 +143,9 @@ func (m *Manager) unneeded(ctx context.Context, im *imageMeta) string {
 			return "its namespace is gone"
 		}
 		return ""
+	}
+	if im.NamespaceUID != "" && im.NamespaceUID != ns.UID {
+		return "its namespace is gone, there is a new one of this name"
 	}
 	if im.For != "" {
 		// An exported workload goes with the pod that continues it.

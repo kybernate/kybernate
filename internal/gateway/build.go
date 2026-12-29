@@ -218,7 +218,10 @@ func (c *Controller) build(m *v1alpha1.Model, hash, node, pod string) {
 		c.mu.Unlock()
 	} else {
 		c.Log.Info("image built", "model", key.String(), "node", node, "image", res.Image, "warmUpSeconds", int(res.WarmUp.Seconds()), "parkSeconds", res.ParkSeconds)
-		c.Router.WithStats(key, func(s *demand.Stats) { s.Built(node, time.Since(start).Seconds()) })
+		// The time of a build this gateway saw only the end of says nothing.
+		if !res.Resumed {
+			c.Router.WithStats(key, func(s *demand.Stats) { s.Built(node, time.Since(start).Seconds()) })
+		}
 	}
 	if perr := retry.OnError(apiBackoff, func(err error) bool { return transient(err) || apierrors.IsConflict(err) }, func() error {
 		cur := &v1alpha1.Model{}

@@ -128,6 +128,9 @@ nodeAgent:
       # Limit for the size of all images on a node, for example 1Ti, or a
       # share of the file system of imageDir such as 80%.
       diskBudget: ""
+      # Limit for the size of the images of each namespace on a node, in the
+      # same form, so that one namespace cannot take the whole budget.
+      namespaceDiskBudget: ""
     # The annotation kybernate.io/isolation: migratable shows a container
     # every GPU of the pool. With requireNamespaceLabel, an admission
     # policy allows it only in namespaces labelled kybernate.io/migratable=true.
@@ -152,7 +155,7 @@ nodeAgent:
       cpu: 10m
       memory: 32Mi
     limits:
-      memory: 128Mi
+      memory: 256Mi
 
 # The gateway serves an OpenAI-compatible API for all Models of the cluster
 # and starts their replicas on demand: from standbys in host memory or from
@@ -240,9 +243,10 @@ registry:
   # one of the cluster's node agents pushed, not ones pushed by others with
   # access to the registry. Clusters that share images need the same key.
   signing:
-    enabled: false
-    # Secret with the key "key", at least 32 bytes. Empty creates one once,
-    # which stays when the chart is uninstalled.
+    enabled: true
+    # Secret with the key "key", at least 32 bytes. Empty: a job creates one
+    # once, before the node agents start. It stays when the chart is
+    # uninstalled.
     secretName: ""
   # Talk HTTP instead of HTTPS, only for test registries.
   plainHTTP: false

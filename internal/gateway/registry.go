@@ -336,14 +336,40 @@ func (c *Controller) pruneRegistry(m *v1alpha1.Model, hash string) {
 	}()
 }
 
+// forgetFetches ends the fetches of a deleted model on all nodes. A model of
+// the same name created soon after must neither wait for them nor build its
+// image because one of them failed.
+func (c *Controller) forgetFetches(ctx context.Context, key types.NamespacedName) {
+	c.mu.Lock()
+	for bk := range c.fetches {
+		if bk.model == key {
+			delete(c.fetches, bk)
+		}
+	}
+	c.mu.Unlock()
+	nodes := &v1alpha1.GPUNodeList{}
+	if err := c.Client.List(ctx, nodes); err != nil {
+		c.Log.Warn("ending the fetches of a deleted model failed", "model", key.String(), "error", err)
+		return
+	}
+	for i := range nodes.Items {
+		for _, f := range nodes.Items[i].Spec.FetchImages {
+			if f.Namespace == key.Namespace && f.Model == key.Name {
+				c.setFetch(ctx, nodes.Items[i].Name, f, false)
+			}
+		}
+	}
+}
+
 // forgetModel deletes the images of a deleted model from the registry. It
 // stops as soon as a model of the same name exists again, whose images
 // pruneRegistry then looks after. If the gateway is not running when a model
 // is deleted, its images stay; a retention rule of the registry covers them.
-func (c *Controller) forgetModel(key types.NamespacedName) {
+func (c *Controller) forgetModel(ctx context.Context, key types.NamespacedName) {
 	if c.Registry == nil {
 		return
 	}
+	c.forgetFetches(ctx, key)
 	repo := c.Registry.ModelRepository(key.Namespace, key.Name)
 	c.mu.Lock()
 	delete(c.pruned, key)

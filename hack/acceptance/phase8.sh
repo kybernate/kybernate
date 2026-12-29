@@ -298,9 +298,11 @@ rm -f "$stream"
 echo "--- T05 minReplicas keeps a replica running"
 k -n "$NS" patch model "$A" --type merge -p '{"spec":{"minReplicas":1}}' >/dev/null
 expect "a replica starts without a request" 300 running "$A" 1
-R2=$(k -n "$NS" get pods -l "kybernate.io/model=$A,kybernate.io/role=Replica" -o jsonpath='{.items[0].metadata.name}')
 sleep 45 # longer than idleAfter
 check "the replica is still running after idleAfter" running "$A" 1
+# Only now: the stream of T04 may have started a second replica, which ends
+# when it is idle.
+R2=$(k -n "$NS" get pods -l "kybernate.io/model=$A,kybernate.io/role=Replica" -o jsonpath='{.items[0].metadata.name}')
 act "$A" end-idle t05a
 expect "end-idle was handled" 60 action_done "$A" t05a end-idle
 check "end-idle kept the replica of minReplicas" bash -c "$KUBECTL -n $NS get pod $R2 >/dev/null 2>&1"

@@ -14,6 +14,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -69,7 +70,13 @@ func main() {
 	// CRIU dumps tmpfs mounts with tar and needs GNU tar. K3s puts its BusyBox
 	// tools first in the PATH it hands to containerd and its shims.
 	_ = os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:"+orig)
-	shim.RunShim(context.Background(), manager.NewShimManager("io.containerd.runc.v2"))
+	err := bridge(os.Args[1:], func() {
+		shim.RunShim(context.Background(), manager.NewShimManager("io.containerd.runc.v2"))
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "containerd-shim-kybernate-v2:", err)
+		os.Exit(1)
+	}
 }
 
 // lookPath finds an executable in the directories of path, or returns "".

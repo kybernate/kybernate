@@ -68,6 +68,7 @@ image-multiarch: ## Build the node-agent image for all platforms.
 helm-lint: ## Lint and render the Helm chart.
 	$(HELM) lint charts/kybernate
 	$(HELM) template kybernate charts/kybernate > /dev/null
+	$(HELM) template kybernate charts/kybernate --set gateway.enabled=true --set registry.repository=registry.example.com/kybernate > /dev/null
 
 .PHONY: clean
 clean:

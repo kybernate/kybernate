@@ -273,7 +273,9 @@ func TestDeletedPodReleasesItsLeases(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.m.ReconcileAll(context.Background())
-	// The pod is gone, but NRI never reported the container as stopped.
+	// The pod and its processes are gone, but NRI never reported the
+	// container as stopped.
+	delete(e.procs, "ctr-model-main")
 	if err := e.c.Delete(context.Background(), pod); err != nil {
 		t.Fatal(err)
 	}
@@ -429,6 +431,14 @@ func TestSynchronizeRecoversLeases(t *testing.T) {
 
 	if _, err := e.m.Synchronize(context.Background(), []*api.PodSandbox{sandbox}, []*api.Container{running}); err != nil {
 		t.Fatal(err)
+	}
+	if e.m.Recovered() {
+		t.Fatal("the leases count as known before anyone looked at the processes")
+	}
+	e.procs["c1"], e.tool.state[7] = []int{7}, checkpoint.StateRunning
+	e.m.ReconcileAll(context.Background())
+	if !e.m.Recovered() {
+		t.Fatal("the leases are not known after a round")
 	}
 	if h := e.m.LeaseHolders(); h["GPU-b"].Name != "model" || len(h) != 1 {
 		t.Fatalf("recovered leases = %+v", h)

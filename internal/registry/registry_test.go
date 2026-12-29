@@ -2,11 +2,20 @@ package registry
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"oras.land/oras-go/v2"
+	"oras.land/oras-go/v2/content"
+	"oras.land/oras-go/v2/registry/remote"
 
 	"github.com/kybernate/kybernate/internal/registry/registrytest"
 )
@@ -222,5 +231,128 @@ func TestSignedImages(t *testing.T) {
 
 	if _, err := New(Config{Repository: reg.Host() + "/kybernate", SigningKeyFile: filepath.Join(t.TempDir(), "missing")}); err == nil {
 		t.Fatal("a missing key file was accepted")
+	}
+}
+
+// Whoever may only push to the registry can point a tag at another signed
+// image of the same repository, but cannot make a node accept it.
+func TestSignatureCoversTheTag(t *testing.T) {
+	reg := registrytest.New()
+	defer reg.Close()
+	ctx := context.Background()
+	c := signingClient(t, reg, strings.Repeat("k", 40))
+	old, current := c.ModelRef("team", "llm", "aaaaaaaaaa", "profile"), c.ModelRef("team", "llm", "bbbbbbbbbb", "profile")
+	if _, err := c.Push(ctx, image(t), old, map[string]string{AnnotationProfile: "profile"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	r, err := remote.NewRepository(reg.Host() + "/kybernate/models/team/llm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.PlainHTTP = true
+	desc, err := r.Resolve(ctx, "aaaaaaaaaa-profile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Tag(ctx, desc, "bbbbbbbbbb-profile"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Pull(ctx, current, filepath.Join(t.TempDir(), "x"), nil); !errors.Is(err, ErrUnsigned) {
+		t.Fatalf("an old image was accepted under the tag of the current template: %v", err)
+	}
+	if _, err := c.Pull(ctx, old, filepath.Join(t.TempDir(), "y"), nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPullRefusesInvalidSizes(t *testing.T) {
+	reg := registrytest.New()
+	defer reg.Close()
+	ctx := context.Background()
+	c := client(t, reg)
+	ref := c.ModelRef("team", "llm", "a", "p")
+	if _, err := c.Push(ctx, image(t), ref, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	r, err := remote.NewRepository(reg.Host() + "/kybernate/models/team/llm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.PlainHTTP = true
+	_, b, err := oras.FetchBytes(ctx, r, "a-p", oras.DefaultFetchBytesOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int64{-1 << 40, 1<<63 - 1} {
+		var m ocispec.Manifest
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		m.Layers[len(m.Layers)-1].Size = size
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, raw)
+		if err := r.PushReference(ctx, d, strings.NewReader(string(raw)), "a-p"); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(t.TempDir(), "x")
+		_, err = c.Pull(ctx, ref, dst, func(_ map[string]string, size int64) error {
+			t.Errorf("size %d passed on", size)
+			return nil
+		})
+		if !errors.Is(err, ErrCorrupt) {
+			t.Errorf("size %d: %v", size, err)
+		}
+		if _, err := os.Stat(dst); !os.IsNotExist(err) {
+			t.Error("files were written")
+		}
+	}
+}
+
+// countingFile records how much was written between two flushes at most.
+type countingFile struct{ dirty, most int }
+
+func (c *countingFile) Write(b []byte) (int, error) {
+	c.dirty += len(b)
+	c.most = max(c.most, c.dirty)
+	return len(b), nil
+}
+
+func (c *countingFile) Sync() error { c.dirty = 0; return nil }
+
+func TestAFetchedFileDoesNotPileUpInMemory(t *testing.T) {
+	f := &countingFile{}
+	n, err := io.Copy(&flushingWriter{f: f}, io.LimitReader(zeros{}, 100<<20))
+	if err != nil || n != 100<<20 {
+		t.Fatalf("copied %d, %v", n, err)
+	}
+	if f.most > flushEvery+(1<<20) {
+		t.Fatalf("%d bytes waited to be written", f.most)
+	}
+}
+
+type zeros struct{}
+
+func (zeros) Read(b []byte) (int, error) { clear(b); return len(b), nil }
+
+func TestTagsOfAnUnknownRepositoryAreNone(t *testing.T) {
+	status := http.StatusNotFound
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"errors":[{"code":"NAME_UNKNOWN","message":"repository name not known to registry"}]}`))
+	}))
+	defer srv.Close()
+	c, err := New(Config{Repository: strings.TrimPrefix(srv.URL, "http://") + "/kyb", PlainHTTP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tags, err := c.Tags(context.Background(), c.ModelRepository("team", "none")); err != nil || len(tags) != 0 {
+		t.Fatalf("tags %v, %v", tags, err)
+	}
+	status = http.StatusForbidden
+	if _, err := c.Tags(context.Background(), c.ModelRepository("team", "none")); err == nil {
+		t.Fatal("a refused request counts as no images")
 	}
 }

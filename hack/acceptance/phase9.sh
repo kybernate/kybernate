@@ -150,8 +150,9 @@ data:
     ThreadingHTTPServer(("0.0.0.0", 8000), H).serve_forever()
   counter.py: |
     # A stateful workload: a count in GPU memory, next to 1 GiB whose value
-    # is checked. Every POST /inc adds one and answers the count.
-    import json, torch
+    # is checked. Every POST /inc adds one and answers the count, POST /exit
+    # ends the process.
+    import json, os, torch
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     count = torch.zeros(1, dtype=torch.int64, device="cuda:0")
     mem = torch.full((256 * 1024 * 1024,), 3.0, device="cuda:0")
@@ -165,6 +166,7 @@ data:
         def do_GET(self):
             self.reply({})
         def do_POST(self):
+            if self.path == "/exit": os._exit(1)
             count.add_(1)
             self.reply({"count": int(count.item()), "memory": "ok" if float(mem.sum()) == 3.0 * mem.numel() else "CORRUPT"})
     ThreadingHTTPServer(("0.0.0.0", 8000), H).serve_forever()
@@ -325,7 +327,14 @@ check "the image is pushed again" restored
 broken() { [[ $(tool break "$REG_PATH/models/$NS/$M:$HASH1-$PA") == 201 ]]; }
 check "a layer of the image of $NA is changed in the registry" broken
 model "$NA" OnDemand one
-fetch_failed() { transfer_is "$NA" Fetch ":$HASH1-$PA" Failed; }
+UID5=$(jp -n "$NS" model "$M" -o jsonpath='{.metadata.uid}' | cut -c1-5)
+# Only a fetch for this model counts, not one of an earlier run.
+fetch_failed() {
+	jp gpunode "$NA" -o json | python3 -c "
+import json, sys
+ts = json.load(sys.stdin).get('status', {}).get('transfers') or []
+sys.exit(not any(t.get('direction') == 'Fetch' and t.get('phase') == 'Failed' and '-$UID5-' in t.get('pod', '') for t in ts))" 2>/dev/null
+}
 expect "the fetch fails" 600 fetch_failed
 expect "$NA builds instead and is ready" 900 ready_on "$NA"
 check "the image was built" source_is "$NA" Build
@@ -396,7 +405,19 @@ counter_pod three one
 sleep 30
 check "a third pod does not start" test "$(jp -n "$NS" pod three -o jsonpath='{.status.containerStatuses[0].state.running}')" = ""
 check "the second pod still counts: 4" count_is two 4
-k -n "$NS" delete pod one three two --wait=true >/dev/null
+k -n "$NS" delete pod three --wait=true >/dev/null
+tool call "http://$(jp -n "$NS" pod two -o jsonpath='{.status.podIP}'):8000/exit" >/dev/null
+restarted() { [[ $(jp -n "$NS" pod two -o jsonpath='{.status.containerStatuses[0].restartCount}') == 1 ]]; }
+expect "the container of the second pod restarts" 120 restarted
+expect "it runs again" 300 serves two
+check "it started fresh and counts 1, the used export is not restored again" count_is two 1
+k -n "$NS" delete pod two --wait=true >/dev/null
+state one Suspended
+sleep 5
+state one Running
+sleep 10
+check "the old pod stays exported after the second one is gone" phase_is one Exported
+k -n "$NS" delete pod one --wait=true >/dev/null
 
 # --- T09 Cancel -------------------------------------------------------------
 echo "--- T09 an export nobody took goes back"
@@ -408,9 +429,11 @@ expect "it is exported" 600 phase_is four Exported
 state four Running
 expect "it runs again in its pod" 300 serves four
 check "it counts on: 2" count_is four 2
-no_lease() { ! jp -n "$NS" lease kybernate-migration-four >/dev/null; }
-check "the Lease is gone" no_lease
+own_lease() { [[ $(jp -n "$NS" lease kybernate-migration-four -o jsonpath='{.spec.holderIdentity}') == $(jp -n "$NS" pod four -o jsonpath='{.metadata.uid}') ]]; }
+check "its own pod holds the Lease" own_lease
 k -n "$NS" delete pod four --wait=true >/dev/null
+no_lease() { ! jp -n "$NS" lease kybernate-migration-four | grep -q .; }
+expect "the Lease goes with the pod" 120 no_lease
 
 # --- T10 StatefulSet --------------------------------------------------------
 echo "--- T10 a StatefulSet pod continues the export of its predecessor"

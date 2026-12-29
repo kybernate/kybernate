@@ -135,7 +135,7 @@ func TestProcfsJobAndMemory(t *testing.T) {
 	if err := os.Symlink("/dev/null", filepath.Join(fd, "0")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "7", "status"), []byte("Name:\tpython\nVmRSS:\t   2048 kB\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "7", "status"), []byte("Name:\tpython\nVmRSS:\t   2144 kB\nRssAnon:\t   2048 kB\nRssFile:\t     64 kB\nRssShmem:\t     32 kB\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	p := Procfs{Root: root}
@@ -155,8 +155,8 @@ func TestProcfsJobAndMemory(t *testing.T) {
 	if in, err := p.InCheckpointJob(7); err != nil || !in {
 		t.Fatalf("job member through the copy: %v %v", in, err)
 	}
-	if n, err := p.ResidentBytes(7); err != nil || n != 2048<<10 {
-		t.Fatalf("rss = %d %v", n, err)
+	if own, shared, err := p.ResidentBytes(7); err != nil || own != 2048<<10 || shared != 96<<10 {
+		t.Fatalf("rss = %d, shared %d, %v", own, shared, err)
 	}
 }
 
